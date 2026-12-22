@@ -362,8 +362,8 @@ pub use work_queue::{
     set_work_queue_view_mode, skip_work_queue_issue, start_next_queued_issue,
     start_work_queue_issue, stop_work_queue_issue, toggle_work_queue_inspector,
     toggle_work_queue_unmatched_expanded, work_queue_for_project, work_queue_inspector_visible,
-    work_queue_starts_label, work_queue_syncing, work_queue_unmatched_expanded,
-    work_queue_view_mode,
+    work_queue_next_check_timing, work_queue_starts_label, work_queue_syncing,
+    work_queue_unmatched_expanded, work_queue_view_mode,
 };
 pub use workflow_editor::{
     active_workflow_editor_workflow_id, close_workflow_editor, close_workflow_editor_run_form,

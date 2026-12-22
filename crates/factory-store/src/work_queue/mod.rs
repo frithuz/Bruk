@@ -251,6 +251,19 @@ pub fn project_issue_source_syncing(id: &factory_types::ProjectSourceId) -> bool
 /// press Start Now while the project doesn't start matching work by itself, else when a run
 /// finishes while every slot is busy, else at the next check of its issue source.
 pub fn work_queue_starts_label(intake: Option<factory_types::IntakeId>) -> String {
+    with_next_check(intake, ProjectWorkQueue::starts_label)
+}
+
+/// Timing for the next item's card and list row when a check can start it (BRUK-910).
+pub fn work_queue_next_check_timing(intake: Option<factory_types::IntakeId>) -> Option<String> {
+    with_next_check(intake, ProjectWorkQueue::next_check_timing)
+}
+
+/// Use the same intake settings and clock for the queue and the inspector.
+fn with_next_check<T>(
+    intake: Option<factory_types::IntakeId>,
+    read: impl FnOnce(&ProjectWorkQueue, bool, factory_github::NextIssueCheck) -> T,
+) -> T {
     let next_check = checks::selected_project_next_check();
     core().with(|core| {
         project_settings().with(|settings| {
@@ -262,9 +275,16 @@ pub fn work_queue_starts_label(intake: Option<factory_types::IntakeId>) -> Strin
                             .and_then(|id| ps.intakes.get(id))
                             .is_some_and(|row| row.enabled && !row.suspended)
                 });
-                queues
-                    .queue_for_name(core, &project)
-                    .starts_label(auto_start, next_check)
+                // Avoid cloning the entire queue on each tick. A demo project may
+                // still need its sample queue before the first selection.
+                if let Some(queue) = queues.work_queues.get(&project) {
+                    return read(queue, auto_start, next_check);
+                }
+                read(
+                    &queues.queue_for_name(core, &project),
+                    auto_start,
+                    next_check,
+                )
             })
         })
     })

@@ -718,11 +718,13 @@ fn lane_container(
     lane
 }
 
+fn next_in_queue(item: &WorkQueueItem) -> bool {
+    item.stage == WorkQueueStage::ReadyForAgents && item.status_text == "Next in queue"
+}
+
 fn issue_card(item: &WorkQueueItem, label: Option<String>, is_selected: bool) -> impl IntoElement {
     let work_id = work_id(&item.work_key);
     let stage = item.stage;
-    let is_next_in_queue =
-        stage == WorkQueueStage::ReadyForAgents && item.status_text == "Next in queue";
     // Waiting for a workflow switched off, that can't take issues, or held back from new runs
     // (BRUK-106).
     let wait = store::work_queue_item_wait(&item.work_key);
@@ -832,11 +834,11 @@ fn issue_card(item: &WorkQueueItem, label: Option<String>, is_selected: bool) ->
                 .min_w(px(0.0))
                 .child(match &wait {
                     Some(wait) => waiting_status(&card_test_id, wait).into_element(),
-                    None => status_indicator(stage, &item.status_text).into_element(),
+                    None => status_indicator(item).into_element(),
                 }),
         );
 
-    if is_next_in_queue {
+    if next_in_queue(item) {
         let start_id = format!("wq-card-start-{work_id}");
         footer = footer.child(
             button()
@@ -943,9 +945,8 @@ fn waiting_status(prefix: &str, wait: &store::QueueWait) -> impl IntoElement + u
 /// An item's status on its card and in its list row, after an icon for its stage. Too long for the
 /// room it has, such as a Needs setup reason, it's cut with an ellipsis; the inspector shows it
 /// whole (BRUK-233).
-fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElement {
-    let status_owned = status_text.to_owned();
-    let (icon, color, weight) = match stage {
+fn status_indicator(item: &WorkQueueItem) -> impl IntoElement + use<> {
+    let (icon, color, weight) = match item.stage {
         WorkQueueStage::ReadyForAgents => (
             icons::status_queued(palette::text_muted()).into_element(),
             palette::text_muted(),
@@ -978,18 +979,34 @@ fn status_indicator(stage: WorkQueueStage, status_text: &str) -> impl IntoElemen
         ),
     };
 
-    view()
+    let status = view()
         .flex_row()
         .items_center()
         .gap(px(5.5))
         .child(icon)
         .child(
-            text(status_owned)
+            text(item.status_text.clone())
                 .shrink_and_truncate()
                 .text_size(px(11.5))
                 .font_weight(weight)
                 .text_color(color),
+        );
+    if !next_in_queue(item) {
+        return status;
+    }
+
+    // Give the countdown its own line so the minutes fit beside Start Now and in the
+    // list's Status column. Only the next item needs to follow the clock (BRUK-910).
+    let intake = item.intake_id;
+    view().child(status).child(dynamic(move || {
+        let timing = store::work_queue_next_check_timing(intake)?;
+        Some(
+            text(timing)
+                .text_size(px(11.0))
+                .tabular_nums()
+                .text_color(color),
         )
+    }))
 }
 
 // --- List View --------------------------------------------------------------------------
@@ -1159,7 +1176,7 @@ impl ListRow {
                 .test_id(&format!("{id}-status"))
                 .child(match &self.wait {
                     Some(wait) => waiting_status(&id, wait).into_element(),
-                    None => status_indicator(item.stage, &item.status_text).into_element(),
+                    None => status_indicator(item).into_element(),
                 })
                 .into_element(),
             "Action" => {

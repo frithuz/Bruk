@@ -110,6 +110,11 @@ pub enum NextIssueCheck {
     In(std::time::Duration),
 }
 
+/// Whole minutes until a check `wait` away, rounded up and at least one.
+fn check_minutes(wait: std::time::Duration) -> u64 {
+    wait.as_secs().div_ceil(60).max(1)
+}
+
 /// Routing for the linked run. A hand-queued run can have no intake even
 /// when the work matched an intake by the time it started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1230,9 +1235,25 @@ impl ProjectWorkQueue {
             NextIssueCheck::NotScheduled => "When you press Start Now".to_owned(),
             NextIssueCheck::Running => "At the next check (checking now)".to_owned(),
             NextIssueCheck::In(wait) => {
-                let minutes = wait.as_secs().div_ceil(60).max(1);
-                format!("At the next check (in {minutes} min)")
+                format!("At the next check (in {} min)", check_minutes(wait))
             }
+        }
+    }
+
+    /// Show the next check on a card or list row only when it can start the issue.
+    /// Use the same minutes as the inspector's [`Self::starts_label`] (BRUK-910).
+    pub fn next_check_timing(
+        &self,
+        auto_start: bool,
+        next_check: NextIssueCheck,
+    ) -> Option<String> {
+        if !auto_start || self.busy_slots() >= self.max_agent_slots as usize {
+            return None;
+        }
+        match next_check {
+            NextIssueCheck::NotScheduled => None,
+            NextIssueCheck::Running => Some("Checking now".to_owned()),
+            NextIssueCheck::In(wait) => Some(format!("Next check in {} min", check_minutes(wait))),
         }
     }
 
@@ -3199,6 +3220,7 @@ mod tests {
             "When you press Start Now"
         );
         assert_eq!(queue.starts_label(true, in_three), "When a run finishes");
+        assert_eq!(queue.next_check_timing(true, in_three), None);
 
         let run = queue
             .work_item(&sample_issue(1))
@@ -3209,6 +3231,10 @@ mod tests {
         assert_eq!(
             queue.starts_label(true, in_three),
             "At the next check (in 3 min)"
+        );
+        assert_eq!(
+            queue.next_check_timing(true, in_three).as_deref(),
+            Some("Next check in 3 min")
         );
         assert_eq!(
             queue.starts_label(true, NextIssueCheck::In(Duration::from_secs(5 * 60))),
@@ -3222,6 +3248,12 @@ mod tests {
             queue.starts_label(true, NextIssueCheck::Running),
             "At the next check (checking now)"
         );
+        assert_eq!(
+            queue
+                .next_check_timing(true, NextIssueCheck::Running)
+                .as_deref(),
+            Some("Checking now")
+        );
         // A project Bruk doesn't check by itself starts it when Start Now is pressed.
         assert_eq!(
             queue.starts_label(true, NextIssueCheck::NotScheduled),
@@ -3230,6 +3262,14 @@ mod tests {
         assert_eq!(
             queue.starts_label(false, NextIssueCheck::Running),
             "When you press Start Now"
+        );
+        assert_eq!(
+            queue.next_check_timing(true, NextIssueCheck::NotScheduled),
+            None
+        );
+        assert_eq!(
+            queue.next_check_timing(false, NextIssueCheck::Running),
+            None
         );
     }
 

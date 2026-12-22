@@ -7084,25 +7084,9 @@ fn projects_whose_issues_have_synced_check_for_new_ones_at_launch_without_being_
     );
 }
 
-/// In a project that starts matching work automatically, a run that ends starts the next queued
-/// issue, up to as many as the project runs at once, and with it off nothing does. A queued
-/// issue's inspector says when it starts: when a run finishes while every slot is busy, when Start
-/// Now is pressed while work doesn't start automatically, and at the next check of the issue
-/// source while a slot is free (BRUK-141). Its project and issues have names of their own: runs
-/// going are known across the tests that run at once.
+/// Mark the issue started and hold its workflow until the test releases it.
 #[cfg(unix)]
-#[test]
-fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    let bin_dir = temp.path().join("bin");
-    let gh_log = temp.path().join("gh.log");
-    let marks = temp.path().join("marks");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    std::fs::create_dir_all(&marks).unwrap();
-    let repo_dir = github_repo_dir(temp.path(), "relay-api");
-
-    // Fix issue's one step says it has started its issue, then runs until it's let go.
+fn write_gated_issue_workflow(repo_dir: &std::path::Path, marks: &std::path::Path) {
     let workflows = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
     std::fs::write(
@@ -7129,6 +7113,27 @@ states:
         ),
     )
     .unwrap();
+}
+
+/// In a project that starts matching work automatically, a run that ends starts the next queued
+/// issue, up to as many as the project runs at once, and with it off nothing does. A queued
+/// issue's inspector says when it starts: when a run finishes while every slot is busy, when Start
+/// Now is pressed while work doesn't start automatically, and at the next check of the issue
+/// source while a slot is free (BRUK-141). Its project and issues have names of their own: runs
+/// going are known across the tests that run at once.
+#[cfg(unix)]
+#[test]
+fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    let gh_log = temp.path().join("gh.log");
+    let marks = temp.path().join("marks");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&marks).unwrap();
+    let repo_dir = github_repo_dir(temp.path(), "relay-api");
+
+    write_gated_issue_workflow(&repo_dir, &marks);
     let started = |issue: u32| marks.join(format!("{issue}.started")).exists();
     let gates =
         [301, 302, 303].map(|issue| (issue, Gate::new(marks.join(format!("{issue}.release")))));
@@ -7204,6 +7209,345 @@ states:
     )
     .unwrap();
     assert!(!started(303));
+}
+
+/// A project with a fake GitHub CLI that can delay or fail checks (BRUK-910).
+#[cfg(unix)]
+struct CheckedProject {
+    db_path: std::path::PathBuf,
+    bin_dir: std::path::PathBuf,
+    /// Where Fix issue's step marks `<issue>.started`, and waits on `<issue>.release`.
+    marks: std::path::PathBuf,
+    /// When present, names a gate where the fake waits after marking `<gate>.reached`.
+    hold: std::path::PathBuf,
+    /// When present, the fake returns HTTP 503.
+    fail: std::path::PathBuf,
+}
+
+/// Queue matching issues at launch, then check every five minutes. Tests turn on
+/// automatic starts once the queue is ready. Only one run can start at a time.
+#[cfg(unix)]
+fn checked_project(temp: &std::path::Path, name: &str, issues: &[u32]) -> CheckedProject {
+    let db_path = temp.join("factory.db");
+    let bin_dir = temp.join("bin");
+    let marks = temp.join("marks");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&marks).unwrap();
+    let repo_dir = github_repo_dir(temp, name);
+
+    write_gated_issue_workflow(&repo_dir, &marks);
+
+    let search = temp.join("search.json");
+    std::fs::write(&search, issue_list_json(name, issues)).unwrap();
+    let hold = temp.join("hold");
+    let fail = temp.join("fail");
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "api" ]; then
+  if [ -e "{hold}" ]; then
+    gate="$(cat "{hold}")"
+    touch "$gate.reached"
+    read _ < "$gate"
+  fi
+  if [ -e "{fail}" ]; then echo "HTTP 503: Service Unavailable" >&2; exit 1; fi
+  cat "{search}"
+fi
+exit 0
+"#,
+            hold = hold.display(),
+            fail = fail.display(),
+            search = search.display()
+        ),
+    );
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db.register_project(name, &repo_dir, "main", "").unwrap();
+        let mut settings = synced_intake_settings(name, &repo_dir);
+        settings.auto_start_matching_work = false;
+        settings.max_concurrent_runs = 1;
+        settings.issue_check_minutes = 5;
+        db.save_project_settings(project.id, &settings).unwrap();
+    }
+    CheckedProject {
+        db_path,
+        bin_dir,
+        marks,
+        hold,
+        fail,
+    }
+}
+
+/// Holds `project`'s next check at `gate` ([`CheckedProject::hold`]).
+#[cfg(unix)]
+fn hold_check(project: &CheckedProject, gate: &Gate) {
+    std::fs::write(&project.hold, gate.path().display().to_string()).unwrap();
+}
+
+/// Lets `project`'s check held at `gate` go, once its `gh api` waits there; the checks after it
+/// aren't held.
+#[cfg(unix)]
+fn release_check(app: &mut App, project: &CheckedProject, gate: &Gate) {
+    let reached = std::path::PathBuf::from(format!("{}.reached", gate.path().display()));
+    wait_until(app, "the held check to reach gh", || reached.exists());
+    std::fs::remove_file(&project.hold).unwrap();
+    gate.open();
+}
+
+/// The card of issue `n` in the Work Queue's board.
+#[cfg(unix)]
+fn wq_card(n: u32) -> String {
+    format!("id:wq-issue-card-github-issue-{n}")
+}
+
+/// The Status cell of issue `n`'s row in the Work Queue's list.
+#[cfg(unix)]
+fn wq_row_status(n: u32) -> String {
+    format!("id:wq-list-row-github-issue-{n}-status")
+}
+
+/// A text inside `within` that reads `pattern` (a regex) somewhere in it.
+#[cfg(unix)]
+fn text_in(within: &str, pattern: &str) -> String {
+    format!("{within} >> text:/{pattern}/")
+}
+
+/// Waits for a text reading `pattern` inside `within`, for five seconds at most.
+#[cfg(unix)]
+#[track_caller]
+fn wait_for_text_in(app: &mut App, within: &str, pattern: &str) {
+    app.wait_for_within(&text_in(within, pattern), std::time::Duration::from_secs(5))
+        .unwrap();
+}
+
+/// Asserts `within` (a card or a list row's Status cell) shows no time until the next check and
+/// no check running.
+#[cfg(unix)]
+#[track_caller]
+fn assert_no_check_timing(app: &App, within: &str) {
+    for timing in ["Next check in", "Checking now"] {
+        assert!(
+            !app.screen().matches(&text_in(within, timing)).unwrap(),
+            "{within} shouldn't say {timing:?}: {:?}",
+            app.screen().texts()
+        );
+    }
+}
+
+/// Turns "Start matching work automatically" of the selected project on or off, in its Project
+/// Settings, and goes back to its Work Queue.
+#[cfg(unix)]
+fn toggle_auto_start(app: &mut App, project: &str) {
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for(&format!("{project} · Issues & intake"))
+        .unwrap();
+    app.wait_for("id:ps-auto-start-checkbox").unwrap();
+    app.press("id:ps-auto-start-checkbox").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+}
+
+/// The countdown follows the inspector, survives a failed check and disappears
+/// when the first issue starts and takes the only available slot (BRUK-910).
+#[cfg(unix)]
+#[test]
+fn the_next_queued_issue_counts_down_to_the_next_check_on_its_card_and_list_row() {
+    use nsh_core::prelude::{Size, px};
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let project = checked_project(temp.path(), "tally-api", &[411, 412]);
+    let started = |issue: u32| project.marks.join(format!("{issue}.started")).exists();
+    let _runs = [411, 412].map(|issue| Gate::new(project.marks.join(format!("{issue}.release"))));
+    let checks = [1, 2].map(|n| Gate::new(temp.path().join(format!("check-{n}.release"))));
+    let (next, queued) = (wq_card(411), wq_card(412));
+    let (next_row, queued_row) = (wq_row_status(411), wq_row_status(412));
+
+    // No countdown until automatic starts are enabled.
+    let mut app = start_with_db_and_path_env(
+        project.db_path.clone(),
+        project.bin_dir.as_os_str().to_owned(),
+    );
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("tally-api · GitHub · acme/tally-api").unwrap();
+    app.wait_for(&format!("{next} >> text:Next in queue"))
+        .unwrap();
+    app.wait_for(&format!("{queued} >> text:Queued")).unwrap();
+    assert_no_check_timing(&app, &next);
+    assert_no_check_timing(&app, &queued);
+    app.press("role:button[List]").unwrap();
+    app.wait_for(&format!("{next_row} >> text:Next in queue"))
+        .unwrap();
+    assert_no_check_timing(&app, &next_row);
+    assert_no_check_timing(&app, &queued_row);
+    app.press("role:button[Board]").unwrap();
+
+    // Keep the inspector on #412 so it can't supply #411's countdown.
+    toggle_auto_start(&mut app, "tally-api");
+    app.press("id:wq-card-github-issue-412").unwrap();
+    app.wait_for("id:wq-inspector-panel >> text:Issue 412")
+        .unwrap();
+    wait_for_text_in(&mut app, &next, "Next check in 5 min");
+    let layout = Layout::of(app.screen());
+    layout.assert_one_line(&text_in(&next, "Next check in 5 min"));
+    layout.assert_inside(&text_in(&next, "Next check in 5 min"), &next);
+    layout.assert_one_line(&format!("{next} >> text:Next in queue"));
+    layout.assert_one_line("id:wq-card-start-github-issue-411 >> text:Start Now");
+    app.wait_for(&format!("{queued} >> text:Queued")).unwrap();
+    assert_no_check_timing(&app, &queued);
+    assert!(!started(411));
+
+    // The inspector and card count down together.
+    app.press("id:wq-card-github-issue-411").unwrap();
+    app.wait_for("text:At the next check (in 5 min)").unwrap();
+
+    app.fast_forward(Duration::from_secs(120)).unwrap();
+    wait_for_text_in(&mut app, &next, "Next check in 3 min");
+    app.wait_for("text:At the next check (in 3 min)").unwrap();
+
+    // The list row counts down with another issue selected, too.
+    app.press("id:wq-card-github-issue-412").unwrap();
+    app.press("role:button[List]").unwrap();
+    app.wait_for("id:wq-inspector-panel >> text:Issue 412")
+        .unwrap();
+    wait_for_text_in(&mut app, &next_row, "Next check in 3 min");
+    let layout = Layout::of(app.screen());
+    layout.assert_one_line(&text_in(&next_row, "Next check in 3 min"));
+    layout.assert_inside(&text_in(&next_row, "Next check in 3 min"), &next_row);
+    layout.assert_one_line(&format!("{next_row} >> text:Next in queue"));
+    assert_no_check_timing(&app, &queued_row);
+    app.fast_forward(Duration::from_secs(60)).unwrap();
+    wait_for_text_in(&mut app, &next_row, "Next check in 2 min");
+    app.wait_for("role:cell[Next in queue Next check in 2 min]")
+        .unwrap();
+    app.set_viewport(Size::new(px(1100.0), px(920.0))).unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(&text_in(&next_row, "Next check in 2 min"), &next_row);
+
+    // While the check runs, the row and the card say so, and no time.
+    hold_check(&project, &checks[0]);
+    app.fast_forward(Duration::from_secs(150)).unwrap();
+    wait_for_text_in(&mut app, &next_row, "Checking now");
+    assert!(
+        !app.screen()
+            .matches(&text_in(&next_row, "Next check in"))
+            .unwrap()
+    );
+    assert_no_check_timing(&app, &queued_row);
+    // Switch views without waiting for the deliberately blocked check to finish.
+    app.press_now("role:button[Board]").unwrap();
+    wait_for_text_in(&mut app, &next, "Checking now");
+    assert!(
+        !app.screen()
+            .matches(&text_in(&next, "Next check in"))
+            .unwrap()
+    );
+    assert_no_check_timing(&app, &queued);
+
+    // A failed check leaves #411 next and resets the countdown.
+    std::fs::write(&project.fail, "").unwrap();
+    release_check(&mut app, &project, &checks[0]);
+    wait_for_text_in(&mut app, &next, "Next check in 5 min");
+    assert!(
+        !app.screen()
+            .matches(&text_in(&next, "Checking now"))
+            .unwrap()
+    );
+    assert!(!started(411));
+
+    // A successful check starts #411. Now #412 has to wait for the only slot.
+    std::fs::remove_file(&project.fail).unwrap();
+    hold_check(&project, &checks[1]);
+    app.fast_forward(Duration::from_secs(5 * 60 + 30)).unwrap();
+    wait_for_text_in(&mut app, &next, "Checking now");
+    release_check(&mut app, &project, &checks[1]);
+    wait_until(&mut app, "#411's run to start", || started(411));
+    app.wait_for(&format!("{queued} >> text:Next in queue"))
+        .unwrap();
+    assert_no_check_timing(&app, &next);
+    assert_no_check_timing(&app, &queued);
+    app.press("id:wq-card-github-issue-412").unwrap();
+    app.wait_for("text:When a run finishes").unwrap();
+    app.press("role:button[List]").unwrap();
+    app.wait_for(&format!("{queued_row} >> text:Next in queue"))
+        .unwrap();
+    assert_no_check_timing(&app, &queued_row);
+}
+
+/// A disabled workflow replaces the countdown with a wait reason until it can run again.
+#[cfg(unix)]
+#[test]
+fn a_next_queued_issue_waiting_for_its_workflow_shows_no_countdown_until_it_can_start() {
+    let temp = TempDir::new().unwrap();
+    let project = checked_project(temp.path(), "abacus-api", &[421, 422]);
+    let started = |issue: u32| project.marks.join(format!("{issue}.started")).exists();
+    let _runs = [421, 422].map(|issue| Gate::new(project.marks.join(format!("{issue}.release"))));
+    let (next, queued) = (wq_card(421), wq_card(422));
+    let (next_row, queued_row) = (wq_row_status(421), wq_row_status(422));
+
+    let mut app = start_with_db_and_path_env(
+        project.db_path.clone(),
+        project.bin_dir.as_os_str().to_owned(),
+    );
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("abacus-api · GitHub · acme/abacus-api")
+        .unwrap();
+    app.wait_for(&format!("{next} >> text:Next in queue"))
+        .unwrap();
+
+    let switch_workflow_and_enable_auto_start = |app: &mut App| {
+        app.press("id:ps-tab-workflows").unwrap();
+        app.wait_for("id:ps-workflow-switch-fix-issue").unwrap();
+        app.press("id:ps-workflow-switch-fix-issue").unwrap();
+        app.press("id:ps-tab-issues-intake").unwrap();
+        app.wait_for("id:ps-auto-start-checkbox").unwrap();
+        app.press("id:ps-auto-start-checkbox").unwrap();
+        app.press("id:sidebar-work-queue-1").unwrap();
+    };
+
+    // Turn the workflow off before enabling automatic starts.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("abacus-api · Issues & intake").unwrap();
+    switch_workflow_and_enable_auto_start(&mut app);
+    app.wait_for("id:wq-card-github-issue-421-waits").unwrap();
+    assert!(
+        app.screen()
+            .matches(&format!("{next} >> text:Off \u{b7} waiting"))
+            .unwrap()
+    );
+    assert_no_check_timing(&app, &next);
+    assert_no_check_timing(&app, &queued);
+    app.press("id:wq-card-github-issue-421").unwrap();
+    app.wait_for("id:wq-inspector-waits-banner").unwrap();
+    assert!(!app.screen().matches("id:wq-inspector-starts").unwrap());
+    app.press("role:button[List]").unwrap();
+    app.wait_for(&format!("{next_row} >> text:Off \u{b7} waiting"))
+        .unwrap();
+    assert_no_check_timing(&app, &next_row);
+    assert_no_check_timing(&app, &queued_row);
+    app.press("role:button[Board]").unwrap();
+
+    // Disable automatic starts while re-enabling the workflow so #421 stays queued.
+    toggle_auto_start(&mut app, "abacus-api");
+    app.press_key("mod+shift+,").unwrap();
+    switch_workflow_and_enable_auto_start(&mut app);
+    app.wait_for_gone(
+        "id:wq-card-github-issue-421-waits",
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    wait_for_text_in(&mut app, &next, "Next check in \\d+ min");
+    assert!(
+        app.screen()
+            .matches(&text_in(&next, "Next in queue"))
+            .unwrap()
+    );
+    assert_no_check_timing(&app, &queued);
+    app.press("role:button[List]").unwrap();
+    wait_for_text_in(&mut app, &next_row, "Next check in \\d+ min");
+    assert_no_check_timing(&app, &queued_row);
+    assert!(!started(421));
 }
 
 /// Two failures suspend the matching intake while leaving the project enabled.
