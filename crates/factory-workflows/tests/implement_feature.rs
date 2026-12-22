@@ -9,6 +9,8 @@ use std::{path::Path, sync::LazyLock};
 
 const RED: &str = "assertion failed\nFOCUSED FAIL\nRED";
 const GREEN: &str = "fixed\nFOCUSED PASS\nGREEN";
+const TEST_DEFECT: &str = "prompt count omits the initial request\nTEST_DEFECT";
+const CORRECTED: &str = "counted the initial request\nFOCUSED PASS\nCORRECTED";
 const REFACTORED: &str = "simplified\r\nFOCUSED PASS\r\nREFACTORED";
 
 fn project() -> BrukCatalog {
@@ -40,6 +42,17 @@ fn finish(run: &mut Run, id: &str, output: Value) {
 fn reply(run: &mut Run, id: &str, report: &str) {
     assert_eq!(run.pending()[0].input["agent"], id);
     finish(run, id, json!({"output":report}));
+}
+
+fn correct_tests(run: &mut Run, report: &str) {
+    assert_eq!(run.pending()[0].input["agent"], "red");
+    finish(run, "correct_tests", json!({"output":report}));
+}
+
+fn prompt(run: &Run) -> &str {
+    let work = &run.pending()[0];
+    assert_eq!(work.src, "bruk.agent", "{work:?}");
+    work.input["prompt"].as_str().unwrap()
 }
 
 fn suite(run: &mut Run, id: &str, code: i32) {
@@ -173,6 +186,90 @@ fn deferred_or_incomplete_replies_never_advance() {
     reply(&mut run, "green", "still running\nGREEN");
     assert_eq!(run.pending()[0].src, "bruk.fail");
     let run = refactored("scheduled a wakeup\nUNCHANGED");
+    assert_eq!(run.pending()[0].src, "bruk.fail");
+}
+
+#[test]
+fn red_corrects_tests_in_place_and_green_still_has_to_verify_them() {
+    let mut run = ready();
+    reply(&mut run, "red", RED);
+    reply(&mut run, "green", TEST_DEFECT);
+    for evidence in ["BRUK-42", "confirmed\nREADY", RED, TEST_DEFECT] {
+        assert!(prompt(&run).contains(evidence), "missing {evidence}");
+    }
+    correct_tests(&mut run, CORRECTED);
+    for (agent, report) in [("green", GREEN), ("refactor", REFACTORED)] {
+        assert!(prompt(&run).contains(CORRECTED) && !prompt(&run).contains(RED));
+        reply(&mut run, agent, report);
+        suite(&mut run, &format!("test_{agent}"), 0);
+    }
+    assert_eq!(run.pending()[0].invoke_id, "pull_request");
+    assert!(prompt(&run).contains(CORRECTED) && !prompt(&run).contains(RED));
+}
+
+#[test]
+fn only_explicit_test_defects_and_verified_corrections_continue() {
+    let mut run = ready();
+    reply(&mut run, "red", RED);
+    for report in [
+        "compile failed\nBLOCKED",
+        "suspect\nTEST_DEFECT\nBLOCKED",
+        "TEST_DEFECT",
+    ] {
+        let mut stopped = MACHINE.restore(&run.checkpoint()).unwrap();
+        reply(&mut stopped, "green", report);
+        assert_eq!(stopped.pending()[0].invoke_id, "green_failed");
+    }
+    reply(&mut run, "green", TEST_DEFECT);
+    for report in [
+        "test is valid\nBLOCKED",
+        "still running\nCORRECTED",
+        "FOCUSED PASS\nCORRECTED",
+        RED,
+    ] {
+        let mut stopped = MACHINE.restore(&run.checkpoint()).unwrap();
+        correct_tests(&mut stopped, report);
+        let failure = &stopped.pending()[0];
+        assert_eq!(failure.src, "bruk.fail");
+        assert_eq!(failure.invoke_id, "correction_failed");
+        assert!(failure.input["message"].as_str().unwrap().contains(report));
+    }
+}
+
+#[test]
+fn test_corrections_are_bounded_and_keep_the_latest_evidence() {
+    let mut run = ready();
+    reply(&mut run, "red", RED);
+    reply(&mut run, "green", TEST_DEFECT);
+    let remaining = "delivery still fails\r\nFOCUSED FAIL\r\nCORRECTED";
+    correct_tests(&mut run, remaining);
+    assert!(prompt(&run).contains(remaining));
+    let second = "session resume counted as a new conversation\r\nTEST_DEFECT";
+    reply(&mut run, "green", second);
+    assert!(prompt(&run).contains(remaining) && prompt(&run).contains(second));
+    correct_tests(&mut run, CORRECTED);
+    let mut run = MACHINE.restore(&run.checkpoint()).unwrap();
+    reply(&mut run, "green", TEST_DEFECT);
+    let failure = &run.pending()[0];
+    assert_eq!(failure.src, "bruk.fail");
+    assert_eq!(failure.invoke_id, "test_correction_limit");
+    assert!(
+        failure.input["message"]
+            .as_str()
+            .unwrap()
+            .contains(TEST_DEFECT)
+    );
+}
+
+#[test]
+fn test_correction_does_not_reset_the_suite_repair_limit() {
+    let mut run = implemented();
+    suite(&mut run, "test_green", 100);
+    reply(&mut run, "green", TEST_DEFECT);
+    correct_tests(&mut run, CORRECTED);
+    assert!(prompt(&run).contains("suite diagnostics") && prompt(&run).contains(CORRECTED));
+    reply(&mut run, "green", GREEN);
+    suite(&mut run, "test_green", 101);
     assert_eq!(run.pending()[0].src, "bruk.fail");
 }
 

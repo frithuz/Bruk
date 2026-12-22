@@ -12,6 +12,8 @@ meta:
       pr_url: {type: string}
 context:
   refinements: 0
+  test_corrections: 0
+  test_report: ""
   repair: ""
   major_approval: ""
   pr_url: ""
@@ -198,6 +200,7 @@ states:
               expr: >-
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED FAIL\nRED') ||
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED FAIL\r\nRED')
+          actions: [{type: bruk.assign, params: {field: test_report, value: "{{ event.output.output }}"}}]
           target: green
         - target: red_failed
   red_failed:
@@ -217,12 +220,15 @@ states:
         agent: green
         prompt: |
           Implement {{ inputs.issue.key }} in the checkout containing Red's tests.
-          Verify the solution against the ticket and the failures below.
+          Continue from any implementation already present. Verify the
+          solution against the ticket and Red's latest tests.
 
           Run only focused tests. Bruk runs the workspace suite separately.
-          Finish this turn or explain the blocker and end with BLOCKED.
-          Only after Red's tests pass on the final changes, end your report
-          with these two lines exactly.
+          If you can demonstrate a defect in Red's tests or fixtures, leave
+          them untouched, provide the evidence and end with TEST_DEFECT on
+          its own line. For any other blocker, explain it and end with BLOCKED.
+          Only after you rerun Red's tests and they pass on the final
+          changes, end your report with these two lines exactly.
           FOCUSED PASS
           GREEN
 
@@ -230,7 +236,7 @@ states:
           {{ steps.challenge.output }}
 
           Red's test results
-          {{ steps.red.output }}
+          {{ context.test_report }}
 
           {{ context.repair }}
       onDone:
@@ -241,7 +247,80 @@ states:
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\nGREEN') ||
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\r\nGREEN')
           target: test_green
+        - guard:
+            type: bruk.when
+            params:
+              expr: ends_with(trim(event.output.output ?? ''), '\nTEST_DEFECT')
+          target: check_test_limit
         - target: green_failed
+  check_test_limit:
+    always:
+      - guard: {type: bruk.attempts_left, params: {field: test_corrections, limit: 2}}
+        target: correct_tests
+      - target: test_correction_limit
+  test_correction_limit:
+    invoke:
+      id: test_correction_limit
+      src: bruk.fail
+      input:
+        message: |
+          Green reported another test defect for {{ inputs.issue.key }} after {{ context.test_corrections }} corrections.
+          {{ steps.green.output }}
+  correct_tests:
+    meta: {bruk: {name: Check and correct the tests Green flagged}}
+    entry: {type: bruk.increment, params: {field: test_corrections}}
+    invoke:
+      id: correct_tests
+      src: bruk.agent
+      input:
+        agent: red
+        prompt: |
+          Fetch {{ inputs.issue.key }} from Planner. Independently verify
+          Green's report against the ticket and harness. Correct only proven
+          defects in your tests or fixtures. Preserve coverage and leave
+          Green's implementation untouched. Rerun all focused tests.
+
+          Report the corrections and results for the full focused set.
+          If you cannot confirm and correct the defect or verify the results,
+          explain why and end with BLOCKED.
+
+          If all focused tests now pass, end with these two lines exactly.
+          FOCUSED PASS
+          CORRECTED
+
+          If only genuine implementation gaps remain, describe them and
+          end with these two lines exactly.
+          FOCUSED FAIL
+          CORRECTED
+
+          Latest challenge report
+          {{ steps.challenge.output }}
+
+          Red's latest test results
+          {{ context.test_report }}
+
+          Green's evidence
+          {{ steps.green.output }}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\nCORRECTED') ||
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\r\nCORRECTED') ||
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED FAIL\nCORRECTED') ||
+                ends_with(trim(event.output.output ?? ''), '\nFOCUSED FAIL\r\nCORRECTED')
+          actions: [{type: bruk.assign, params: {field: test_report, value: "{{ event.output.output }}"}}]
+          target: green
+        - target: correction_failed
+  correction_failed:
+    invoke:
+      id: correction_failed
+      src: bruk.fail
+      input:
+        message: |
+          Red could not verify a test correction for {{ inputs.issue.key }}.
+          {{ steps.correct_tests.output ?? '' }}
   green_failed:
     invoke:
       id: green_failed
@@ -311,7 +390,7 @@ states:
           {{ steps.challenge.output }}
 
           Red's test results
-          {{ steps.red.output }}
+          {{ context.test_report }}
 
           Green's implementation and test results
           {{ steps.green.output }}
@@ -394,7 +473,7 @@ states:
           {{ steps.challenge.output }}
 
           Red's test results
-          {{ steps.red.output }}
+          {{ context.test_report }}
 
           Green's implementation and test results
           {{ steps.green.output }}
