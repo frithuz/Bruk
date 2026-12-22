@@ -26,6 +26,11 @@ use factory_ui_kit::{
 };
 
 const INSPECTOR_WIDTH: f32 = 286.0;
+/// How tall the run's diagram panel starts, with the 234-point chart and the room under it.
+const DIAGRAM_PANEL_HEIGHT: f32 = 241.0;
+/// The least the run's diagram panel and its tabs' panel shrink to.
+const DIAGRAM_PANEL_MIN: f32 = 120.0;
+const DETAIL_PANEL_MIN: f32 = 140.0;
 /// The width of a step's card in the run's diagram.
 const DIAGRAM_STEP_WIDTH: f32 = 188.0;
 
@@ -42,7 +47,8 @@ struct CanvasUi {
     collapsed_settings_files: Signal<BTreeSet<String>>,
 }
 
-/// Main Workflow Run split canvas (run detail + steering composer on left, step inspector on right).
+/// Main Workflow Run split canvas (run detail + steering composer on left, step inspector on right);
+/// the run detail splits between its diagram and its tabs, above the composer (BRUK-915).
 ///
 /// Each part of the canvas reads only what it shows of the run, so an event of the run draws again
 /// only the parts it changed, and what changes outside the run (a module's view landing, a check of
@@ -59,8 +65,8 @@ pub fn workflow_run_view() -> impl IntoElement {
     let empty = computed(move || run.with(WorkflowRunViewData::is_empty));
     let workflow_name = computed(move || run.with(|run| run.workflow_name.clone()));
     let tab = computed(store::workflow_run_tab);
-    // The module tab people chose, while it is in the tab bar. Its view is drawn outside the run's
-    // canvas, so it stays on screen as the run goes.
+    // The module tab people chose, while it is in the tab bar. Its view is drawn apart from the
+    // run's Output and Diff, so it stays on screen as the run goes.
     let module_tab = computed(move || match tab.get() {
         RunDetailTab::Module(reference) => Some(reference),
         _ => None,
@@ -70,27 +76,21 @@ pub fn workflow_run_view() -> impl IntoElement {
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .child(
-            scroll().flex_1().min_h(px(0.0)).child(
-                view()
+        .child(when(
+            move || empty.get(),
+            move || {
+                scroll()
                     .flex_1()
-                    .child(when(
-                        move || empty.get(),
-                        move || dynamic(move || workflow_run_empty_state(&workflow_name.get())),
-                    ))
-                    .child(when(move || !empty.get(), move || run_canvas(run, tab, ui)))
-                    // The Output and Diff tabs end 2 points further down the canvas than a
-                    // module's tab, whose card under the canvas has room of its own.
-                    .child(when(
-                        move || !empty.get() && module_tab.with(Option::is_none),
-                        || view().h(px(2.0)),
-                    ))
-                    .child(when(
-                        move || module_tab.get().is_some(),
-                        move || module_tab_content(module_tab),
-                    )),
-            ),
-        )
+                    .min_h(px(0.0))
+                    .child(view().flex_1().child(dynamic(move || {
+                        workflow_run_empty_state(&workflow_name.get())
+                    })))
+            },
+        ))
+        .child(when(
+            move || !empty.get(),
+            move || run_canvas(run, tab, module_tab, ui),
+        ))
         // The questions the run's agents wait on, answered here as in the Inbox (BRUK-911).
         .child(when(
             || !store::active_workflow_run().is_empty(),
@@ -118,11 +118,13 @@ pub fn workflow_run_view() -> impl IntoElement {
     .bg(palette::canvas_bg())
 }
 
-/// The run's canvas (`wf-run-canvas`): its header, why it's held or why it failed, its diagram,
-/// its tabs, and the Output or Diff tab, each drawn from what it shows of `run`.
+/// The run's canvas (`wf-run-canvas`): its header, why it's held or why it failed, fixed above a
+/// split people resize between its diagram and its tabs with the Output or Diff tab or a module's
+/// tab, each drawn from what it shows of `run` (BRUK-915).
 fn run_canvas(
     run: Memo<WorkflowRunViewData>,
     tab: Memo<RunDetailTab>,
+    module_tab: Memo<Option<String>>,
     ui: CanvasUi,
 ) -> impl IntoElement {
     // The step selected, among those the run has.
@@ -138,12 +140,10 @@ fn run_canvas(
         })
     });
     let failed = computed(store::active_failed_run_banner);
-    view()
-        .test_id("wf-run-canvas")
-        .flex_1()
+    let header = view()
+        .flex_shrink_0()
         .px(px(22.0))
         .pt(px(18.0))
-        .pb(px(14.0))
         .gap(px(14.0))
         .child(run_header(run))
         .child(factory_ui_common::audit::panel(
@@ -159,10 +159,58 @@ fn run_canvas(
                 held_run_banner(banner, offers, ui.collapsed_settings_files)
             })
         }))
-        .child(dynamic(move || failed.get().map(failed_run_banner)))
-        .child(run_diagram(run, selected))
-        .child(detail_tab_bar(run, tab))
-        .child(tab_content(run, tab, selected, ui))
+        .child(dynamic(move || failed.get().map(failed_run_banner)));
+    let diagram = view()
+        .test_id("wf-run-diagram-panel")
+        .flex_1()
+        .min_h(px(0.0))
+        .px(px(22.0))
+        .pb(px(7.0))
+        .child(run_diagram(run, selected));
+    let details = view()
+        .test_id("wf-run-detail-panel")
+        .flex_1()
+        .min_h(px(0.0))
+        .pt(px(7.0))
+        .child(
+            view()
+                .flex_shrink_0()
+                .px(px(22.0))
+                .child(detail_tab_bar(run, tab)),
+        )
+        .child(
+            scroll().flex_1().min_h(px(0.0)).child(
+                view()
+                    .pt(px(14.0))
+                    .child(
+                        view()
+                            .px(px(22.0))
+                            .child(tab_content(run, tab, selected, ui))
+                            .child(when(
+                                move || module_tab.with(Option::is_none),
+                                || view().h(px(16.0)),
+                            )),
+                    )
+                    .child(when(
+                        move || module_tab.get().is_some(),
+                        move || module_tab_content(module_tab),
+                    )),
+            ),
+        );
+    view()
+        .test_id("wf-run-canvas")
+        .flex_1()
+        .min_h(px(0.0))
+        .gap(px(14.0))
+        .child(header)
+        .child(factory_ui_common::split::stacked(
+            "Run diagram divider",
+            diagram,
+            details,
+            DIAGRAM_PANEL_HEIGHT,
+            DIAGRAM_PANEL_MIN,
+            DETAIL_PANEL_MIN,
+        ))
 }
 
 /// What the canvas shows under its tabs.
@@ -172,7 +220,7 @@ enum TabShown {
     /// has no steps yet.
     Output(Option<usize>),
     Diff,
-    /// A module's tab, whose view shows under the canvas.
+    /// A module's tab, whose view shows apart from the Output and Diff tabs, in the same panel.
     Module,
 }
 
@@ -865,6 +913,8 @@ fn run_diagram(run: Memo<WorkflowRunViewData>, selected: Memo<usize>) -> impl In
         scroll()
             .horizontal()
             .test_id("wf-run-diagram")
+            .flex_1()
+            .min_h(px(0.0))
             .child(row)
             .into_element()
     })
@@ -942,8 +992,8 @@ fn chart_visits(run: DiagramRun, chart: &factory_workflows::chart::diagram::Diag
         .test_id("wf-run-diagram")
         .flex_row()
         .gap(px(12.))
-        .h(px(234.))
-        .flex_shrink_0()
+        .flex_1()
+        .min_h(px(0.))
         .child(view().flex_1().min_w(px(0.)).child(chart))
         .child(
             scroll()
@@ -1334,7 +1384,7 @@ fn tab_button(
 }
 
 /// The view of the module tab people chose, in its card under the module's badge, drawn while it
-/// shows.
+/// shows in the tabs' panel.
 fn module_tab_content(module_tab: Memo<Option<String>>) -> impl IntoElement {
     view().px(px(22.0)).pb(px(16.0)).child(dynamic(move || {
         match module_tab

@@ -384,6 +384,64 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
     app.wait_for("Coverage at Gather changes").unwrap();
 }
 
+/// The run page's lower panel, under the divider between the diagram and the tabs (BRUK-915).
+const DETAIL_PANEL: &str = "id:wf-run-detail-panel";
+/// The run page's upper panel, holding the workflow diagram (BRUK-915).
+const DIAGRAM_PANEL: &str = "id:wf-run-diagram-panel";
+
+/// A module's tab shows its view only inside the run page's lower panel, with the tab bar and
+/// Output and Diff, and keeps it there when the divider moves (BRUK-915).
+#[test]
+fn a_run_tabs_view_shows_only_inside_the_lower_panel_of_the_run_split() {
+    let (_modules, _insights) = with_run_insights();
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("demo.db"));
+    open_release_prep_run(&mut app);
+    app.wait_for(COVERAGE_TAB).unwrap();
+    app.wait_for(DETAIL_PANEL).unwrap();
+
+    let layout = Layout::of(app.screen());
+    layout.assert_inside("id:wf-run-tabs", DETAIL_PANEL);
+    layout.assert_within_sides("id:wf-attempt-banner", DETAIL_PANEL);
+    assert!(layout.edges("id:wf-attempt-banner").top >= layout.edges(DETAIL_PANEL).top);
+
+    app.press("id:wf-tab-diff").unwrap();
+    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
+    let layout = Layout::of(app.screen());
+    layout.assert_within_sides("id:wf-run-diff-toggle-all", DETAIL_PANEL);
+    assert!(layout.edges("id:wf-run-diff-toggle-all").top >= layout.edges(DETAIL_PANEL).top);
+
+    app.press(COVERAGE_TAB).unwrap();
+    app.wait_for("Coverage at Fix until tests pass").unwrap();
+    assert_eq!(app.screen().count(COVERAGE_CARD).unwrap(), 1);
+    let card_in_panel = |app: &App| {
+        let layout = Layout::of(app.screen());
+        let (card, panel) = (layout.edges(COVERAGE_CARD), layout.edges(DETAIL_PANEL));
+        layout.assert_inside("id:wf-run-tabs", DETAIL_PANEL);
+        layout.assert_within_sides(COVERAGE_CARD, DETAIL_PANEL);
+        assert!(
+            card.top >= panel.top,
+            "the module view {card:?} starts above the lower panel {panel:?}"
+        );
+        assert!(
+            card.top >= layout.edges("id:wf-run-tabs").bottom,
+            "the module view {card:?} should sit under the tab bar"
+        );
+        assert!(
+            card.top >= layout.edges(DIAGRAM_PANEL).bottom,
+            "the module view {card:?} should be below the diagram's panel"
+        );
+    };
+    card_in_panel(&app);
+
+    app.tab_to("id:split-Run diagram divider");
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    assert!(app.screen().selected(COVERAGE_TAB).unwrap());
+    assert_eq!(app.screen().count(COVERAGE_CARD).unwrap(), 1);
+    card_in_panel(&app);
+}
+
 #[test]
 fn turning_a_modules_tab_off_leaves_the_run_view_on_output() {
     let (_modules, _insights) = with_run_insights();
