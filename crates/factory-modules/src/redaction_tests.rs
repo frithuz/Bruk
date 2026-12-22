@@ -138,6 +138,28 @@ fn a_secret_split_across_chunks_with_metadata_between_never_shows() {
 }
 
 #[test]
+fn the_final_message_after_a_tool_call_keeps_all_its_redacted_chunks() {
+    let f = fixture(Agent::Claude, |turn| {
+        turn.message("Now the diffs.");
+        turn.tool_call(json!({
+            "toolCallId": "diff", "title": "git diff", "kind": "read", "status": "completed",
+        }));
+        turn.message("Result: lin_api_SE");
+        turn.message("CRET0123456789");
+        FakeTurnEnd::end_turn()
+    });
+    let (session, _) = f.open(request(&f));
+    let outcome = session
+        .prompt(PromptRequest::text("Review"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(
+        outcome.message_text,
+        format!("Now the diffs.Result: {REDACTED}")
+    );
+    assert_eq!(outcome.final_message, Some(format!("Result: {REDACTED}")));
+}
+
+#[test]
 fn a_replayed_history_shows_redacted_when_the_session_opens_and_is_not_stored_with_the_next_reply()
 {
     let f = fixture_with(Agent::Claude, |fake| {

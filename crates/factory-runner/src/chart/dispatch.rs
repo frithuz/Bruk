@@ -85,6 +85,14 @@ pub(super) fn completed(
     let mut result =
         json!({"output":capture.output,"exit_code":capture.exit_code,"status":"completed"});
     match desc.operation {
+        Operation::Agent => {
+            result["final_message"] = json!(
+                output
+                    .outputs
+                    .get(&format!("{}.final_message", work.invoke_id))
+                    .ok_or("Missing final message")?
+            );
+        }
         Operation::Shell => {
             result["stdout"] = json!(capture.stdout);
             result["stderr"] = json!(capture.stderr);

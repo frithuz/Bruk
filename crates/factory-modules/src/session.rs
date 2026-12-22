@@ -679,6 +679,8 @@ pub struct TurnOutcome {
     /// together. Text the agent sent outside the turn, like a reopened session's replayed
     /// history, isn't part of it.
     pub message_text: String,
+    /// The last nonblank message of the final prompt, redacted and without progress messages.
+    pub final_message: Option<String>,
     /// Every permission request the host refused during the prompt.
     pub refusals: Vec<Refusal>,
     /// Follow-up prompts the host sent because a refusal ended the agent's turn.
@@ -698,6 +700,7 @@ impl TurnOutcome {
             stop_reason,
             usage: None,
             message_text: String::new(),
+            final_message: None,
             refusals: Vec::new(),
             recovery_prompts: 0,
             gave_up_after_refusals: false,
@@ -776,6 +779,14 @@ struct CallbackState {
     refusals: Vec<Refusal>,
     /// The latest [`UsageScope::Turn`] report of the prompt that is running.
     turn_usage: Option<UsageReport>,
+}
+
+struct FinishedPrompt {
+    text: String,
+    final_message: Option<String>,
+    refusals: Vec<Refusal>,
+    reported_usage: Option<UsageReport>,
+    wire: observation::AcpEvidence,
 }
 
 /// What the module's session reports to: redacts events before they reach the sink, and answers
@@ -911,25 +922,10 @@ impl HostCallbacks {
         }
     }
 
-    /// Flushes the streams and returns the turn's reply text, its refusals, and the last
-    /// turn usage it reported.
-    fn finish_turn(
-        &self,
-        cancelled: bool,
-        operation: &mut Span,
-    ) -> (
-        String,
-        Vec<Refusal>,
-        Option<UsageReport>,
-        observation::AcpEvidence,
-    ) {
+    /// Flush the streams and keep the last complete message separate from the full reply.
+    fn finish_turn(&self, cancelled: bool) -> FinishedPrompt {
         let mut state = lock(&self.state);
         let (events, text, last_message) = state.redactor.finish_turn();
-        // Each attempt replaces the previous preview, even if it ended
-        // without a reply. Only complete, stream-redacted messages qualify.
-        operation.fields().content.reply = last_message
-            .filter(|_| operation.context().captures(|c| c.replies))
-            .map(|range| self.shown(&text[range]));
         for event in events {
             self.deliver(event);
         }
@@ -938,12 +934,13 @@ impl HostCallbacks {
         if let Some(calls) = &mut calls {
             calls.redact(&state.redactor);
         }
-        let result = (
-            self.shown(&text),
-            std::mem::take(&mut state.refusals),
-            state.turn_usage.take(),
-            std::mem::take(&mut state.acp),
-        );
+        let result = FinishedPrompt {
+            text: self.shown(&text),
+            final_message: last_message.map(|range| self.shown(&text[range])),
+            refusals: std::mem::take(&mut state.refusals),
+            reported_usage: state.turn_usage.take(),
+            wire: std::mem::take(&mut state.acp),
+        };
         drop(state);
         if let Some(calls) = calls {
             calls.finish(cancelled);
@@ -2032,8 +2029,18 @@ impl HostSession {
                 || result
                     .as_ref()
                     .is_ok_and(|turn| turn.stop_reason == StopReason::Cancelled);
-            let (text, refusals, reported_usage, wire) =
-                inner.callbacks.finish_turn(cancelled, operation);
+            let FinishedPrompt {
+                text,
+                final_message,
+                refusals,
+                reported_usage,
+                wire,
+            } = inner.callbacks.finish_turn(cancelled);
+            // Each attempt replaces the previous preview, even if it ended without a reply.
+            if operation.context().captures(|c| c.replies) {
+                operation.fields().content.reply.clone_from(&final_message);
+            }
+            outcome.final_message = final_message;
             if let Some(reader) = &inner.callbacks.transcript
                 && let Some(usage) = reported_usage.as_ref()
             {

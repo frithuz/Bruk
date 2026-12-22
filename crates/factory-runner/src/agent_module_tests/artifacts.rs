@@ -385,6 +385,7 @@ states:
         assert!(!telemetry.contains(field));
     }
     assert_eq!(steps["design"]["output"], "");
+    assert_eq!(steps["design"]["final_message"], "");
     assert_eq!(
         db.read_artifact(1, "run-module", id).unwrap(),
         b"PRIVATE-plan-PRIVATE-tail"

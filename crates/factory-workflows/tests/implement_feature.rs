@@ -344,11 +344,54 @@ fn repeated_failure_or_incomplete_verification_stops_before_publication() {
 }
 
 #[test]
+fn only_the_final_message_can_request_publication() {
+    let mut run = refactored(REFACTORED);
+    suite(&mut run, "test_refactor", 0);
+    let request = "OPEN_PR\nlib.rs\n\napi: change\n\nVersion-Bump: Minor\nFixes: BRUK-42";
+    let progress = "Ticket matches (id 1026, updatedAt matches). Now the diffs.";
+    let checkpoint = run.checkpoint();
+    finish(
+        &mut run,
+        "pull_request",
+        json!({"output":format!("{progress}{request}"), "final_message":request}),
+    );
+    let publish = &run.pending()[0];
+    assert_eq!(publish.invoke_id, "publish");
+    assert_eq!(publish.input["env"]["PR_REQUEST"], request);
+
+    // An earlier message cannot supply a missing header or override a refusal.
+    for reply in [
+        "lib.rs\n\napi: change\n\nFixes: BRUK-42",
+        "Ticket changed.\nBLOCKED",
+    ] {
+        let mut blocked = MACHINE.restore(&checkpoint).unwrap();
+        finish(
+            &mut blocked,
+            "pull_request",
+            json!({"output":format!("OPEN_PR\n{reply}"), "final_message":reply}),
+        );
+        let failure = &blocked.pending()[0];
+        assert_eq!(failure.invoke_id, "request_failed");
+        assert_eq!(
+            failure.input["message"],
+            format!("Could not prepare a pull request for BRUK-42. {reply}")
+        );
+    }
+}
+
+#[test]
 fn even_unchanged_code_needs_a_second_suite_and_major_approval() {
     let mut run = refactored("already simple\nREVIEW COMPLETE\nUNCHANGED");
     suite(&mut run, "test_refactor", 0);
     let request = "OPEN_PR\nlib.rs\n\napi: change\n\nVersion-Bump: Major\nFixes: BRUK-42";
-    finish(&mut run, "pull_request", json!({"output":request}));
+    finish(
+        &mut run,
+        "pull_request",
+        json!({"output":format!("Checking changes.{request}"), "final_message":request}),
+    );
+    let approval = run.pending()[0].input["prompt"].as_str().unwrap();
+    assert!(approval.contains(request));
+    assert!(!approval.contains("Checking changes."));
     let mut declined = MACHINE.restore(&run.checkpoint()).unwrap();
     finish(&mut declined, "approve_major", json!({"choice":"reject"}));
     assert_eq!(declined.pending()[0].src, "bruk.fail");

@@ -2507,6 +2507,7 @@ fn run_through_module(
             },
         )));
     }
+    let mut final_message = None;
     let (message_text, failure) = match end {
         SessionEnd::NotOpened(err) if !stopped && transcript.mcp_blocking.is_empty() => {
             let reason = match &err {
@@ -2548,6 +2549,7 @@ fn run_through_module(
                 .as_ref()
                 .map_or_else(String::new, |turn| turn.output.clone());
             text.push_str(&outcome.message_text);
+            final_message = outcome.final_message;
             (text, failure)
         }
         SessionEnd::Turn(Some(Err(err))) => {
@@ -2667,6 +2669,7 @@ fn run_through_module(
         // Do not duplicate file contents in regular step outputs, previews
         // or future prompts rendered from those outputs.
         output.clear();
+        final_message = None;
     }
     let duration_ms =
         (started.elapsed().as_millis() as u64).saturating_add(previous.map_or(0, |c| c.elapsed_ms));
@@ -2679,6 +2682,12 @@ fn run_through_module(
     }
     let exit_code = i32::from(failure.is_some());
     let mut outputs = step_outputs(&step.id, exit_code, &output, &stderr, &output);
+    outputs.insert(
+        format!("{}.final_message", step.id),
+        final_message
+            .map(|text| env.redactor.redact(&text))
+            .unwrap_or_default(),
+    );
     emit_live_diffs(env);
 
     let step_status = if stopped {

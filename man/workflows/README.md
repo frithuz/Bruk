@@ -371,8 +371,13 @@ counted, and the run waits at that step as **Timed out**, keeping the earlier st
 Step** runs the step again, and **Stop Run** ends the run (see
 [Held runs](held-runs.md#timed-out-runs)).
 
-Read the agent's reply as `steps.<invocation_id>.output`. Check its declared fields in the
-editor. A failure to open a session can require [operator action](held-runs.md).
+Use `steps.<invocation_id>.final_message` for the agent's last nonblank message. In an
+`onDone` guard, read it as `event.output.final_message`. This keeps earlier progress updates
+out of a formatted answer. If the agent sends no message, the field is empty.
+`steps.<invocation_id>.output` still contains the full reply, including progress updates.
+When you save the reply as a private artifact with `from: reply`, both fields are empty.
+
+A failure to open a session can require [operator action](held-runs.md).
 
 A step whose agent reports that it couldn't start an MCP server the step needs (or any server,
 when that keeps the session from starting) waits for you, with **Start Without It** (or **Start

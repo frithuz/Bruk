@@ -1039,6 +1039,57 @@ Don't run commands.
 }
 
 #[test]
+fn guards_and_later_steps_can_use_the_final_message_without_progress_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn| {
+        turn.send(AgentEvent::message("Now the diffs."));
+        turn.send(AgentEvent::MessageBoundary);
+        turn.send(AgentEvent::message("OPEN_"));
+        turn.send(AgentEvent::message("PR\nlib.rs"));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, recorded) = fake_host(temp.path(), caps(), script);
+    let nodes = vec![
+        guarded(
+            agent_step("review", "publish", None, "Review", &[]),
+            json!([
+                {"guard":{"type":"bruk.when","params":{"expr":"starts_with(event.output.final_message, 'OPEN_PR')"}},"target":"publish"},
+                {"target":"failed"}
+            ]),
+        ),
+        failure("failed", "Invalid request"),
+        agent_step(
+            "publish",
+            "done",
+            None,
+            "{{ steps.review.final_message }} | {{ steps.review.output }}",
+            &[],
+        ),
+    ];
+    let req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+    let events = run_with(req, |_, _| {});
+    assert_eq!(
+        run_finished(&events).0,
+        RunExecutionState::Succeeded,
+        "{events:?}"
+    );
+    assert_eq!(
+        recorded.prompt_texts(),
+        ["Review", "OPEN_PR\nlib.rs | Now the diffs.OPEN_PR\nlib.rs"]
+    );
+    let messages: Vec<_> = transcript(&events, 0)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            StepTranscriptEntry::AgentTurn { body, .. } => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, ["Now the diffs.", "OPEN_PR\nlib.rs"]);
+}
+
+#[test]
 fn edits_show_their_diffs_and_the_step_output_is_the_reply() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");

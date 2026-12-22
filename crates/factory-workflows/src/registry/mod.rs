@@ -497,7 +497,7 @@ impl Default for Registry {
                 ("lanes", Json, false, Expression),
                 ("artifacts", Json, false, Literal),
             ],
-            &[("artifacts", Json)],
+            &[("final_message", Text), ("artifacts", Json)],
         );
         add(
             "shell",

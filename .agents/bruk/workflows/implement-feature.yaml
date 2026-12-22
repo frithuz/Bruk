@@ -488,9 +488,9 @@ states:
             type: bruk.when
             params:
               expr: >-
-                (starts_with(trim(event.output.output ?? ''), 'OPEN_PR\n') ||
-                 starts_with(trim(event.output.output ?? ''), 'OPEN_PR\r\n')) &&
-                ends_with(trim(event.output.output), '\nFixes: ' + inputs.issue.key)
+                (starts_with(trim(event.output.final_message ?? ''), 'OPEN_PR\n') ||
+                 starts_with(trim(event.output.final_message ?? ''), 'OPEN_PR\r\n')) &&
+                ends_with(trim(event.output.final_message), '\nFixes: ' + inputs.issue.key)
           target: check_bump
         - target: request_failed
   request_failed:
@@ -498,14 +498,14 @@ states:
       id: request_failed
       src: bruk.fail
       input:
-        message: "Could not prepare a pull request for {{ inputs.issue.key }}. {{ steps.pull_request.output ?? '' }}"
+        message: "Could not prepare a pull request for {{ inputs.issue.key }}. {{ steps.pull_request.final_message ?? '' }}"
   check_bump:
     always:
       - guard:
           type: bruk.when
           params:
             expr: >-
-              contains(steps.pull_request.output, '\nVersion-Bump: Major')
+              contains(steps.pull_request.final_message, '\nVersion-Bump: Major')
         target: approve_major
       - target: publish
   approve_major:
@@ -518,7 +518,7 @@ states:
           The commit skill requires approval for a Major version bump.
           Review the breaking change, migration and proposed trailers before publishing.
 
-          {{ steps.pull_request.output }}
+          {{ steps.pull_request.final_message }}
       onDone:
         - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           actions: [{type: bruk.assign, params: {field: major_approval, value: approve}}]
@@ -536,7 +536,7 @@ states:
       src: bruk.shell
       input:
         env:
-          PR_REQUEST: "{{ steps.pull_request.output }}"
+          PR_REQUEST: "{{ steps.pull_request.final_message }}"
           MAJOR_APPROVAL: "{{ context.major_approval }}"
         command: bash .agents/bruk/scripts/open-pull-request.sh
       onDone:
