@@ -20,8 +20,12 @@ GIT_CONFIG_NOSYSTEM = { value = "1", force = true }
 [profile.release]
 strip = false
 
+# `nsh package` defaults to fat LTO with one codegen unit. ThinLTO lets the
+# macOS build optimize in parallel and uses less memory during the final link.
 [profile.runner]
 inherits = "release"
+lto = "thin"
+codegen-units = 16
 strip = false
 
 # >>> pnpm-managed cargo sources >>>

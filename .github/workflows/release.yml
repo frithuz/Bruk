@@ -176,8 +176,7 @@ jobs:
       SCCACHE_IDLE_TIMEOUT: "0"
       # Match test.yml so the bundle checks can reuse CI's cached crates.
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
-    # nsh packages the app with full link-time optimization, which took the package step 45 minutes
-    # on nsh 0.8.1. The app and standalone verifier need separate notary submissions.
+    # Allow for a cold build and separate notary submissions for the app and standalone verifier.
     timeout-minutes: 140
     permissions:
       contents: read
