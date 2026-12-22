@@ -72,7 +72,10 @@ impl Fixture {
             "options": values.iter().map(|v| json!({"name":v,"value":v})).collect::<Vec<_>>()})
         };
         let fake = FakeAcpAgent::new().with_config_options(json!([
-            select("mode", &["agent","read-only","workspace-write","agent-full-access"]),
+            select("mode", &[
+                "agent", "read-only", "workspace-write", "agent-full-access",
+                "permission-profile:bruk-workspace", "permission-profile:other",
+            ]),
             select("model", &["default","small"]),
             select("reasoning_effort", &["low","ultra"]),
             select("fast-mode", &["off","on"]),
@@ -126,6 +129,22 @@ impl Fixture {
             SessionEnvToken::new("chat"),
         )
     }
+
+    fn install_with_runtime(&self, runtime: &str) {
+        let store = self.agent.installer.store();
+        install(store, &self.ctx, "2.16.1", ENTRY);
+        let package = store
+            .version_dir(&self.ctx, "2.16.1")
+            .unwrap()
+            .join("node_modules/@openai/codex");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            json!({"version": runtime}).to_string(),
+        )
+        .unwrap();
+    }
+
     fn open_and_close(&self, request: SessionStartRequest) -> Result<(), AgentError> {
         self.agent
             .open_session(
@@ -371,6 +390,148 @@ fn new_resume_and_load_apply_the_session_policy() {
 }
 
 #[test]
+fn workspace_sockets_are_private_to_each_open_and_removed_on_close() {
+    let f = Fixture::new();
+    f.install_with_runtime("0.178.0");
+    fs::create_dir(f.workspace.join(".codex")).unwrap();
+    fs::write(
+        f.workspace.join(".codex/config.toml"),
+        r#"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+approvals_reviewer = "auto_review"
+[features]
+network_proxy = false
+"#,
+    )
+    .unwrap();
+    let open = |request| {
+        let session = f
+            .agent
+            .open_session(
+                &f.ctx,
+                request,
+                Arc::new(RecordingSessionCallbacks::new()),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let mode = session
+            .config_options()
+            .into_iter()
+            .find(|o| o.id == "mode")
+            .unwrap();
+        assert_eq!(mode.current_value, "permission-profile:bruk-workspace");
+        let choices = values(&mode.choices);
+        assert!(choices.contains(&mode.current_value));
+        assert!(!choices.iter().any(|v| v == "permission-profile:other"));
+        let config = last_codex_config(&f);
+        let dir = PathBuf::from(
+            config["shell_environment_policy"]["set"]["TMPDIR"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(dir.is_dir() && dir.as_os_str().len() <= 73);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let target = dir.canonicalize().unwrap();
+        assert_eq!(config["default_permissions"], ":read-only");
+        assert_eq!(config["approval_policy"], "on-request");
+        assert_eq!(config["approvals_reviewer"], "user");
+        assert_eq!(config["features"]["network_proxy"], true);
+        assert_eq!(config["sandbox_workspace_write"]["network_access"], false);
+        assert_eq!(
+            config["permissions"],
+            json!({
+                "bruk-workspace": {
+                    "extends": ":workspace",
+                    "network": {
+                        "enabled": true, "domains": {}, "allow_local_binding": false,
+                        "allow_upstream_proxy": false, "enable_socks5": false,
+                        "unix_sockets": { (target.to_str().unwrap()): "allow" }
+                    }
+                }
+            })
+        );
+        (session, dir)
+    };
+    let (first, dir) = open(f.request());
+    let (second, other) = open(f.request());
+    assert_ne!(dir, other);
+    let shared = f.config();
+    assert_eq!(shared["default_permissions"].as_str(), Some(":read-only"));
+    assert_eq!(
+        shared["permissions"].as_table().unwrap(),
+        &toml::toml! {
+            [bruk-workspace]
+            extends = ":workspace"
+        }
+    );
+    assert!(shared["features"].get("network_proxy").is_none());
+    let id = first.session_id().to_owned();
+    first.close().unwrap();
+    drop(first);
+    assert!(!dir.exists() && other.is_dir());
+    for replay in [false, true] {
+        let mut request = f.request().with_replay_history(replay);
+        request.resume_session_id = Some(id.clone());
+        let (resumed, new_dir) = open(request);
+        assert_ne!(new_dir, other);
+        resumed.close().unwrap();
+        drop(resumed);
+        assert!(!new_dir.exists());
+    }
+    second.close().unwrap();
+    drop(second);
+    assert!(!other.exists());
+
+    // Refusing the required mode must fail the open and release the directory too.
+    f.fake.refuse_option("mode");
+    assert!(f.open_and_close(f.request()).is_err());
+    let failed = last_codex_config(&f);
+    let tmp = failed["shell_environment_policy"]["set"]["TMPDIR"]
+        .as_str()
+        .unwrap();
+    assert!(!Path::new(tmp).exists());
+}
+
+#[test]
+fn only_verified_workspace_sessions_without_inherited_proxy_rules_get_sockets() {
+    let check = |f: &Fixture, sandbox_mode, mode: &str| {
+        let mut request = f.request();
+        request.sandbox_mode = sandbox_mode;
+        f.open_and_close(request).unwrap();
+        let config = last_codex_config(f);
+        assert_eq!(config["sandbox_workspace_write"]["network_access"], false);
+        assert!(config.get("permissions").is_none());
+        assert!(config["features"].get("network_proxy").is_none());
+        assert!(config["shell_environment_policy"].get("set").is_none());
+        assert_eq!(
+            f.fake.received("session/set_config_option").last().unwrap()["value"],
+            mode
+        );
+    };
+    let f = Fixture::new();
+    f.install_with_runtime("0.177.4");
+    check(&f, SandboxMode::WorkspaceWrite, "workspace-write");
+    let f = Fixture::new();
+    f.install_with_runtime("0.178.0");
+    check(&f, SandboxMode::ReadOnly, "read-only");
+    check(&f, SandboxMode::FullAccess, "agent-full-access");
+    fs::create_dir(f.workspace.join(".codex")).unwrap();
+    for settings in [
+        "[features.network_proxy.unix_sockets]\n'/tmp' = 'allow'",
+        "[permissions.bruk-workspace.network.domains]\n'example.test' = 'allow'",
+        "[profiles.other.features.network_proxy]\nallow_local_binding = true",
+    ] {
+        fs::write(f.workspace.join(".codex/config.toml"), settings).unwrap();
+        check(&f, SandboxMode::WorkspaceWrite, "workspace-write");
+    }
+}
+
+#[test]
 fn bruks_own_server_goes_in_codex_config_and_not_in_acp() {
     use factory_module_api::agent::{McpServerConfig, McpServerTransport};
 
@@ -526,7 +687,8 @@ fn concurrent_worktrees_keep_their_canonical_trusted_entries() {
             .with_project_root(&f.workspace);
             scope.spawn(move || {
                 let home = LockedHome::open(&ctx, &CancelToken::new()).unwrap();
-                home.write_config(Some(&request), "macos", None).unwrap();
+                home.write_config(Some(&request), "macos", false, None)
+                    .unwrap();
             });
         }
     });
@@ -1106,11 +1268,10 @@ fn a_repository_config_too_large_to_check_stops_the_session_before_codex_starts(
 
 #[test]
 fn repository_servers_come_from_every_codex_config_up_to_the_repositorys_root() {
-    use crate::home::RepositoryServers;
+    use crate::home::RepositoryConfig;
 
-    let off = |request: &SessionStartRequest| {
-        Value::Object(RepositoryServers::read(request).unwrap().off)
-    };
+    let off =
+        |request: &SessionStartRequest| Value::Object(RepositoryConfig::read(request).unwrap().off);
 
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
@@ -1164,7 +1325,7 @@ command = 'outside'
             env: Default::default(),
         },
     ));
-    assert!(matches!(RepositoryServers::read(&with_bruk),
+    assert!(matches!(RepositoryConfig::read(&with_bruk),
         Err(AgentError::McpServerFailed { server_name, blocks_session: true, .. }) if server_name == "bruk"));
 
     // Outside a repository, only the working directory's own.

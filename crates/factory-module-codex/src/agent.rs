@@ -7,7 +7,7 @@ use std::{
 use factory_acp::{
     choices::SessionChoices,
     client::{AcpConnection, ClientOptions, SessionOptions},
-    install::{NpmAgentInstaller, NpmAgentSpec},
+    install::{NpmAgentInstaller, NpmAgentSpec, package_version},
     registry::RegistryClient,
     sign_in::codex as login,
     toolchain::Toolchain,
@@ -17,7 +17,8 @@ use factory_module_api::{
     agent::{
         AccountMethod, AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEventSink, AuthMethod, AuthStatus, InstallRequest,
-        InstallStatus, LoginOwnership, PromptCapabilities, SessionStartRequest, SignInRequest,
+        InstallStatus, LoginOwnership, PromptCapabilities, SandboxMode, SessionStartRequest,
+        SignInRequest,
     },
     settings::{Notice, NoticeTone, SettingActionOutcome, SettingsMap, SettingsSchema},
 };
@@ -25,7 +26,7 @@ use factory_module_api::{
 use crate::{
     PROVIDER_ID, REGISTRY_ID,
     adapter::{CodexAdapter, TurnFailures},
-    home::{LockedHome, RepositoryServers, storage_error},
+    home::{LockedHome, RepositoryConfig, command_temp_dir, has_system_config, storage_error},
     session::CodexSession,
     settings,
 };
@@ -185,7 +186,7 @@ impl CodexAgent {
     /// [`Self::connect`], its sessions' event filters leaving the error codex-acp ends a turn
     /// with in `failures` ([`CodexSession`]).
     ///
-    /// Check the repository's MCP entries before launching Codex ([`RepositoryServers::read`]).
+    /// Check the repository's MCP entries before launching Codex ([`RepositoryConfig::read`]).
     fn connect_with(
         &self,
         ctx: &ModuleContext,
@@ -195,21 +196,44 @@ impl CodexAgent {
         callbacks: Option<&dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<AcpConnection>, AgentError> {
-        let servers = match request {
-            Some(request) => RepositoryServers::read(request)?,
-            None => RepositoryServers::default(),
+        let repository = match request {
+            Some(request) => RepositoryConfig::read(request)?,
+            None => RepositoryConfig::default(),
         };
         let launch = self.installer.launch(ctx)?;
-        let native =
-            callbacks.and_then(|cb| crate::native::for_launch(&launch, &home.path, ctx.host(), cb));
-        home.write_config(request, &ctx.host().os, native.as_ref())?;
-        let spec = home.process(launch.process_spec(), request, &servers, native.as_ref())?;
+        let runtime = package_version(
+            &launch.install_dir,
+            "@agentclientprotocol/codex-acp",
+            "@openai/codex",
+        );
+        let native = callbacks.and_then(|cb| {
+            crate::native::for_launch(&launch, runtime.as_deref()?, &home.path, ctx.host(), cb)
+        });
+        // An adapter that ignores the proxy feature could grant direct network
+        // access. Keep the network-off mode until the pair has been verified.
+        let socket_profile = ctx.host().os == "macos"
+            && launch.version == "2.16.1"
+            && runtime.as_deref() == Some("0.178.0")
+            && !has_system_config();
+        let temp_dir = (socket_profile
+            && !repository.overrides_proxy
+            && request.is_some_and(|r| r.sandbox_mode == SandboxMode::WorkspaceWrite))
+        .then(command_temp_dir)
+        .transpose()?;
+        home.write_config(request, &ctx.host().os, socket_profile, native.as_ref())?;
+        let spec = home.process(
+            launch.process_spec(),
+            request,
+            &repository,
+            temp_dir.as_ref(),
+            native.as_ref(),
+        )?;
         // Codex gives each MCP server 30 s to start (its `startup_timeout_sec` default), but
         // `codex-acp` answers `session/new` without waiting for them unless asked to with
         // `_meta.mcpStartupAwaitTimeoutMs`, which Bruk doesn't send. So opening keeps the usual
         // limit, and a server that fails comes after the session opens, as a failed
         // `mcp__<server>__startup` tool call (`StartupReports`), but for one in `CODEX_CONFIG`
-        // (`servers.moved`), which codex-acp 2.13.0 doesn't report.
+        // (`repository.moved`), which codex-acp 2.13.0 doesn't report.
         let options = ClientOptions::for_host(ctx.host()).with_elicitation_url(true);
         let linked = match login::PrivateLogin::read(&home.path).map_err(storage_error)? {
             login::PrivateLogin::Linked { target } => Some((home.path.clone(), target)),
@@ -224,9 +248,10 @@ impl CodexAgent {
             options,
             Arc::new(CodexAdapter {
                 _launch: launch,
+                temp_dir,
                 linked,
                 failures,
-                moved_servers: servers.moved_names(),
+                moved_servers: repository.moved_names(),
             }),
             cancel,
         )
@@ -337,7 +362,7 @@ impl AgentProvider for CodexAgent {
                 "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "CODEX_HOME", "CODEX_CONFIG", "CHATGPT_BASE_URL",
                 "CODEX_AUTH_TOKEN", "OPENAI_AUTH_TOKEN", "CODEX_ACCESS_TOKEN"])
             .with_caveat(Notice::new("temporary-files", NoticeTone::Info, "Writable temporary folders",
-                "Workspace-write sessions can write to /tmp and $TMPDIR."))
+                "Workspace-write sessions can write to /tmp and $TMPDIR. With a supported Codex version and no conflicting proxy settings, commands can use Unix sockets in a private $TMPDIR. Bruk removes it when the session ends."))
             .with_caveat(Notice::new("keychain-login", NoticeTone::Info, "Codex logins in the Keychain",
                 "Bruk and named Bruk Dev profiles can link your Codex CLI login from auth.json in $CODEX_HOME or ~/.codex. A fresh Bruk Dev session always signs in separately. If your CLI keeps its login in the Keychain, sign in separately here."))
             .with_caveat(Notice::new("login-file", NoticeTone::Warning, "Shell access to credentials",

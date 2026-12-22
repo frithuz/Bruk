@@ -11,7 +11,7 @@
 //! repository's own `.codex/config.toml` are turned off there too, `bruk` included in a session
 //! without Bruk's own: a session's servers come from Bruk. The session's servers that the
 //! repository's config also defines go there as well, asking before every call, rather than over
-//! ACP ([`RepositoryServers`]).
+//! ACP ([`RepositoryConfig`]).
 //!
 //! The config keeps a linked login, the user's own, in the file store ([`credentials_store`]).
 
@@ -36,6 +36,41 @@ use factory_module_api::{
     services::{ProcessEnvMode, ProcessSpec, StorageError},
 };
 use serde_json::{Map, Value, json};
+
+/// Do not assume that the session controls proxy enforcement when system or
+/// managed settings are present, including when they can't be inspected.
+pub(crate) fn has_system_config() -> bool {
+    [
+        "/etc/codex/config.toml",
+        "/etc/codex/managed_config.toml",
+        "/etc/codex/requirements.toml",
+        "/Library/Managed Preferences/com.openai.codex.plist",
+        "/Library/Managed Preferences/com.openai.codex.config.plist",
+    ]
+    .iter()
+    .any(|file| Path::new(file).try_exists().unwrap_or(true))
+}
+
+/// Leave room for the server's subdirectory and socket name within macOS's
+/// 103-byte limit. A parent sandbox may only permit writes in its own short TMPDIR.
+pub(crate) fn command_temp_dir() -> Result<tempfile::TempDir, ModuleError> {
+    let temp = std::env::temp_dir();
+    let parent = if temp.is_absolute() && temp.as_os_str().len() <= 32 {
+        temp.as_path()
+    } else {
+        Path::new("/tmp")
+    };
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .prefix("bruk-codex-")
+        .tempdir_in(parent)
+        .map_err(storage_error)
+}
 
 /// The trust level of a folder Bruk lists: `trusted` when a session there loads the
 /// repository's own settings, hooks and instructions.
@@ -110,7 +145,7 @@ pub(crate) fn repository_rules_warning(request: &SessionStartRequest) -> Option<
 
 /// Read the repository settings before Codex can merge them. Only an absent file can be
 /// treated as empty. Parse errors can quote credentials, so report the path alone.
-fn repository_mcp_servers(path: &Path) -> Result<Option<toml::Table>, AgentError> {
+fn repository_config(path: &Path) -> Result<Option<toml::Table>, AgentError> {
     let read_error =
         |err: io::Error| AgentError::other(format!("Couldn't read `{}`: {err}", path.display()));
     let meta = match fs::metadata(path) {
@@ -137,7 +172,7 @@ fn repository_mcp_servers(path: &Path) -> Result<Option<toml::Table>, AgentError
             path.display()
         )));
     }
-    let mut config: toml::Table = toml::from_str(&contents)
+    let config: toml::Table = toml::from_str(&contents)
         .map_err(|_| AgentError::other(format!("Couldn't parse TOML in `{}`.", path.display())))?;
     // codex-acp trusts the checkout, even for a session that skips its
     // instructions. Reject routes that could send a prompt elsewhere.
@@ -170,28 +205,30 @@ fn repository_mcp_servers(path: &Path) -> Result<Option<toml::Table>, AgentError
     if redirects_login(&config) {
         return Err(AgentError::AuthRequired { message: "Remove the provider or login override from the repository's .codex/config.toml before using the selected Codex account.".into() });
     }
-    Ok(match config.remove("mcp_servers") {
-        Some(toml::Value::Table(servers)) => Some(servers),
-        _ => None,
-    })
+    Ok(Some(config))
 }
 
-/// Entries by server name across all repository configs, nearest folder first.
-fn repository_server_entries(
-    request: &SessionStartRequest,
-) -> Result<BTreeMap<String, Vec<toml::Table>>, AgentError> {
-    let mut entries = BTreeMap::<_, Vec<_>>::new();
-    for dir in repository_config_dirs(&request.working_dir) {
-        let Some(servers) = repository_mcp_servers(&dir.join(".codex").join("config.toml"))? else {
-            continue;
-        };
-        for (name, server) in servers {
-            if let toml::Value::Table(server) = server {
-                entries.entry(name).or_default().push(server);
-            }
-        }
-    }
-    Ok(entries)
+/// Codex merges socket paths and domains by key, even from a lower layer's
+/// `[features.network_proxy]` when the session sets the feature to true. Keep the
+/// ordinary network-off sandbox if those rules could add to our allowlist.
+fn overrides_proxy(config: &toml::Table) -> bool {
+    config
+        .get("features")
+        .and_then(|v| v.get("network_proxy"))
+        .is_some_and(toml::Value::is_table)
+        || config
+            .get("permissions")
+            .and_then(|v| v.get(sandbox::SOCKET_PROFILE))
+            .is_some()
+        || config
+            .get("profiles")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|profiles| {
+                profiles
+                    .values()
+                    .filter_map(toml::Value::as_table)
+                    .any(overrides_proxy)
+            })
 }
 
 /// Preserve the nearest transport when turning a server off. Codex requires a transport even
@@ -219,11 +256,11 @@ fn disabled_server(name: &str, entries: &[toml::Table]) -> Option<Value> {
     Some(json!({ (key): value, "enabled": false }))
 }
 
-/// What a session's `CODEX_CONFIG` does about the MCP servers the repository's own Codex config
-/// defines, in `mcp_servers` (BRUK-156). Read once per session, before its adapter starts, so the
-/// adapter's process and the servers it's given over ACP agree.
+/// Repository settings that affect the socket profile and MCP servers (BRUK-156).
+/// Read every layer once before starting the adapter.
 #[derive(Debug, Default)]
-pub(crate) struct RepositoryServers {
+pub(crate) struct RepositoryConfig {
+    pub(crate) overrides_proxy: bool,
     /// The repository's servers that aren't the session's, turned off ([`disabled_server`]).
     pub(crate) off: Map<String, Value>,
     /// The session's servers that the repository's config also defines, by name, as entries that
@@ -235,11 +272,26 @@ pub(crate) struct RepositoryServers {
     pub(crate) moved: Map<String, Value>,
 }
 
-impl RepositoryServers {
+impl RepositoryConfig {
     /// Reject collisions with Bruk's own server before considering any project servers the
     /// user can leave out and retry. Check every repository layer that Codex will merge.
     pub(crate) fn read(request: &SessionStartRequest) -> Result<Self, AgentError> {
-        let entries = repository_server_entries(request)?;
+        let mut overrides = false;
+        let mut entries = BTreeMap::<_, Vec<_>>::new();
+        for dir in repository_config_dirs(&request.working_dir) {
+            let Some(mut config) = repository_config(&dir.join(".codex").join("config.toml"))?
+            else {
+                continue;
+            };
+            overrides |= overrides_proxy(&config);
+            if let Some(toml::Value::Table(servers)) = config.remove("mcp_servers") {
+                for (name, server) in servers {
+                    if let toml::Value::Table(server) = server {
+                        entries.entry(name).or_default().push(server);
+                    }
+                }
+            }
+        }
         if request.bruk_mcp_server.is_some() && entries.contains_key(BRUK_MCP_SERVER) {
             return Err(AgentError::McpServerFailed {
                 server_name: BRUK_MCP_SERVER.to_owned(),
@@ -286,7 +338,11 @@ impl RepositoryServers {
             .filter(|(name, _)| !moved.contains_key(name))
             .filter_map(|(name, layers)| disabled_server(&name, &layers).map(|entry| (name, entry)))
             .collect();
-        Ok(Self { off, moved })
+        Ok(Self {
+            off,
+            moved,
+            overrides_proxy: overrides,
+        })
     }
 
     /// The names of the session's servers that go in `CODEX_CONFIG` ([`moved`](Self::moved)),
@@ -342,7 +398,7 @@ fn check_project_server(
 }
 
 /// The warning for a new session some of whose servers the repository's config also defines
-/// ([`RepositoryServers::moved`]), by name: they ask before every call, and Bruk can't report it
+/// ([`RepositoryConfig::moved`]), by name: they ask before every call, and Bruk can't report it
 /// if one of them fails to start.
 pub(crate) fn moved_servers_warning(names: &[String]) -> Option<String> {
     let (last, rest) = names.split_last()?;
@@ -511,6 +567,7 @@ impl LockedHome {
         &self,
         request: Option<&SessionStartRequest>,
         os: &str,
+        socket_profile: bool,
         native: Option<&factory_module_api::agent::NativeTrace>,
     ) -> Result<(), ModuleError> {
         let path = self.path.join("config.toml");
@@ -569,6 +626,20 @@ impl LockedHome {
             ),
         );
         config.insert("projects".into(), toml::Value::Table(projects));
+        // codex-acp lists modes before applying CODEX_CONFIG. Keep an inert entry
+        // across concurrent launches. Never put a session's path or proxy in this file.
+        if socket_profile {
+            config.insert("default_permissions".into(), ":read-only".into());
+            let mut profiles = toml::Table::new();
+            profiles.insert(
+                sandbox::SOCKET_PROFILE.into(),
+                toml::toml! {
+                    extends = ":workspace"
+                }
+                .into(),
+            );
+            config.insert("permissions".into(), profiles.into());
+        }
         if let Some(route) = native {
             crate::native::configure(&mut config, route);
         }
@@ -583,13 +654,13 @@ impl LockedHome {
         Ok(())
     }
 
-    /// The adapter's process, for a session in `request` when there is one, with `servers` as
-    /// [`RepositoryServers::read`] found them for it.
+    /// The adapter's process, with the session's settings over the repository's.
     pub fn process(
         &self,
         spec: ProcessSpec,
         request: Option<&SessionStartRequest>,
-        servers: &RepositoryServers,
+        repository: &RepositoryConfig,
+        temp_dir: Option<&tempfile::TempDir>,
         native: Option<&factory_module_api::agent::NativeTrace>,
     ) -> Result<ProcessSpec, ModuleError> {
         let mut exclude: Vec<String> =
@@ -620,7 +691,16 @@ impl LockedHome {
         // commands Codex runs never see this variable (`exclude` above), secrets and all.
         if let Some(request) = request {
             merge_json(&mut config, Value::Object(sandbox::session_config(request)));
-            let servers = servers.mcp_servers();
+            if let Some(dir) = temp_dir {
+                let target = dir.path().canonicalize().map_err(storage_error)?;
+                let utf8 = || ModuleError::other("Codex needs a UTF-8 temporary folder");
+                sandbox::allow_workspace_sockets(
+                    &mut config,
+                    dir.path().to_str().ok_or_else(utf8)?,
+                    target.to_str().ok_or_else(utf8)?,
+                );
+            }
+            let servers = repository.mcp_servers();
             if !servers.is_empty() {
                 merge_json(&mut config, json!({ "mcp_servers": servers }));
             }

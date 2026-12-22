@@ -1,6 +1,6 @@
 //! App-server reads its exporter before thread/start. Only the local
 //! endpoint belongs in the generated file. A fresh process owns each parent.
-use factory_acp::install::{AgentLaunch, package_version};
+use factory_acp::install::AgentLaunch;
 use factory_module_api::{
     HostInfo, ProviderLogins,
     agent::{AgentSessionCallbacks, NativeTrace},
@@ -8,10 +8,9 @@ use factory_module_api::{
 };
 use std::{fs, path::Path};
 
-const PACKAGE: &str = "@agentclientprotocol/codex-acp";
-
 pub(super) fn for_launch(
     launch: &AgentLaunch,
+    runtime: &str,
     home: &Path,
     host: &HostInfo,
     callbacks: &dyn AgentSessionCallbacks,
@@ -22,31 +21,18 @@ pub(super) fn for_launch(
     {
         return None;
     }
-    let runtime = package_version(&launch.install_dir, PACKAGE, "@openai/codex")?;
-    callbacks.on_codex_launch(&launch.version, &runtime);
-    if !callbacks.native_trace_requested() || !local_policy(home, host.provider_logins) {
+    callbacks.on_codex_launch(&launch.version, runtime);
+    if !callbacks.native_trace_requested()
+        || crate::home::has_system_config()
+        || !local_account(home, host.provider_logins)
+    {
         return None;
     }
-    callbacks.native_trace(&launch.version, &runtime, None)
+    callbacks.native_trace(&launch.version, runtime, None)
 }
 
 // Avoid replacing system, MDM and cloud-account policy with a private
 // route. Unknown account modes and inaccessible policy files fail closed.
-fn local_policy(home: &Path, logins: ProviderLogins) -> bool {
-    if [
-        "/etc/codex/config.toml",
-        "/etc/codex/managed_config.toml",
-        "/etc/codex/requirements.toml",
-        "/Library/Managed Preferences/com.openai.codex.plist",
-        "/Library/Managed Preferences/com.openai.codex.config.plist",
-    ]
-    .iter()
-    .any(|file| Path::new(file).try_exists().unwrap_or(true))
-    {
-        return false;
-    }
-    local_account(home, logins)
-}
 fn local_account(home: &Path, logins: ProviderLogins) -> bool {
     let path = home.join("auth.json");
     match fs::symlink_metadata(&path) {

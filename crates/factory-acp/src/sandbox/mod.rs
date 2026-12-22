@@ -15,7 +15,7 @@
 //! | Bruk mode | Claude | Codex | Antigravity |
 //! |---|---|---|---|
 //! | Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; the host reverts whatever changes anyway |
-//! | Workspace write | `acceptEdits` with the command sandbox on, `default` without it or when the tool lists keep it from some commands | `workspace-write` | `default`, every command a sandbox escape |
+//! | Workspace write | `acceptEdits` with the command sandbox on, `default` without it or when the tool lists keep it from some commands | [`codex::SOCKET_MODE`] when supported, otherwise `workspace-write` | `default`, every command a sandbox escape |
 //! | Full access | `default` with the command sandbox off; the host allows each request once | `agent-full-access` | `default` with `--dangerously-skip-permissions` |
 //!
 //! A command that would run outside any sandbox is a sandbox escape
@@ -24,12 +24,9 @@
 //! sandbox doesn't work, and every Antigravity command, since Bruk runs the CLI without its command sandbox. In a
 //! workspace-write step the project's sandbox-escape policy decides them (BRUK-89, BRUK-93).
 //!
-//! A command that starts a local server or writes temporary files, as a test suite does, runs in a
-//! workspace-write step's sandbox on Claude, which lets it listen on and connect to local ports and
-//! use files and Unix sockets in its `TMPDIR`. Codex's sandbox lets it write to `/tmp` and `$TMPDIR` but
-//! keeps it off the network, local ports included, so one that needs a port asks to escalate
-//! (Codex 0.172's `allow_local_binding` is a setting of its network proxy, which Bruk leaves off).
-//! Antigravity's commands run outside any sandbox.
+//! In workspace write, Claude and supported Codex sessions can run tests that use Unix sockets
+//! in their private `TMPDIR`. Claude also permits local ports (BRUK-228). Codex keeps those
+//! blocked and its proxy allows no domains. Antigravity runs without a command sandbox.
 //!
 //! An agent module returns its agent's mode from
 //! [`AcpAdapter::session_mode`](crate::client::AcpAdapter::session_mode). The client sets it after

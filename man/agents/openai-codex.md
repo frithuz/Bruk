@@ -93,9 +93,8 @@ working.
 
 Bruk's private Codex config marks every folder a session works in as trusted and turns Codex's
 apps and plugins off, so Codex loads the repository's own `.codex` config, rules and
-`AGENTS.override.md` (or `AGENTS.md`), as it would in your checkout. Each session runs in Codex's
-`read-only`, `workspace-write` or `agent-full-access` mode, as the step's or chat's sandbox mode
-says, never `agent` (Auto review).
+`AGENTS.override.md` (or `AGENTS.md`), as it would in your checkout. Bruk applies the step's or
+chat's [sandbox mode](#sandbox) and never selects Auto review.
 
 Bruk's settings win where the repository's config would loosen a session: its `sandbox_mode` and
 `approval_policy` don't replace the session's mode, which is set once the session opens; its
@@ -157,6 +156,12 @@ to leave the sandbox like any other. See [Network access and sandbox escapes](ne
 
 Workspace-write sessions can also write to `/tmp` and `$TMPDIR`, and sandboxed commands can read
 `$CODEX_HOME/auth.json`, your own Codex credentials included when the login is linked.
+
+With codex-acp 2.16.1 and Codex 0.178.0 on macOS, tests can create and connect to Unix sockets
+inside the session's private `$TMPDIR`. Bruk removes this folder when the session ends. Local TCP
+ports and external hosts stay blocked. Bruk keeps sockets blocked on other versions, when it
+finds system-wide Codex settings, or when the repository defines a `[features.network_proxy]`
+table or a `[permissions.bruk-workspace]` profile. Those settings could grant additional access.
 
 Codex's sandbox protects `.codex`, `.agents` and `.git` at the top of the working directory, and
 Codex asks before changing anything there. What it would write there loads in later sessions (its

@@ -22,13 +22,15 @@ use serde_json::{Map, Value, json};
 /// until the process is finished.
 pub(crate) struct CodexAdapter {
     pub(crate) _launch: AgentLaunch,
+    /// Keep the session's private socket root until the adapter process stops.
+    pub(crate) temp_dir: Option<tempfile::TempDir>,
     /// The private home and the user's login file it linked when Codex started, when its login
     /// was the user's own: a sign-out codex-acp reports then is that login found dead.
     pub(crate) linked: Option<(PathBuf, PathBuf)>,
     /// Where its sessions' filters leave the error codex-acp ended a turn with.
     pub(crate) failures: TurnFailures,
     /// The session's MCP servers it was given in `CODEX_CONFIG` because the repository's config
-    /// also defines them, sorted ([`RepositoryServers`](crate::home::RepositoryServers)): they
+    /// also defines them, sorted ([`RepositoryConfig`](crate::home::RepositoryConfig)): they
     /// aren't passed over ACP too.
     pub(crate) moved_servers: Vec<String>,
 }
@@ -45,7 +47,11 @@ impl AcpAdapter for CodexAdapter {
     }
 
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
-        Some(codex::session_mode(request.sandbox_mode).to_owned())
+        let mode = codex::session_mode(request.sandbox_mode);
+        if self.temp_dir.is_some() && mode == codex::MODE_WORKSPACE_WRITE {
+            return Some(codex::SOCKET_MODE.to_owned());
+        }
+        Some(mode.to_owned())
     }
 
     fn refine_config_option(&self, option: &mut SessionConfigOption) {
@@ -54,7 +60,7 @@ impl AcpAdapter for CodexAdapter {
                 matches!(
                     choice.value.as_str(),
                     codex::MODE_READ_ONLY | codex::MODE_WORKSPACE_WRITE | codex::MODE_FULL_ACCESS
-                )
+                ) || (self.temp_dir.is_some() && choice.value == codex::SOCKET_MODE)
             });
         }
     }

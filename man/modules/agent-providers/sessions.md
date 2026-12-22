@@ -387,7 +387,7 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
 | Bruk mode | Claude (`sandbox::claude`) | Codex (`sandbox::codex`) | Antigravity (`sandbox::antigravity`) |
 |---|---|---|---|
 | Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; Bruk reverts whatever changes anyway |
-| Workspace write | `acceptEdits` with the command sandbox on, `default` without it or when the tool lists keep it from any command | `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory, and every command is a sandbox escape |
+| Workspace write | `acceptEdits` with the command sandbox on, `default` without it or when the tool lists keep it from any command | `permission-profile:bruk-workspace` when [session sockets](../../agents/openai-codex.md#sandbox) are supported, otherwise `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory, and every command is a sandbox escape |
 | Full access | `default` with the command sandbox off; Bruk allows each request once | `agent-full-access` | `default` with `--dangerously-skip-permissions` at launch |
 
 - **Claude.** Write `sandbox::claude::config_settings()` to `<CLAUDE_CONFIG_DIR>/settings.json`:
@@ -411,6 +411,11 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   server are waiting names only the server. Declare `refusal_cancels_turn`, since refusing ends
   the whole turn, and `protected_folders` (`.codex`, `.agents`, `.git`), so Bruk asks or refuses
   rather than approving the edits Codex's sandbox protects.
+  For session sockets, register the profile name in the private home so the adapter lists it.
+  Keep the socket path in the session's `CODEX_CONFIG` only. The profile extends `:workspace`
+  and requires Codex's network proxy with no allowed domains. Verify proxy enforcement before
+  enabling the profile on another version. Without the proxy, enabling the profile's network
+  would give commands direct network access.
 - **Antigravity.** Keep `enforces_read_only` off and let Bruk run read-only sessions in a
   throwaway copy or check a dedicated worktree. The CLI process and its children inherit the
   session’s macOS file-access restrictions. `antigravity::refine_permission`

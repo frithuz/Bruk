@@ -4,7 +4,10 @@
 //!   writes outside the workspace included, without asking. Bruk never uses it: the adapter starts
 //!   sessions in `read-only` ([`INITIAL_MODE_ENV`]), and the client sets the step's mode after every
 //!   open, because a reopened session comes back in its starting mode.
-//! - In `read-only` and `workspace-write` the sandbox stops what isn't allowed, and the model asks
+//! - On versions with a verified network proxy, workspace write uses [`SOCKET_MODE`].
+//!   It extends Codex's workspace protections with Unix sockets in the session's temporary
+//!   folder. The built-in [`MODE_WORKSPACE_WRITE`] keeps networking entirely off.
+//! - In `read-only` and workspace write the sandbox stops what isn't allowed, and the model asks
 //!   to escalate: an `execute` request that, approved, runs the command with no sandbox at all,
 //!   not merely with the access it lacked. Every Codex `execute` request is one, so they all get
 //!   [`escapes_sandbox`](PermissionRequest::escapes_sandbox) ([`refine_permission`]).
@@ -70,6 +73,11 @@ pub const MODE_READ_ONLY: &str = "read-only";
 /// `workspace-write` ("Workspace access"): edits and shell writes in the workspace, `/tmp` and
 /// `$TMPDIR` don't ask; anything else asks to escalate.
 pub const MODE_WORKSPACE_WRITE: &str = "workspace-write";
+/// A named permission profile. The adapter discovers its name in the private home before
+/// it reads the session's overrides. Only the overrides carry a socket grant.
+pub const SOCKET_PROFILE: &str = "bruk-workspace";
+/// The ACP mode that selects [`SOCKET_PROFILE`] on every new or reopened session.
+pub const SOCKET_MODE: &str = "permission-profile:bruk-workspace";
 /// `agent-full-access` ("Full access"): nothing asks, nothing is sandboxed.
 pub const MODE_FULL_ACCESS: &str = "agent-full-access";
 /// `agent` ("Auto review"), where Codex's reviewer model approves actions. Never used.
@@ -138,6 +146,33 @@ pub fn session_config(request: &SessionStartRequest) -> Map<String, Value> {
         config.insert("mcp_servers".to_owned(), servers);
     }
     config
+}
+
+/// Add a private socket directory to a workspace-write session's `CODEX_CONFIG`.
+/// Only use with a compatible adapter and a profile free of inherited proxy rules.
+/// Codex 0.178 requires an active proxy for the socket allowlist. Without the proxy,
+/// `network.enabled` would grant direct network access. The proxy permits no domains.
+///
+/// Keep the initial profile read-only, even over a repository's `sandbox_mode`. The
+/// adapter selects [`SOCKET_MODE`] for the turn. Named profiles inherit approval policy,
+/// so pin that too. Set TMPDIR only for commands so Xcode can still write its caches
+/// in the original system temporary directory.
+pub fn allow_workspace_sockets(config: &mut Value, temp_dir: &str, socket_root: &str) {
+    config["default_permissions"] = json!(":read-only");
+    config["approval_policy"] = json!("on-request");
+    config["features"]["network_proxy"] = json!(true);
+    config["shell_environment_policy"]["set"]["TMPDIR"] = json!(temp_dir);
+    config["permissions"][SOCKET_PROFILE] = json!({
+        "extends": ":workspace",
+        "network": {
+            "enabled": true,
+            "domains": {},
+            "allow_local_binding": false,
+            "allow_upstream_proxy": false,
+            "enable_socks5": false,
+            "unix_sockets": { (socket_root): "allow" }
+        }
+    });
 }
 
 /// The approval mode that has Codex ask before calling an MCP tool: in read-only and
