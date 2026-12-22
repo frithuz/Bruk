@@ -3199,6 +3199,382 @@ fn workflow_inspectors_resize_with_the_keyboard_and_keep_their_width_when_hidden
     }
 }
 
+/// The Run page's divider between the workflow diagram and the tabs below it (BRUK-915).
+const RUN_DIVIDER_HANDLE: &str = "role:adjustable[Run diagram divider]";
+/// The divider's keyboard grip, the Tab stop the split helpers give each divider.
+const RUN_DIVIDER_GRIP: &str = "id:split-Run diagram divider";
+/// The panel above the divider, holding the workflow diagram.
+const DIAGRAM_PANEL: &str = "id:wf-run-diagram-panel";
+/// The panel below the divider, holding the tab bar and the selected tab's content.
+const DETAIL_PANEL: &str = "id:wf-run-detail-panel";
+
+/// Opens api-gateway's Release prep run #42, a running run with a step selected, its Output tab
+/// and the steering composer, and waits for its split to be laid out.
+fn open_release_prep_run_42(app: &mut App) {
+    app.press("id:sidebar-workflow-1-release-prep").unwrap();
+    app.wait_for("api-gateway · Run #42").unwrap();
+    app.wait_for(DIAGRAM_PANEL).unwrap();
+    app.wait_until_idle().unwrap();
+}
+
+/// Drags the divider `dy` points down (up when negative).
+fn drag_run_divider(app: &mut App, dy: f32) {
+    use nsh_core::prelude::{point, px};
+    app.drag(RUN_DIVIDER_HANDLE, point(px(0.0), px(dy)))
+        .unwrap();
+    app.wait_until_idle().unwrap();
+}
+
+fn edges_of(app: &App, selector: &str) -> Edges {
+    Layout::of(app.screen()).edges(selector)
+}
+
+fn height_of(app: &App, selector: &str) -> f32 {
+    edges_of(app, selector).height()
+}
+
+#[track_caller]
+fn assert_points(actual: f32, expected: f32, what: &str) {
+    assert!(
+        (actual - expected).abs() < 0.5,
+        "{what}: expected {expected}, observed {actual}"
+    );
+}
+
+/// Whether a vertical scroll view lying inside `panel` holds more than it shows, so what overflows
+/// the panel scrolls within it.
+fn scrolls_within(app: &App, panel: &str) -> bool {
+    let around = edges_of(app, panel);
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|node| !node.hidden)
+        .any(|node| {
+            let Some(scroll) = &node.scroll else {
+                return false;
+            };
+            let b = node.bounds;
+            let edges = Edges {
+                left: b.origin.x.0,
+                top: b.origin.y.0,
+                right: b.origin.x.0 + b.size.width.0,
+                bottom: b.origin.y.0 + b.size.height.0,
+            };
+            !scroll.horizontal
+                && edges.is_inside(&around)
+                && scroll
+                    .content_size
+                    .is_some_and(|content| content.height.0 > b.size.height.0 + 0.5)
+        })
+}
+
+/// Dragging the divider between the diagram and the tabs gives the room to one panel or the other,
+/// and the chart grows with its panel. The run header's rows stay fixed above both panels,
+/// the tab bar and the Output content are in the lower panel, and the steering composer stays below
+/// the split (BRUK-915).
+#[test]
+fn the_run_diagram_divider_drags_room_between_the_diagram_and_the_tabs() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    open_release_prep_run_42(&mut app);
+    assert!(app.screen().matches(RUN_DIVIDER_HANDLE).unwrap());
+
+    let header = "id:wf-run-state-pill";
+    // Demo Mode leaves out the audit row; recovery_flows checks it stays above the split.
+    let accounts = "id:wf-run-accounts";
+    let diagram = "id:wf-run-diagram";
+    let tabs = "id:wf-run-tabs";
+    let output = "id:wf-attempt-banner";
+    let composer = "id:wf-run-steer-input";
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(diagram, DIAGRAM_PANEL);
+    layout.assert_inside(tabs, DETAIL_PANEL);
+    layout.assert_within_sides(output, DETAIL_PANEL);
+    let upper = layout.edges(DIAGRAM_PANEL);
+    let lower = layout.edges(DETAIL_PANEL);
+    assert!(
+        upper.bottom <= lower.top,
+        "diagram panel {upper:?} should sit above the detail panel {lower:?}"
+    );
+    for fixed in [header, accounts] {
+        let at = layout.edges(fixed);
+        assert!(
+            at.bottom <= upper.top,
+            "{fixed} {at:?} should sit above both panels, from {upper:?}"
+        );
+    }
+    let below = layout.edges(composer);
+    assert!(
+        below.top >= lower.bottom,
+        "{composer} {below:?} should sit below the split, under {lower:?}"
+    );
+    let fixed_before: Vec<Edges> = [header, accounts, composer]
+        .iter()
+        .map(|selector| layout.edges(selector))
+        .collect();
+    let (upper_h, lower_h, diagram_h) = (
+        upper.height(),
+        lower.height(),
+        layout.edges(diagram).height(),
+    );
+
+    // Down gives the diagram's panel more room, and the chart fills it.
+    drag_run_divider(&mut app, 40.0);
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        upper_h + 40.0,
+        "diagram panel after dragging down 40",
+    );
+    assert_points(
+        height_of(&app, DETAIL_PANEL),
+        lower_h - 40.0,
+        "detail panel after dragging down 40",
+    );
+    assert_points(
+        height_of(&app, diagram),
+        diagram_h + 40.0,
+        "workflow chart after dragging down 40",
+    );
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(diagram, DIAGRAM_PANEL);
+    for (selector, before) in [header, accounts, composer].iter().zip(&fixed_before) {
+        assert_eq!(
+            &layout.edges(selector),
+            before,
+            "{selector} moved with the divider"
+        );
+    }
+
+    // Up gives the lower panel more height.
+    drag_run_divider(&mut app, -80.0);
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        upper_h - 40.0,
+        "diagram panel after dragging up 80",
+    );
+    assert_points(
+        height_of(&app, DETAIL_PANEL),
+        lower_h + 40.0,
+        "detail panel after dragging up 80",
+    );
+    let layout = Layout::of(app.screen());
+    layout.assert_inside(tabs, DETAIL_PANEL);
+    for (selector, before) in [header, accounts, composer].iter().zip(&fixed_before) {
+        assert_eq!(
+            &layout.edges(selector),
+            before,
+            "{selector} moved with the divider"
+        );
+    }
+}
+
+/// The divider's keyboard grip is a Tab stop with a label and description. Up and Down move the
+/// divider 10 points, Home and End move it to its limits, and neither panel goes below its minimum
+/// height: at either limit what overflows scrolls within its own panel and the tab bar stays
+/// reachable (BRUK-915).
+#[test]
+fn the_run_diagram_divider_grip_moves_with_the_arrow_keys_within_minimum_heights() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    open_release_prep_run_42(&mut app);
+
+    let grip = app
+        .screen()
+        .accessibility(Some(RUN_DIVIDER_GRIP))
+        .unwrap()
+        .expect("the divider's keyboard grip is in the accessibility tree");
+    assert!(
+        grip.name.contains("Run diagram divider"),
+        "grip label: {:?}",
+        grip.name
+    );
+    let description = app
+        .screen()
+        .accessibility_description(RUN_DIVIDER_GRIP)
+        .unwrap()
+        .unwrap_or_default();
+    for key in ["Up", "Down", "Home", "End"] {
+        assert!(
+            description.contains(key),
+            "the grip's description {description:?} should name {key}"
+        );
+    }
+
+    let header = edges_of(&app, "id:wf-run-state-pill");
+    let start = height_of(&app, DIAGRAM_PANEL);
+    let total = start + height_of(&app, DETAIL_PANEL);
+    app.tab_to(RUN_DIVIDER_GRIP);
+    app.press_key("down").unwrap();
+    assert_points(height_of(&app, DIAGRAM_PANEL), start + 10.0, "after Down");
+    app.press_key("up").unwrap();
+    app.press_key("up").unwrap();
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        start - 10.0,
+        "after Down, Up, Up",
+    );
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL) + height_of(&app, DETAIL_PANEL),
+        total,
+        "both panels together",
+    );
+
+    // Home: the diagram's panel at its minimum height, which Up doesn't go past.
+    app.press_key("home").unwrap();
+    let top_limit = height_of(&app, DIAGRAM_PANEL);
+    assert!(
+        top_limit < start - 10.0,
+        "Home left the divider at {top_limit}"
+    );
+    assert!(top_limit > 0.0, "the diagram's panel has no minimum height");
+    app.press_key("up").unwrap();
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        top_limit,
+        "Up at the top limit",
+    );
+    let layout = Layout::of(app.screen());
+    assert_eq!(layout.edges("id:wf-run-state-pill"), header);
+    let (diagram, upper) = (
+        layout.edges("id:wf-run-diagram"),
+        layout.edges(DIAGRAM_PANEL),
+    );
+    assert!(
+        (diagram.top >= upper.top && diagram.bottom <= upper.bottom + 0.5)
+            || scrolls_within(&app, DIAGRAM_PANEL),
+        "the diagram {diagram:?} overflows its panel {upper:?} without scrolling in it"
+    );
+    layout.assert_inside("id:wf-run-tabs", DETAIL_PANEL);
+
+    // End: the detail panel at its minimum height, which Down doesn't go past. The Output
+    // transcript scrolls within it and the tab bar is still there to press.
+    app.press_key("end").unwrap();
+    let bottom_limit = height_of(&app, DIAGRAM_PANEL);
+    assert!(
+        bottom_limit > start + 10.0,
+        "End left the divider at {bottom_limit}"
+    );
+    let lower_min = height_of(&app, DETAIL_PANEL);
+    assert!(lower_min > 0.0, "the detail panel has no minimum height");
+    app.press_key("down").unwrap();
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        bottom_limit,
+        "Down at the bottom limit",
+    );
+    assert_points(
+        height_of(&app, DETAIL_PANEL),
+        lower_min,
+        "detail panel at its minimum",
+    );
+    assert_eq!(edges_of(&app, "id:wf-run-state-pill"), header);
+    Layout::of(app.screen()).assert_inside("id:wf-run-tabs", DETAIL_PANEL);
+    assert!(
+        scrolls_within(&app, DETAIL_PANEL),
+        "the Output transcript should scroll within the detail panel at its minimum height"
+    );
+
+    // Once focus moves on, the arrow keys no longer move the divider.
+    app.press_key("tab").unwrap();
+    app.press_key("up").unwrap();
+    assert_points(height_of(&app, DIAGRAM_PANEL), bottom_limit, "Up after Tab");
+
+    app.press("id:wf-tab-diff").unwrap();
+    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
+    assert!(app.screen().selected("id:wf-tab-diff").unwrap());
+    Layout::of(app.screen()).assert_within_sides("id:wf-run-diff-toggle-all", DETAIL_PANEL);
+}
+
+/// Resizing keeps the selected step, the active tab and the composer's draft, and leaves the step
+/// inspector's width as it was; the inspector's own divider leaves the new one where it is
+/// (BRUK-915).
+#[test]
+fn resizing_the_run_diagram_keeps_the_selection_tab_draft_and_inspector_width() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+    open_release_prep_run_42(&mut app);
+    let inspector = "id:wf-inspector-panel";
+    let width = |app: &App| edges_of(app, inspector).width();
+    assert_eq!(width(&app), 286.0);
+
+    app.press("id:wf-step-card-1").unwrap();
+    app.wait_for("release-collector · repository").unwrap();
+    app.press("id:wf-tab-diff").unwrap();
+    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
+    app.type_text("id:wf-run-steer-input", "skip the e2e suite")
+        .unwrap();
+    let start = height_of(&app, DIAGRAM_PANEL);
+
+    drag_run_divider(&mut app, 30.0);
+    app.tab_to(RUN_DIVIDER_GRIP);
+    app.press_key("down").unwrap();
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        start + 40.0,
+        "after the drag and Down",
+    );
+    assert_eq!(
+        width(&app),
+        286.0,
+        "the inspector's width after moving the run divider"
+    );
+    assert!(app.screen().shows("release-collector · repository"));
+    assert!(app.screen().selected("id:wf-tab-diff").unwrap());
+    assert!(!app.screen().selected("id:wf-tab-output").unwrap());
+    assert!(app.screen().matches("id:wf-run-diff-toggle-all").unwrap());
+    assert_eq!(
+        app.screen().input_text("id:wf-run-steer-input").unwrap(),
+        Some("skip the e2e suite")
+    );
+
+    // The inspector's divider moves the inspector and leaves the run divider where it is.
+    app.tab_to("id:split-Step inspector divider");
+    app.press_key("left").unwrap();
+    assert_eq!(width(&app), 296.0);
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        start + 40.0,
+        "the run divider after moving the inspector",
+    );
+}
+
+/// The divider keeps where people put it when they switch to another run and back, for the rest
+/// of the app's session; a restart puts it back where it starts (BRUK-915).
+#[test]
+fn the_run_diagram_divider_keeps_its_place_across_runs_until_a_restart() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut app = start_with_demo_db(db_path.clone());
+    open_release_prep_run_42(&mut app);
+    let start = height_of(&app, DIAGRAM_PANEL);
+    app.tab_to(RUN_DIVIDER_GRIP);
+    app.press_keys(&["down", "down", "down"]).unwrap();
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        start + 30.0,
+        "after Down ×3",
+    );
+
+    // Switch to run #41 of Fix issue, then back to run #42.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-row-fix-issue").unwrap();
+    app.wait_for("id:wfo-recent-run-41").unwrap();
+    app.press("id:wfo-recent-run-41").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
+    app.wait_for(DIAGRAM_PANEL).unwrap();
+    open_release_prep_run_42(&mut app);
+    assert_points(
+        height_of(&app, DIAGRAM_PANEL),
+        start + 30.0,
+        "back on run #42 after run #41",
+    );
+    drop(app);
+
+    let mut app = start_with_demo_db(db_path);
+    open_release_prep_run_42(&mut app);
+    assert_points(height_of(&app, DIAGRAM_PANEL), start, "after a restart");
+}
+
 #[test]
 fn workflow_filter_arrows_and_menu_navigation_leave_actions_pending_until_activation() {
     let temp = TempDir::new().unwrap();

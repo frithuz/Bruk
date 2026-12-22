@@ -567,6 +567,51 @@ fn recovery_actions_remain_in_reach_with_many_pending_gates() {
     );
 }
 
+/// The recovery banner and the audit row stay fixed above both panels of the run page's split
+/// while the divider between the diagram and the tabs moves (BRUK-915).
+#[test]
+fn the_recovery_banner_and_audit_row_stay_above_the_run_split_as_its_divider_moves() {
+    let temp = TempDir::new().unwrap();
+    run_child(temp.path(), "gate");
+    let mut app = open_interrupted(&temp.path().join("bruk.db"));
+    let upper = "id:wf-run-diagram-panel";
+    let lower = "id:wf-run-detail-panel";
+    let above = ["id:wf-recovery-banner", "id:audit-panel"];
+    app.wait_for("id:audit-panel >> text:/Local only/").unwrap();
+    app.wait_for(upper).unwrap();
+    app.wait_until_idle().unwrap();
+    let layout = Layout::of(app.screen());
+    let start = layout.edges(upper);
+    let fixed: Vec<Edges> = above.iter().map(|view| layout.edges(view)).collect();
+    for (view, at) in above.iter().zip(&fixed) {
+        assert!(
+            at.bottom <= start.top,
+            "{view} {at:?} should sit above the diagram's panel {start:?}"
+        );
+    }
+    assert!(start.bottom <= layout.edges(lower).top);
+
+    let stays_fixed = |app: &App, moved_by: f32| {
+        let layout = Layout::of(app.screen());
+        let panel = layout.edges(upper);
+        assert!(
+            (panel.height() - (start.height() + moved_by)).abs() < 0.5,
+            "the diagram's panel {panel:?} should be {moved_by} points taller than {start:?}"
+        );
+        for (view, at) in above.iter().zip(&fixed) {
+            assert_eq!(&layout.edges(view), at, "{view} moved with the divider");
+            assert!(layout.edges(view).bottom <= panel.top);
+        }
+    };
+    app.tab_to("id:split-Run diagram divider");
+    app.press_keys(&["down", "down"]).unwrap();
+    app.wait_until_idle().unwrap();
+    stays_fixed(&app, 20.0);
+    app.press_keys(&["up", "up", "up", "up"]).unwrap();
+    app.wait_until_idle().unwrap();
+    stays_fixed(&app, -20.0);
+}
+
 #[test]
 fn reloading_an_active_workflow_and_composite_only_changes_the_next_run() {
     let temp = TempDir::new().unwrap();
