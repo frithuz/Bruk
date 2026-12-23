@@ -24,7 +24,7 @@ use factory_module_api::{
     ProviderLogins,
     agent::{
         AccountRef, AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus,
-        InstallRequest, InstallStatus, LoginOwnership, SignInRequest,
+        InstallRequest, InstallStatus, SignInRequest,
     },
     commands::CommandHandler,
     definitions::DefinitionBundle,
@@ -570,7 +570,8 @@ struct AccountCheck {
     listed: Option<Vec<SelectChoice>>,
     signed_out: bool,
     removed: bool,
-    ownership: LoginOwnership,
+    /// The latest check said signed in, and nothing has changed the login since.
+    signed_in: bool,
     method: Option<String>,
     login_generation: u64,
 }
@@ -644,7 +645,7 @@ impl LoadedAgent {
         check.latest = 0;
         check.login_generation = check.login_generation.wrapping_add(1);
         check.signed_out = signed_out;
-        check.ownership = LoginOwnership::Unknown;
+        check.signed_in = false;
         check.method = None;
         check.listed = None;
     }
@@ -656,7 +657,7 @@ impl LoadedAgent {
             return false;
         }
         if automatic {
-            return check.is_none_or(|c| c.ownership != LoginOwnership::Managed);
+            return check.is_none_or(|c| !c.signed_in);
         }
         // On restart a mixed provider may already be using a non-isolating
         // method. Establish that reservation before opening a session.
@@ -673,7 +674,7 @@ impl LoadedAgent {
         let mut checks = lock(&self.checks);
         if let Some(c) = checks.accounts.get_mut(self.account_id()) {
             c.latest = 0;
-            c.ownership = LoginOwnership::Unknown;
+            c.signed_in = false;
             c.method = None;
             c.listed = None;
         }
@@ -697,10 +698,10 @@ impl LoadedAgent {
             .is_some_and(|generation| generation != check.map_or(0, |c| c.login_generation))
         {
             Some("This session's login changed. Reopen it using the original account.")
-        } else if self.ctx.automatic()
-            && !check.is_some_and(|c| c.ownership == LoginOwnership::Managed)
-        {
-            Some("Automatic starts require a verified Bruk-managed login for the selected account.")
+        } else if self.ctx.automatic() && !check.is_some_and(|c| c.signed_in) {
+            Some(
+                "Bruk couldn't confirm that the selected account is signed in. Check it in Settings › Providers.",
+            )
         } else {
             None
         };
@@ -790,13 +791,13 @@ impl LoadedAgent {
                 check.login_generation = check.login_generation.wrapping_add(1);
             }
             check.signed_out = status.auth.is_signed_out();
-            check.ownership = self.descriptor.login_ownership(&status.auth);
+            check.signed_in = status.auth.is_signed_in();
             check.method = match &status.auth {
                 AuthStatus::SignedIn { method_id, .. } => method_id.clone(),
                 _ => None,
             };
         } else {
-            check.ownership = LoginOwnership::Unknown;
+            check.signed_in = false;
             check.method = None;
         }
         true

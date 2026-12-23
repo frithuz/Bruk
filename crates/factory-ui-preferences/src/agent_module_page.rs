@@ -940,14 +940,10 @@ fn account_card(provider: &AccountRef, shown: &AccountShown, ui: AgentModulePage
                 false,
             ))
             .child(muted_row(match shown.ownership {
-                LoginOwnership::Managed => {
-                    "Bruk manages this login. It can start work automatically."
-                }
-                LoginOwnership::Linked => "Linked login. Only manual runs and chats can use it.",
-                LoginOwnership::Shared => "Shared login. Only manual runs and chats can use it.",
-                LoginOwnership::Unknown => {
-                    "Bruk cannot verify who manages this login. Start work manually."
-                }
+                LoginOwnership::Managed => "Bruk manages this login.",
+                LoginOwnership::Linked => "Linked login. It can change outside Bruk.",
+                LoginOwnership::Shared => "Shared login. It can change outside Bruk.",
+                LoginOwnership::Unknown => "Bruk doesn\u{2019}t know how this login was made.",
             }))
             .child(card_divider()),
             capabilities,

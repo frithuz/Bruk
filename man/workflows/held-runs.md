@@ -54,7 +54,7 @@ and choose **Check Again**. For an approval problem, check **Project Settings �
 
 If you can't restore the account, open the held run and look for an approved replacement
 for that provider. Choose, for example, **Use Claude · Work…**. Review the affected steps
-and choose **Change Account**. Automatic runs still need a Bruk-managed login.
+and choose **Change Account**. Automatic runs still need a login Bruk has confirmed.
 
 The run stays held. Check any other problems before you choose **Resume** or **Retry Step**.
 The replacement applies to remaining steps with that provider and their subagents. They
@@ -342,8 +342,8 @@ eligible items can start as soon as the workflow is available and a slot opens. 
 **Resume automatic starting**. You can also start an individual item with **Start Now**.
 
 A step that only a branch's case runs can wait until a run takes that case. Automatic
-starts still need an approved, Bruk-managed login for every provider, including conditional
-ones. While a conditional step's agent or model can't be reached, the Workflows page's
+starts still need an approved account with a confirmed login for every provider, including
+conditional ones. While a conditional step's agent or model can't be reached, the Workflows page's
 inspector, the workflow editor and the inspector of an issue waiting for the workflow in Ready for
 agents warn instead, as **Held if taken**, naming the step and what can't be reached ("Runs that
 take 'Write docs' will be held there while Antigravity isn't signed in."). Run… stays available,

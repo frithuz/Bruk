@@ -1218,6 +1218,67 @@ fn signing_in_runs_the_login_command_and_only_shows_its_url() {
     assert!(login::cost_is_estimate(login::method(&f.ctx()).as_deref()));
 }
 
+/// BRUK-917: Claude can finish its login command before it reports the login. The check that
+/// finds it signed in then notes the method, and a key it replaces stays in use until then.
+#[test]
+fn a_login_claude_reports_late_is_noted_by_a_later_check() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for with_key in [false, true] {
+        let reported = Arc::new(AtomicBool::new(false));
+        let flag = reported.clone();
+        let fake = FakeAcpAgent::new()
+            .with_auth_methods(claude_methods())
+            .with_status_for_env(move |env| {
+                status_from_env(env).or_else(|| {
+                    Some(if flag.load(Ordering::Relaxed) {
+                        json!({
+                            "state": "authenticated",
+                            "accounts": [{ "label": "Claude Max", "active": true, "_meta": { "claudeCode": { "kind": "account" } } }],
+                        })
+                    } else {
+                        json!({ "state": "unauthenticated" })
+                    })
+                })
+            })
+            .with_terminal_login(TerminalLogin::new(
+                ["--cli", "auth", "login", "--claudeai"],
+                CLAUDE_URL,
+            ));
+        let f = Fixture::on("macos", fake);
+        f.install(VERSION);
+        let before = with_key.then_some(API_KEY_LOGIN);
+        if with_key {
+            f.sign_in(SignInRequest::new(API_KEY_LOGIN).with_secret_input(API_KEY))
+                .unwrap();
+        }
+        let sign_in = || {
+            f.sign_in(SignInRequest::new(SUBSCRIPTION_LOGIN).with_timeout_secs(30))
+                .unwrap()
+        };
+        assert!(!sign_in().is_signed_in());
+        assert_eq!(login::method(&f.ctx()).as_deref(), before);
+        let status = f.agent.status(&f.ctx()).unwrap();
+        assert_eq!(status.auth.is_signed_in(), with_key);
+        assert_eq!(
+            login::pending(&f.ctx()).as_deref(),
+            Some(SUBSCRIPTION_LOGIN)
+        );
+
+        // Signing out drops the sign-in that was never confirmed.
+        f.agent.sign_out(&f.ctx()).unwrap();
+        assert_eq!(login::pending(&f.ctx()), None);
+        sign_in();
+
+        // What is noted is on disk, so a restarted Bruk confirms it as well.
+        reported.store(true, Ordering::Relaxed);
+        let status = f.agent.status(&f.ctx()).unwrap();
+        assert_eq!(signed_in_as(&status.auth).0, Some(SUBSCRIPTION_LOGIN));
+        assert_eq!(login::method(&f.ctx()).as_deref(), Some(SUBSCRIPTION_LOGIN));
+        assert_eq!(login::pending(&f.ctx()), None);
+        assert_eq!(f.host.secrets().value("anthropic-api-key"), None);
+    }
+}
+
 #[test]
 fn signing_out_logs_out_of_bruks_login_only() {
     let f = Fixture::on(

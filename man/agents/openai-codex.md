@@ -27,11 +27,11 @@ Each brings a Codex CLI that suits it, and the page shows the two you have under
 ## Signing in
 
 Each Codex account has its own settings, sessions and private Codex home. For
-[separate accounts and automatic starts](accounts.md), sign in inside Bruk with
+[separate accounts](accounts.md), sign in inside Bruk with
 ChatGPT or an OpenAI API key. A fresh Bruk Dev session also uses these methods.
 
 In Bruk and named Bruk Dev profiles, **Use your Codex login** links one account to your
-Codex CLI login for manual runs and chats. Bruk keeps an existing link when you upgrade.
+Codex CLI login. Bruk keeps an existing link when you upgrade.
 It looks for `auth.json` in `$CODEX_HOME`, when Bruk's own
 environment sets it, and then in `~/.codex`, and links the first it finds. Bruk opened from the
 Finder doesn't see the `CODEX_HOME` your shell's startup files set, only one set for apps with

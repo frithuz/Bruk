@@ -2827,6 +2827,7 @@ states:
         step: "Plan".to_owned(),
         lock,
         account: None,
+        others: None,
     };
     let signed_out = held_for(ChatLock::NeedsSignIn {
         provider: claude.clone(),
@@ -7801,6 +7802,12 @@ states:
             },
         );
     }
+    s.core.preferences.agent_modules.record_check(
+        &linked,
+        AgentModuleCheck::SignInUnknown {
+            version: "1".into(),
+        },
+    );
     let mut settings = factory_config::ProjectSettings::empty("web", "/tmp/web", "main");
     settings.default_provider = provider.clone();
     settings.auto_start_matching_work = true;
@@ -7826,7 +7833,11 @@ states:
     s.settings.project_settings.insert("web".into(), settings);
     let held = waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue);
     assert_eq!(held.len(), 1);
-    assert!(held[&github_issue(1)].message().contains("Bruk-managed"));
+    assert!(
+        held[&github_issue(1)]
+            .message()
+            .contains("hasn't confirmed")
+    );
     assert!(!held[&github_issue(1)].blocks_manual());
     let settings = s.settings.project_settings.get_mut("web").unwrap();
     assert_eq!(
@@ -7873,6 +7884,144 @@ states:
         [github_issue(1)]
     );
     assert_eq!(settings.intakes.get(id).unwrap().failure_streak, 0);
+}
+
+/// BRUK-917: a Claude login whose method was never noted and a linked Codex login only a
+/// conditional step uses both start work, while each account that can't is named at once.
+#[test]
+fn queued_work_starts_with_any_confirmed_login_and_names_every_blocking_account() {
+    use crate::runs::held_back::{QueueWait, waiting_queue_items};
+    use factory_module_api::{agent::LoginOwnership, issues::Issue};
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let mut s = state_for(&temp.path().join("factory.db"));
+    let dir = temp.path().join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("feature.yaml"),
+        r#"id: feature
+meta: {bruk: {name: Feature, inputs: {issue: {type: issue}}}}
+initial: plan
+states:
+  plan:
+    invoke:
+      id: plan
+      src: bruk.agent
+      input: {provider: claude, prompt: Plan}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.output == 'refine'"}}
+          target: refine
+        - target: done
+  refine:
+    invoke:
+      id: refine
+      src: bruk.agent
+      input: {provider: codex, prompt: Refine}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    )
+    .unwrap();
+    s.workflows
+        .catalogs
+        .insert("web".into(), BrukCatalog::load_for_project(temp.path()));
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    crate::agent_pages::set_module_agents(&[claude.clone(), codex.clone()], &[]);
+    let subscription = s
+        .core
+        .preferences
+        .add_named_agent_account(&claude, "Subscription")
+        .unwrap();
+    let cli = s
+        .core
+        .preferences
+        .add_named_agent_account(&codex, "CLI")
+        .unwrap();
+    s.core
+        .preferences
+        .update_account_catalog(&subscription, LoginOwnership::Unknown, None, None);
+    s.core
+        .preferences
+        .update_account_catalog(&cli, LoginOwnership::Linked, None, None);
+    let mut settings = factory_config::ProjectSettings::empty("web", "/tmp/web", "main");
+    settings.auto_start_matching_work = true;
+    let mut intake = issue_intake("feature", None);
+    intake.accounts.insert(claude.clone(), subscription.clone());
+    intake.accounts.insert(codex.clone(), cli.clone());
+    settings.intakes.add(intake).unwrap();
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.intakes = settings.intakes.clone();
+    queue.apply_issues(
+        "acme/web",
+        &[Issue::new(1, "One", "").with_author_trusted(true)],
+    );
+    s.settings.project_settings.insert("web".into(), settings);
+
+    let ready = || AgentModuleCheck::Ready {
+        version: "1".into(),
+        account: None,
+        plan: None,
+    };
+    let unknown = || AgentModuleCheck::SignInUnknown {
+        version: "1".into(),
+    };
+    let signed_out = || AgentModuleCheck::SignedOut {
+        version: "1".into(),
+        reason: None,
+    };
+    let check = |s: &mut AppState, claude_found, codex_found| {
+        let modules = &mut s.core.preferences.agent_modules;
+        modules.record_check(&subscription, claude_found);
+        modules.record_check(&cli, codex_found);
+    };
+    let wait = |s: &AppState, queue: &ProjectWorkQueue| {
+        waiting_queue_items(&s.core, &s.settings, &s.workflows, queue).remove(&github_issue(1))
+    };
+
+    // Accounts nothing has confirmed are all named, and can still be tried by hand.
+    check(&mut s, unknown(), unknown());
+    let both = wait(&s, &queue).unwrap();
+    assert!(!both.blocks_manual());
+    for name in ["Subscription", "CLI", "Check Again"] {
+        assert!(both.message().contains(name), "{}", both.message());
+    }
+    // So are real sign-outs, the conditional account's included.
+    check(&mut s, signed_out(), signed_out());
+    let both = wait(&s, &queue).unwrap();
+    assert!(matches!(both, QueueWait::HeldBack(_)));
+    for name in ["Subscription", "CLI", "Settings \u{203a} Providers"] {
+        assert!(both.message().contains(name), "{}", both.message());
+    }
+    check(&mut s, ready(), signed_out());
+    let only = wait(&s, &queue).unwrap().message();
+    assert!(
+        only.contains("CLI") && !only.contains("Subscription"),
+        "{only}"
+    );
+
+    check(&mut s, ready(), ready());
+    let web = s.settings.project_settings.get_mut("web").unwrap();
+    web.approved_accounts
+        .insert(codex.clone(), Default::default());
+    assert!(
+        wait(&s, &queue)
+            .unwrap()
+            .message()
+            .contains("isn't approved")
+    );
+    let web = s.settings.project_settings.get_mut("web").unwrap();
+    web.approved_accounts.clear();
+
+    let waiting = waiting_queue_items(&s.core, &s.settings, &s.workflows, &queue);
+    assert!(waiting.is_empty(), "{waiting:?}");
+    let settings = &s.settings.project_settings["web"];
+    assert_eq!(
+        take_matching_work(&mut queue, settings, &waiting, None),
+        [github_issue(1)]
+    );
 }
 
 #[test]

@@ -66,7 +66,7 @@ What Bruk does with the status:
 - `SignedOut` holds work that needs this account. Chats keep the original account.
   Signing in to another account leaves the hold in place. Other accounts can keep working.
 - `Unknown` allows manual use when the agent may still be signed in. Automatic starts wait
-  for a verified managed login.
+  until a status says `SignedIn`, whoever manages the login.
 - A login the module knows can't work (a cloud sign-in missing a setting, or the agent reporting
   another login than the one chosen) needs signing in, not `Unknown`: return
   `AuthStatus::needs_sign_in(reason, methods)`, a `SignedOut` whose `reason` (since API 0.3) the

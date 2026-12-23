@@ -131,7 +131,8 @@ pub struct AgentAccount {
     pub id: String,
     pub provider: AgentProviderId,
     pub display_name: String,
-    /// Last reported sign-in ownership. Unknown or stale checks never authorize automation.
+    /// Last reported sign-in ownership, for display and shared-login limits. Whether work can
+    /// start depends on the last check instead ([`AgentModuleSettings::sign_in_unconfirmed`]).
     #[serde(default)]
     pub login_ownership: LoginOwnership,
     /// The models the agent's module listed at its last check, as the agent's sessions offer them,
@@ -148,10 +149,6 @@ pub struct AgentAccount {
 }
 
 impl AgentAccount {
-    pub fn automatic_eligible(&self) -> bool {
-        self.login_ownership == LoginOwnership::Managed
-    }
-
     /// The original single account is also its provider's original settings and secret namespace.
     fn original(provider: AgentProviderId) -> Self {
         Self {
@@ -317,6 +314,17 @@ impl AgentModuleSettings {
     /// What the last check of `agent`'s module found, if it has been checked.
     pub fn last_check(&self, agent: &str) -> Option<&AgentModuleCheck> {
         self.last_checks.get(agent)
+    }
+
+    /// Whether no check says if `agent` is signed in: none has answered, the last one failed or
+    /// its module couldn't tell. People can still try it, but nothing starts with it by itself.
+    pub fn sign_in_unconfirmed(&self, agent: &str) -> bool {
+        matches!(
+            self.last_check(agent),
+            None | Some(
+                AgentModuleCheck::SignInUnknown { .. } | AgentModuleCheck::CheckFailed { .. }
+            )
+        )
     }
 
     /// Keeps what a check of `agent`'s module found. Returns whether it differs from the last one.

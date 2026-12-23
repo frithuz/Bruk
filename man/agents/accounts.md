@@ -63,11 +63,12 @@ Once started, a run keeps its accounts through pauses, retries and restarts of B
 
 ## Repair automatic starts
 
-Automatic starts need a Bruk-managed login for **every** provider the workflow can use,
-including conditional paths. A linked or shared login can change outside Bruk. Use those
-logins for manual runs and chats. A login whose ownership Bruk can't verify also waits.
+Automatic starts need an approved account that Bruk has confirmed is signed in for **every**
+provider the workflow can use, including conditional paths. Bruk-managed,
+linked and shared logins all count. A queued item that waits names every account that needs
+attention.
 
-| Provider | Separate Bruk-managed logins | Manual use only |
+| Provider | Separate Bruk-managed logins | Linked or shared login |
 | --- | --- | --- |
 | [Claude](anthropic-claude.md#signing-in) | Claude subscription, Anthropic API key | Shared Console, Amazon Bedrock or Google Vertex AI login |
 | [Codex](openai-codex.md#signing-in) | ChatGPT browser or device sign-in, OpenAI API key | Link to your Codex CLI login |
@@ -77,11 +78,19 @@ You can link the CLI to only one Codex account. Only one Claude account at a tim
 use a shared sign-in. Antigravity and providers without support for separate logins
 have one account. Renaming a linked account to Work leaves it linked.
 
-For example, if Work uses your linked Codex login, add a separate Codex account and sign
-in with ChatGPT inside Bruk. Choose **Check Again**, approve it for the project, then
-choose it in the intake or the default that intake inherits. Preview and save. Check the
-item in the queue. When automatic starts are on and a slot opens, Bruk can take the item.
-You can also use **Start Now** to run it manually once.
+Open each account the item names in **Settings › Providers**, sign in if it needs it and
+choose **Check Again**. Approve it for the project, or choose another account in the intake
+or the default that intake inherits. When automatic starts are on and a slot opens, Bruk can
+take the item. You can also use **Start Now** to run it manually once.
+
+If an account shows **Sign-in unknown**, automatic starts wait because Bruk can't tell whether
+it works. Antigravity shows this after each launch until a turn succeeds. Send it a chat
+message, then choose **Check Again**.
+
+A linked or shared login can change outside Bruk. For Codex and Claude's browser logins, Bruk
+stops work when the agent reports a different identity than before. It can't tell for Amazon
+Bedrock, Google Vertex AI or Antigravity. Use a separate login if you need the account to
+stay independent of your other apps.
 
 If the message names an [environment variable](../projects/environment.md) such as
 `ANTHROPIC_API_KEY`, check **Project Settings › Environment** for a variable or secret

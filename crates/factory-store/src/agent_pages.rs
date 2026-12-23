@@ -2436,11 +2436,12 @@ mod tests {
             s.note_found_signed_out(home.id());
             assert!(s.sign_out_found(home.id()));
             assert!(!s.sign_out_found(work.id()));
-            assert!(
-                !s.preferences
+            assert_eq!(
+                s.preferences
                     .agent_account(home.id())
                     .unwrap()
-                    .automatic_eligible()
+                    .login_ownership,
+                LoginOwnership::Linked
             );
             assert_eq!(
                 s.preferences
@@ -2459,7 +2460,7 @@ mod tests {
         assert!(prefs.agent_account(home.id()).is_none());
         assert!(prefs.agent_modules.last_check(home.id()).is_none());
         let account = prefs.agent_account_for(&provider).unwrap();
-        assert!(account.automatic_eligible());
+        assert_eq!(account.login_ownership, LoginOwnership::Managed);
         assert_eq!(account.available_models[0].value, "new");
         assert_eq!(account.available_efforts[0].value, "new");
     }

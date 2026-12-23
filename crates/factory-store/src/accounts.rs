@@ -28,7 +28,6 @@ pub struct AccountRow {
     pub source: &'static str,
     pub problem: Option<String>,
     pub warning: Option<String>,
-    pub manual_only: bool,
     /// Approved alternatives, including ones that need sign-in.
     pub options: Vec<(String, String)>,
 }
@@ -54,8 +53,18 @@ pub(crate) fn selection(
     (None, "Provider")
 }
 
+/// Every blocking account and what repairs it, so people can fix them in one pass.
+pub(crate) fn problems(rows: &[AccountRow]) -> Option<String> {
+    let problems: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row.problem.as_deref())
+        .collect();
+    (!problems.is_empty()).then(|| problems.join(" "))
+}
+
 /// Reasons that block the choice itself, including on an optional path. Live checks
 /// for a particular step's model or sign-in can wait until the branch is taken.
+/// Automatic work needs a sign-in a check confirmed, whoever manages the login.
 pub(crate) fn policy_problem(
     prefs: &AppPreferences,
     settings: Option<&ProjectSettings>,
@@ -75,9 +84,9 @@ pub(crate) fn policy_problem(
             "{name} isn't approved. Review Project Settings › Providers."
         ));
     }
-    if automatic && !account.automatic_eligible() {
+    if automatic && prefs.agent_modules.sign_in_unconfirmed(id) {
         return Some(format!(
-            "{name} needs a Bruk-managed login for automatic starts. Sign in under Settings › Providers or choose a managed account for this intake."
+            "Bruk hasn't confirmed that {name} is signed in. Choose Check Again in Settings › Providers. If the sign-in stays unknown, send a chat message with this account and check again."
         ));
     }
     None
@@ -142,7 +151,6 @@ impl Core {
                         },
                         |a| a.display_name.clone(),
                     ),
-                    manual_only: selected.is_some_and(|a| !a.automatic_eligible()),
                     id,
                     source,
                     problem,
@@ -170,8 +178,13 @@ impl Core {
                         if matches!(lock, ChatLock::Frozen(FrozenChat::ModelGone { .. })) {
                             blocking = mandatory;
                         }
+                        let fix = if automatic && !lock.is_frozen() {
+                            " Repair it in Settings › Providers."
+                        } else {
+                            ""
+                        };
                         format!(
-                            "{} · {} — {}.",
+                            "{} · {} — {}.{fix}",
                             provider.label(),
                             row.name,
                             lock.explained_cause()
@@ -298,29 +311,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_eligibility_is_specific_to_the_selected_account() {
+    fn automatic_work_needs_a_confirmed_sign_in_whoever_manages_the_login() {
+        use factory_config::AgentModuleCheck;
         let provider = default_provider();
         let mut prefs = AppPreferences::empty();
         let personal = prefs
             .add_named_agent_account(&provider, "Personal")
             .unwrap();
         let work = prefs.add_named_agent_account(&provider, "Work").unwrap();
-        for (ownership, allowed) in [
-            ("managed", true),
-            ("linked", false),
-            ("shared", false),
-            ("unknown", false),
-        ] {
+        let ready = AgentModuleCheck::Ready {
+            version: "1".into(),
+            account: None,
+            plan: None,
+        };
+        prefs.agent_modules.record_check(&personal, ready.clone());
+        for ownership in ["managed", "linked", "shared", "unknown"] {
             let mut saved = serde_json::to_value(&prefs).unwrap();
-            saved["agents"][0]["login_ownership"] = "managed".into();
             saved["agents"][1]["login_ownership"] = ownership.into();
-            let prefs: AppPreferences = serde_json::from_value(saved).unwrap();
+            let mut prefs: AppPreferences = serde_json::from_value(saved).unwrap();
+            let problem = |prefs: &AppPreferences, automatic| {
+                policy_problem(prefs, None, &provider, &work, automatic)
+            };
+            // Another account being ready never stands in for the selected one.
             assert!(policy_problem(&prefs, None, &provider, &personal, true).is_none());
-            assert_eq!(
-                policy_problem(&prefs, None, &provider, &work, true).is_none(),
-                allowed
-            );
-            assert!(policy_problem(&prefs, None, &provider, &work, false).is_none());
+            assert!(problem(&prefs, true).unwrap().contains("Work"));
+            for unconfirmed in [
+                AgentModuleCheck::SignInUnknown {
+                    version: "1".into(),
+                },
+                AgentModuleCheck::CheckFailed {
+                    message: "offline".into(),
+                },
+            ] {
+                prefs.agent_modules.record_check(&work, unconfirmed);
+                assert!(problem(&prefs, true).unwrap().contains("hasn't confirmed"));
+                assert!(problem(&prefs, false).is_none());
+            }
+            prefs.agent_modules.record_check(&work, ready.clone());
+            assert!(problem(&prefs, true).is_none(), "{ownership}");
             assert!(
                 policy_problem(
                     &prefs,

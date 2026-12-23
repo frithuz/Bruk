@@ -481,7 +481,9 @@ pub(crate) fn spawn_real_workflow_run(
                         {
                             return Some(Err(NotStarted::HeldBack(Box::new(hold))));
                         }
-                        return Some(Err(NotStarted::Accounts(row.problem.clone().unwrap())));
+                        return Some(Err(NotStarted::Accounts(
+                            crate::accounts::problems(&rows).unwrap_or_default(),
+                        )));
                     }
                     let original = rows
                         .into_iter()

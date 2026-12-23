@@ -47,9 +47,8 @@ a host-selected account on each operation. Standalone modules must request API 0
 the manifest and register the methods on each provider descriptor. Protocol 1.0 carries
 the [account and service context](protocol.md#agent-account-calls).
 
-Providers without a declaration keep their existing single account and manual sessions.
-Bruk cannot verify ownership for automatic starts until the provider declares its methods
-and identifies the active one. The original account keeps its existing data directory.
+Providers without a declaration keep their existing single account. The original account
+keeps its existing data directory.
 
 ## Module API 0.8
 

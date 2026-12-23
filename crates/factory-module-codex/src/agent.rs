@@ -654,11 +654,6 @@ impl AgentProvider for CodexAgent {
         factory_acp::sign_in::require_live(ctx)?;
         let home = LockedHome::open(ctx, cancel)?;
         let login = home.current_login(self.user_auth_file(ctx, &home).as_deref())?;
-        if ctx.automatic() && login.is_user_login() {
-            return Err(AgentError::AuthRequired {
-                message: "A linked Codex login can only be used for manual work.".into(),
-            });
-        }
         let path = ctx.account().map(|_| home.path.clone());
         if let Some(path) = &path {
             login::check_identity(path, None)?;
@@ -676,11 +671,9 @@ impl AgentProvider for CodexAgent {
         if let Some(path) = &path {
             let mut auth = self.read_status(&conn, &login, None, cancel)?;
             check_login(path, &login, &conn, &mut auth)?;
-            if ctx.automatic()
-                && self.descriptor().login_ownership(&auth) != LoginOwnership::Managed
-            {
+            if ctx.automatic() && !auth.is_signed_in() {
                 return Err(AgentError::AuthRequired {
-                    message: "Automatic starts require a Codex login managed by Bruk.".into(),
+                    message: "Codex didn't confirm that it is signed in.".into(),
                 });
             }
         }

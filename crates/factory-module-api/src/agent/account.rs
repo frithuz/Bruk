@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use super::{AgentDescriptor, AuthStatus};
 use crate::{AgentProviderId, ModuleError};
 
-/// Where the credentials for a method come from. Only a positively identified
-/// managed login can start work automatically.
+/// Where the credentials for a method come from. Bruk shows it and uses it to
+/// protect logins other apps rely on. It doesn't decide what can start work.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginOwnership {
@@ -17,7 +17,7 @@ pub enum LoginOwnership {
 }
 
 /// A sign-in method's guarantees. An empty declaration keeps the provider
-/// compatible with single-account hosts and disables automatic starts.
+/// compatible with single-account hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountMethod {
     pub id: String,

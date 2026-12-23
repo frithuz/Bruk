@@ -36,9 +36,6 @@ pub fn account_picker(
     if row.conditional {
         label.push_str(" · conditional");
     }
-    if row.manual_only {
-        label.push_str(" · manual only");
-    }
     let value = SharedString::from(selected);
     let picker = choice_select(label.clone(), "Unavailable account", options, move || {
         Some(value.clone())

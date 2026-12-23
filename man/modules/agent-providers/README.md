@@ -60,13 +60,14 @@ account for the provider's non-independent methods in a profile.
 
 | Ownership | What to report |
 | --- | --- |
-| `Managed` | Bruk controls the login in this account's private storage. Only verified managed logins can start work automatically. |
+| `Managed` | Bruk controls the login in this account's private storage. |
 | `Linked` | Another app owns the login. Set `linked_login` and disconnect locally, even if token refresh replaced a link with a file. |
 | `Shared` | The method uses credentials available to other processes or profiles. Set `shared_machine_wide`. |
-| `Unknown` | You can't establish who owns the login. Bruk leaves automatic work waiting. |
+| `Unknown` | You can't establish who owns the login. |
 
-A linked or shared status takes precedence over a managed declaration. If you omit
-`account_methods`, the provider can still serve one account for manual work. Existing
+A linked or shared status takes precedence over a managed declaration. Ownership doesn't
+decide what can start work: automatic starts need a `SignedIn` status. If you omit
+`account_methods`, the provider can still serve one account. Existing
 standalone providers keep [their original calls](../compatibility.md#module-api-09).
 
 1. Use `ctx.account()` in status, settings, settings actions, sign-in, sign-out,

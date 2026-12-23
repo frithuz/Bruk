@@ -5801,12 +5801,7 @@ fn simultaneous_chats_keep_their_homes_and_logins_when_one_account_is_removed() 
     db.save_preferences(&prefs).unwrap();
     let mut app = start_with_db(db_path.clone());
     wait_until(&mut app, "both logins checked", || {
-        db.load_preferences()
-            .unwrap()
-            .unwrap()
-            .agent_accounts()
-            .iter()
-            .all(|a| a.automatic_eligible())
+        all_accounts_ready(&db.load_preferences().unwrap().unwrap())
     });
     open_chats_for(&mut app, "concurrent-chats", &repo);
     app.type_text("id:chat-composer-input", "Hold Personal")
@@ -5897,7 +5892,7 @@ fn named_chats_keep_the_original_login_and_session_after_a_default_change() {
             .unwrap()
             .load_preferences()
             .unwrap()
-            .is_some_and(|p| p.agent_accounts().iter().all(|a| a.automatic_eligible()))
+            .is_some_and(|p| all_accounts_ready(&p))
     });
     open_chats_for(&mut app, "two-chats", &repo);
     send_and_wait(&mut app, &fake, "Personal message", 1);
@@ -7348,6 +7343,15 @@ impl IssueSourceProvider for FakeIssueSource {
 }
 
 /// Puts `fake`'s module and the fake issue source in place of Bruk's modules.
+fn all_accounts_ready(prefs: &factory_core::AppPreferences) -> bool {
+    prefs.agent_accounts().iter().all(|account| {
+        prefs
+            .agent_modules
+            .last_check(&account.id)
+            .is_some_and(|check| check.is_ready())
+    })
+}
+
 fn with_fake_and_issues(fake: &Fake) -> ModulesInPlace {
     with_modules(vec![
         Arc::new(FakeModule(fake.clone())),

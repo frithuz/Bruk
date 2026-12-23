@@ -2132,10 +2132,11 @@ fn accounts_keep_their_homes_across_refresh_disconnect_and_reopen() {
     );
     assert!(!work_home.join("auth.json").exists());
     assert!(work_home.join("config.toml").is_file());
-    assert!(matches!(
-        open(&f.account("codex", true), f.request()),
-        Err(AgentError::AuthRequired { .. })
-    ));
+    // Automatic work can use the linked login too.
+    open(&f.account("codex", true), f.request())
+        .unwrap()
+        .close()
+        .unwrap();
 
     // Atomic token refresh replaces the link with a regular file. Restart
     // must preserve the external classification even after that rename.

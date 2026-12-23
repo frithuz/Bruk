@@ -51,6 +51,8 @@ pub struct WorkflowHold {
     pub lock: ChatLock,
     /// Bind repair actions to the same selection that produced this hold.
     pub(crate) account: Option<(String, String)>,
+    /// What the workflow's other accounts need before a queued item can start.
+    pub(crate) others: Option<String>,
 }
 
 impl WorkflowHold {
@@ -132,8 +134,12 @@ impl WorkflowHold {
                 format!(" with {name}")
             }
         });
+        let others = self
+            .others
+            .as_ref()
+            .map_or_else(String::new, |others| format!(" Also: {others}"));
         format!(
-            "Step '{}' can't run{account}: {}. {fix}",
+            "Step '{}' can't run{account}: {}. {fix}{others}",
             self.step,
             self.lock.explained_cause()
         )
@@ -204,7 +210,7 @@ pub enum QueueWait {
         kind: WorkKind,
         reason: String,
     },
-    /// An intake selection or automatic-login policy needs attention.
+    /// One or more accounts the workflow can use need attention.
     Account {
         reason: String,
     },
@@ -341,6 +347,7 @@ impl Core {
         Some(WorkflowHold {
             workflow_name: workflow.name.clone(),
             step: title.unwrap_or_else(|| blocked.name.clone()),
+            others: None,
             account: blocked.id.as_ref().and_then(|id| {
                 self.preferences.agent_account(id).map(|a| {
                     let name = if blocked.name == blocked.provider.label() {
@@ -583,7 +590,7 @@ fn project_queue_wait(
         intake.map(|row| &row.accounts),
         automatic,
     );
-    let blocked = rows.iter().find(|row| row.problem.is_some())?;
+    let reason = accounts::problems(&rows)?;
     let manual_rows = if automatic {
         core.workflow_accounts(
             project,
@@ -600,15 +607,22 @@ fn project_queue_wait(
         .iter()
         .find(|row| row.problem.is_some() && !has_alternative(row))
     {
+        let others: Vec<_> = rows
+            .iter()
+            .filter(|row| row.provider != required.provider)
+            .cloned()
+            .collect();
         return core
             .account_hold(project, catalog, workflow, required)
-            .map(QueueWait::HeldBack);
+            .map(|hold| {
+                QueueWait::HeldBack(WorkflowHold {
+                    others: accounts::problems(&others),
+                    ..hold
+                })
+            });
     }
     Some(QueueWait::Account {
-        reason: format!(
-            "{} Use Start Now to review accounts for this run.",
-            blocked.problem.as_deref()?
-        ),
+        reason: format!("{reason} Use Start Now to review accounts for this run."),
     })
 }
 

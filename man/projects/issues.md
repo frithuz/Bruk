@@ -106,7 +106,8 @@ access to comment or change labels and status, including on pull requests from f
   for one intake and waiting for a login in another. Waiting items use the latest account
   choices when they start. An account problem leaves the item with the intake that matched it.
   **Start Now** lets you choose another approved account for this run when available.
-  An automatic start always needs a [Bruk-managed login](../agents/accounts.md#repair-automatic-starts).
+  An automatic start needs [a confirmed login for every account](../agents/accounts.md#repair-automatic-starts)
+  the workflow can use.
 - For pull request intakes, **Checkout retries** (0–5, default 3) counts extra attempts to
   fetch and check out the pull request. Set it to 0 for just the first attempt. **Retry delay**
   (10–60 seconds, default 10) applies only between attempts. **Run…** always uses 3 retries

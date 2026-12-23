@@ -16,9 +16,9 @@ and choose a method. Claude Code's login and settings stay in Claude Code.
   in with the AWS CLI or `gcloud auth application-default login`, fill in the region, AWS profile
   or Google Cloud project on Claude's settings page. Profiles can use the same cloud account.
 
-Use a subscription or API key for [separate accounts and automatic starts](accounts.md).
+Use a subscription or API key for [separate accounts](accounts.md).
 Console, Bedrock and Vertex use shared credentials. Only one account can use a shared
-sign-in at a time, for manual runs and chats. If a login override in `.claude/settings.json`
+sign-in at a time. If a login override in `.claude/settings.json`
 or `.claude/settings.local.json` stops a session, remove the override, such as `apiKeyHelper`
 or an `ANTHROPIC_API_KEY` entry in `env`, and retry.
 

@@ -1661,15 +1661,10 @@ fn inspector_content(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl Int
                 intake.map(|row| &row.accounts),
                 false,
             ) {
-                let suffix = if row.manual_only {
-                    " · manual only"
-                } else {
-                    ""
-                };
                 meta = meta.child(metadata_row(
                     "Account",
                     format!(
-                        "{} · {} · {}{suffix}",
+                        "{} · {} · {}",
                         store::agent_label(&row.provider),
                         row.name,
                         row.source

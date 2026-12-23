@@ -21,12 +21,7 @@ fn add_accounts(
 
 fn wait_for_accounts(app: &mut App, db: &ProjectDatabase) {
     wait_until(app, "all logins ready", || {
-        db.load_preferences()
-            .unwrap()
-            .unwrap()
-            .agent_accounts()
-            .iter()
-            .all(|a| a.automatic_eligible())
+        all_accounts_ready(&db.load_preferences().unwrap().unwrap())
     });
 }
 
@@ -131,6 +126,9 @@ fn queued_accounts_are_resolved_at_start_and_overrides_last_one_run() {
     db.save_preferences(&prefs).unwrap();
     let mut settings = db.load_project_settings(project).unwrap().unwrap();
     settings.max_concurrent_runs = 1;
+    settings
+        .approved_accounts
+        .insert(claude.clone(), [personal.clone(), work.clone()].into());
     let source = settings.sources.first().unwrap().id.clone();
     let first = settings.intakes.iter().next().unwrap().id;
     settings
@@ -175,7 +173,7 @@ fn queued_accounts_are_resolved_at_start_and_overrides_last_one_run() {
 
     app.press("id:sidebar-work-queue-1").unwrap();
     app.press("id:wq-card-test-issues-issue-7").unwrap();
-    app.wait_for_within("text:/Bruk-managed login/", WAIT)
+    app.wait_for_within("text:/Linked isn't approved/", WAIT)
         .unwrap();
     app.press("id:wq-inspector-start-now").unwrap();
     app.wait_for("Review accounts").unwrap();
@@ -209,6 +207,30 @@ fn queued_accounts_are_resolved_at_start_and_overrides_last_one_run() {
     wait_for_run_saved(&mut app, 5, RunExecutionState::Succeeded);
     assert_eq!(fake.state().sessions[4].account, work);
     assert_eq!(fake.state().sessions.len(), 5);
+}
+
+/// BRUK-917: the queue starts work with a linked login without Start Now.
+#[test]
+fn a_linked_account_starts_queued_work_by_itself() {
+    let fake = Fake::ready();
+    fake.state().linked_account = Some("claude".into());
+    let _modules = with_fake_and_issues(&fake);
+    let (temp, db, _) = completion_project();
+    let path = temp.path().join("factory.db");
+    let mut prefs = factory_core::AppPreferences::empty();
+    let linked = prefs.add_agent_account(&AgentProviderId::from_static("claude"));
+    db.save_preferences(&prefs).unwrap();
+    let mut app = start_with_db(path.clone());
+    wait_for_accounts(&mut app, &db);
+    assert_eq!(
+        db.load_preferences().unwrap().unwrap().agent_accounts()[0].login_ownership,
+        factory_module_api::agent::LoginOwnership::Linked
+    );
+    sync_intake(&mut app);
+    wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
+    let accounts = saved_run(&path, 1).view.accounts.unwrap();
+    assert!(accounts.automatic);
+    assert_eq!(accounts.dispatches[0].account.id, linked);
 }
 
 #[test]

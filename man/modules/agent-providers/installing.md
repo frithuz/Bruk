@@ -15,7 +15,7 @@ the agent's row in Settings › Providers.
 Installation and version changes apply to all accounts of this provider. Report the
 [login](signing-in.md), models and effort levels for the [selected account](README.md#account-lifecycle).
 A signed-out account can hold its own chats and runs while another account continues.
-An automatic start needs a verified managed login. Return every model the account can
+An automatic start needs a `SignedIn` status. Return every model the account can
 use, or an empty list if you cannot tell. Once the list has entries, Bruk can stop a chat
 or run that needs a model missing from the list.
 

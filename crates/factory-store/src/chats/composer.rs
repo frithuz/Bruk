@@ -438,8 +438,6 @@ pub fn chat_account_options() -> Vec<(String, String)> {
                     .map(|a| {
                         let suffix = if core.account_lock(&provider, &a.id, None, true).is_some() {
                             " · needs attention"
-                        } else if !a.automatic_eligible() {
-                            " · manual only"
                         } else {
                             ""
                         };

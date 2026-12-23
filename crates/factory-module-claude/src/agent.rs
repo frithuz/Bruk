@@ -266,6 +266,12 @@ impl ClaudeAgent {
     /// sessions offer are read from a session and kept ([`SessionChoices::read`]).
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
+        if let Err(err) = self.confirm_pending(ctx, &cancel) {
+            ctx.log().warn(
+                "sign-in",
+                &format!("claude.sign_in_method.confirm_failed err={}", err.kind()),
+            );
+        }
         let method = login::method(ctx);
         let (credentials, problem) = match Credentials::current(ctx, method.as_deref()) {
             Ok(Some(credentials)) => (credentials, None),
@@ -315,6 +321,29 @@ impl ClaudeAgent {
             SessionChoices::read(ctx, &running.connection, &cancel);
         }
         Ok(status)
+    }
+
+    /// Commits a browser sign-in whose command succeeded before Claude reported the login, once
+    /// Claude reports it for the same identity. Until then a key or cloud sign-in it replaces
+    /// stays in use.
+    fn confirm_pending(&self, ctx: &ModuleContext, cancel: &CancelToken) -> Result<(), AgentError> {
+        let Some(pending) = login::pending(ctx) else {
+            return Ok(());
+        };
+        let running = self.connect(ctx, &Credentials::ClaudeLogin, cancel)?;
+        let reported = running.connection.auth_status(AUTH_STATUS_WAIT, cancel)?;
+        if !reported.as_ref().is_some_and(AcpAuthStatus::is_signed_in) {
+            return Ok(());
+        }
+        login::check_identity(ctx, Some(&pending), reported.as_ref())?;
+        let _login = login::lock(ctx)?;
+        // A sign-out or another sign-in may have replaced it meanwhile.
+        if login::pending(ctx).as_deref() == Some(pending.as_str()) {
+            drop_api_key(ctx);
+            login::remember(ctx, &pending)?;
+            ctx.log().info("sign-in", "claude.sign_in_method.confirmed");
+        }
+        Ok(())
     }
 
     /// Signs in with one of Bruk's own methods: checks that Claude, started with the key or cloud
@@ -684,18 +713,23 @@ impl AgentProvider for ClaudeAgent {
         )?;
         login::check_identity(ctx, Some(&request.method_id), Some(&status))?;
         let status = sign_in::auth_status(&status, methods);
-        if status.is_signed_in() {
-            let _login = login::lock(ctx)?;
-            if cancel.is_cancelled() {
-                return Err(ModuleError::Cancelled);
-            }
+        let _login = login::lock(ctx)?;
+        if cancel.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        let noted = if status.is_signed_in() {
             drop_api_key(ctx);
-            if let Err(err) = login::remember(ctx, &request.method_id) {
-                ctx.log().warn(
-                    "sign-in",
-                    &format!("couldn't note the sign-in method: {err}"),
-                );
-            }
+            login::remember(ctx, &request.method_id)
+        } else {
+            // The login command succeeded, but Claude doesn't report the login yet. A later
+            // check confirms it, also after a restart.
+            login::remember_pending(ctx, &request.method_id)
+        };
+        if let Err(err) = noted {
+            ctx.log().warn(
+                "sign-in",
+                &format!("couldn't note the sign-in method: {err}"),
+            );
         }
         Ok(login::with_method(status, Some(request.method_id)))
     }
@@ -754,19 +788,6 @@ impl AgentProvider for ClaudeAgent {
         }
         let method = login::method(ctx);
         check_repository(&request, method.as_deref())?;
-        if ctx.automatic()
-            && method.as_deref().is_some_and(|id| {
-                self.descriptor()
-                    .account_method(id)
-                    .is_none_or(|m| m.ownership != LoginOwnership::Managed)
-            })
-        {
-            return Err(AgentError::AuthRequired {
-                message:
-                    "Automatic starts require a Claude subscription or API key managed by Bruk."
-                        .into(),
-            });
-        }
         // A cloud sign-in missing a setting fails as needing sign-in, so its run waits for it.
         let credentials = Credentials::current(ctx, method.as_deref())?.ok_or_else(missing_key)?;
         let launch = self.installer.launch(ctx)?;

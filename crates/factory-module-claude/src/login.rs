@@ -25,10 +25,19 @@ fn path(ctx: &ModuleContext) -> Option<PathBuf> {
 
 /// The method Bruk last signed in with, if it remembers one.
 pub(crate) fn method(ctx: &ModuleContext) -> Option<String> {
+    noted(ctx, "method_id")
+}
+
+/// The browser login whose command succeeded without Claude reporting it yet.
+pub(crate) fn pending(ctx: &ModuleContext) -> Option<String> {
+    noted(ctx, "pending_method_id")
+}
+
+fn noted(ctx: &ModuleContext, key: &str) -> Option<String> {
     let bytes = fs::read(path(ctx)?).ok()?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     value
-        .get("method_id")
+        .get(key)
         .and_then(Value::as_str)
         .filter(|method| !method.is_empty())
         .map(str::to_owned)
@@ -51,6 +60,17 @@ pub(crate) fn lock(ctx: &ModuleContext) -> Result<fs::File, ModuleError> {
 pub(crate) fn remember(ctx: &ModuleContext, method_id: &str) -> Result<(), ModuleError> {
     let path = ctx.account_data_dir()?.join(LOGIN_FILE);
     let text = json!({ "method_id": method_id }).to_string();
+    write_atomically(&path, text.as_bytes())
+}
+
+/// Notes `method_id` as signed in with but not yet reported by Claude, beside the method in use.
+pub(crate) fn remember_pending(ctx: &ModuleContext, method_id: &str) -> Result<(), ModuleError> {
+    let current = method(ctx);
+    if current.as_deref() == Some(method_id) {
+        return remember(ctx, method_id);
+    }
+    let path = ctx.account_data_dir()?.join(LOGIN_FILE);
+    let text = json!({ "method_id": current, "pending_method_id": method_id }).to_string();
     write_atomically(&path, text.as_bytes())
 }
 

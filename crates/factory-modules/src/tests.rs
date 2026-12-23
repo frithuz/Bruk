@@ -96,6 +96,8 @@ struct FakeAgent {
     status_calls: AtomicU32,
     /// Holds the first status check until the test lets it go.
     first_status: Mutex<Option<StatusGate>>,
+    /// What status checks say of the login.
+    auth: Mutex<AuthStatus>,
     /// How many times a session's turn was cancelled.
     cancels: Arc<Cancels>,
 }
@@ -131,6 +133,7 @@ impl FakeAgent {
             children: Arc::default(),
             status_calls: AtomicU32::new(0),
             first_status: Mutex::new(None),
+            auth: Mutex::new(AuthStatus::signed_in()),
             cancels: Arc::default(),
         }
     }
@@ -158,7 +161,7 @@ impl AgentProvider for FakeAgent {
         }
         Ok(AgentStatus::new(
             InstallStatus::installed(format!("1.{call}")),
-            AuthStatus::signed_in(),
+            lock(&self.auth).clone(),
         ))
     }
 
@@ -3873,11 +3876,7 @@ fn two_accounts_keep_session_settings_and_access_checks_separate() {
         .prompt(PromptRequest::text("allowed"), &cancel)
         .unwrap();
     assert_eq!(lock(&f.agent.prompts).len(), 1);
-    for invalid in [
-        build("other"),
-        build("fake:bad"),
-        build("fake").with_automatic(true),
-    ] {
+    for invalid in [build("other"), build("fake:bad")] {
         assert!(
             f.host
                 .open_session(invalid, collecting().1, &cancel)
@@ -3885,6 +3884,67 @@ fn two_accounts_keep_session_settings_and_access_checks_separate() {
         );
     }
     assert_eq!(lock(&f.agent.starts).len(), 2);
+}
+
+/// BRUK-917: an automatic session needs a login its check confirms, whoever manages it.
+#[test]
+fn automatic_sessions_need_a_confirmed_login_whoever_manages_it() {
+    use factory_module_api::agent::{AccountMethod, LoginOwnership};
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.descriptor = agent
+        .descriptor
+        .with_account_method(AccountMethod::new("key", LoginOwnership::Managed, true))
+        .with_account_method(AccountMethod::new("cli", LoginOwnership::Linked, false));
+    let f = host_with(agent);
+    let cancel = CancelToken::new();
+    let signed_in = |method: Option<&str>, shared, linked| AuthStatus::SignedIn {
+        method_id: method.map(str::to_owned),
+        account_label: None,
+        plan: None,
+        shared_machine_wide: shared,
+        linked_login: linked,
+    };
+    let open = || {
+        f.host.open_session(
+            request(&f, SandboxMode::FullAccess).with_automatic(true),
+            collecting().1,
+            &cancel,
+        )
+    };
+    for auth in [
+        signed_in(Some("key"), false, false),
+        signed_in(Some("cli"), false, true),
+        signed_in(Some("cli"), true, false),
+        signed_in(None, false, false),
+    ] {
+        *lock(&f.agent.auth) = auth.clone();
+        f.host.status("fake").unwrap();
+        let session = open().unwrap_or_else(|err| panic!("{auth:?}: {err}"));
+        session
+            .prompt(PromptRequest::text("go"), &cancel)
+            .unwrap_or_else(|err| panic!("{auth:?}: {err}"));
+        // A sign-out a later check finds stops the work already going too.
+        *lock(&f.agent.auth) = AuthStatus::signed_out([]);
+        f.host.status("fake").unwrap();
+        assert!(session.prompt(PromptRequest::text("no"), &cancel).is_err());
+        session.close();
+    }
+    let opened = lock(&f.agent.starts).len();
+    for auth in [
+        AuthStatus::signed_out([]),
+        AuthStatus::Unknown {
+            reason: "can't tell".into(),
+            methods: vec![],
+        },
+    ] {
+        *lock(&f.agent.auth) = auth;
+        f.host.status("fake").unwrap();
+        assert!(matches!(
+            open(),
+            Err(HostError::Agent(AgentError::AuthRequired { .. }))
+        ));
+    }
+    assert_eq!(lock(&f.agent.starts).len(), opened);
 }
 
 #[test]
