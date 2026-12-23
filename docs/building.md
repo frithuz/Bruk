@@ -212,14 +212,15 @@ programs of their own, so their connections aren't Bruk's and the policy doesn't
 
 The release workflow builds the DMG with `scripts/make-dmg.sh`, which works on a local build too:
 `bash scripts/make-dmg.sh ".nsh/out/Bruk Dev.app" dist/Bruk.dmg` after `pnpm package`. Its window
-follows the app icon: Applications sits at the top as the icon's light, the icon's chevrons point
-up to it, and Bruk.app stands below as the trunk. `scripts/dmg.swift` renders the volume icon
-and uses one layout to draw the background and write the Finder window settings and icon
-positions to `.DS_Store`. To preview the artwork in an empty directory without building an image,
-run `swift scripts/dmg.swift stage <directory> Bruk assets/icon.png`. Finder draws
-icon labels in black over a background picture, in Dark Mode too, so the picture stays light under
-them. Finder's path bar and status bar, which some people show in every window, cover the bottom of
-the window, so Bruk.app's label and the caption stay clear of it.
+follows the app icon: Applications sits at the top as the sun that grows the forest, the icon's
+chevrons point up to it, and Bruk.app stands below as the trunk, among the trees.
+`scripts/dmg.swift` renders the volume icon and uses one layout to draw the background and write
+the Finder window settings and icon positions to `.DS_Store`. To preview the artwork in an empty
+directory without building an image, run
+`swift scripts/dmg.swift stage <directory> Bruk assets/icon.png`. Finder draws icon labels in black
+over a background picture, in Dark Mode too, so the picture stays light under them. Finder's path
+bar and status bar, which some people show in every window, cover the bottom of the window, so
+Bruk.app's label and the caption stay clear of it.
 
 The release runner can't attach a disk image, so the script mounts nothing. `hdiutil create
 -srcfolder` copies the staging folder into a raw HFS+ image, `.DS_Store` included, which `diskutil

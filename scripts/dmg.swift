@@ -190,10 +190,8 @@ struct Layout {
         )
     }
 
-    // The app icon's colors (assets/icon.svg), and a sun's golds to go with them.
+    // The app icon's green (assets/icon.svg), and a sun's golds to go with it.
     let forest: UInt32 = 0x22362e
-    let cream: UInt32 = 0xede7d8
-    let sunlight: UInt32 = 0xfff3c4
     let gold: UInt32 = 0xffd45e
     let amber: UInt32 = 0xeab23a
 
@@ -202,43 +200,18 @@ struct Layout {
         ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
     }
 
+    // Ease the light out along a curve, as a few straight steps would show as rings.
     func glow(_ ctx: CGContext, at center: CGPoint, radius: CGFloat, _ hex: UInt32, _ alpha: CGFloat) {
-        radialGradient(ctx, at: center, radius: radius, [(0, color(hex, alpha)), (0.45, color(hex, alpha * 0.45)), (1, color(hex, 0))])
+        radialGradient(ctx, at: center, radius: radius, (0...16).map { step in
+            let distance = CGFloat(step) / 16
+            return (distance, color(hex, alpha * (1 - distance) * (1 - distance)))
+        })
     }
 
-    // The tree in the app icon: three chevrons and a trunk, as points from its apex (0, 0) to the foot
-    // of its trunk (0, 1).
-    let chevronStrokes: [[CGPoint]] = [
-        [CGPoint(x: -0.2045, y: 0.184), CGPoint(x: 0, y: 0), CGPoint(x: 0.2045, y: 0.184)],
-        [CGPoint(x: -0.3253, y: 0.5446), CGPoint(x: 0, y: 0.2519), CGPoint(x: 0.3253, y: 0.5446)],
-        [CGPoint(x: -0.4461, y: 0.9033), CGPoint(x: 0, y: 0.5019), CGPoint(x: 0.4461, y: 0.9033)],
-    ]
-    let trunkStroke = [CGPoint(x: 0, y: 0.7807), CGPoint(x: 0, y: 1)]
-    // How far the lowest chevron's arms reach below the apex.
-    let chevronsDepth: CGFloat = 0.9033
-
-    func stroke(_ ctx: CGContext, _ points: [CGPoint], apex: CGPoint, height: CGFloat) {
-        ctx.addLines(between: points.map { CGPoint(x: apex.x + $0.x * height, y: apex.y + $0.y * height) })
-    }
-
-    func tree(_ ctx: CGContext, foot: CGPoint, height: CGFloat, _ hex: UInt32) {
-        ctx.saveGState()
-        ctx.setStrokeColor(color(hex))
-        ctx.setLineWidth(height * 0.0967)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        let apex = CGPoint(x: foot.x, y: foot.y - height)
-        for points in chevronStrokes + [trunkStroke] {
-            stroke(ctx, points, apex: apex, height: height)
-        }
-        ctx.strokePath()
-        ctx.restoreGState()
-    }
-
-    // A row of trees around a clearing in the middle, growing taller toward the edges. Their spacing
-    // and heights vary the same way on every build.
-    func treeLine(
-        _ ctx: CGContext, ground: CGFloat, heights: ClosedRange<CGFloat>, spacing: CGFloat, clearing: CGFloat,
+    // A ridge of conifers that dips in the middle, around Bruk.app's label and the caption. The trees
+    // grow taller toward the edges. Their spacing and heights vary the same way on every build.
+    func ridge(
+        _ ctx: CGContext, edge: CGFloat, middle: CGFloat, heights: ClosedRange<CGFloat>, spacing: CGFloat,
         seed: UInt32, _ hex: UInt32
     ) {
         var state = seed
@@ -246,47 +219,74 @@ struct Layout {
             state = state &* 1_664_525 &+ 1_013_904_223
             return CGFloat(state >> 8) / CGFloat(1 << 24)
         }
+        func fromMiddle(_ x: CGFloat) -> CGFloat { min(1, abs(x - centerX) / centerX) }
+        func ground(_ x: CGFloat) -> CGFloat {
+            let t = fromMiddle(x)
+            return middle + (edge - middle) * t * t * (3 - 2 * t)
+        }
+
+        ctx.setFillColor(color(hex))
+        ctx.move(to: CGPoint(x: 0, y: canvas.height))
+        for x in stride(from: 0, through: canvas.width, by: 5) {
+            ctx.addLine(to: CGPoint(x: x, y: ground(x)))
+        }
+        ctx.addLine(to: CGPoint(x: canvas.width, y: canvas.height))
+        ctx.closePath()
+        ctx.fillPath()
+
+        // Three overlapping tiers, as fractions of the tree's height: top, bottom and half the width.
+        let tiers: [(top: CGFloat, bottom: CGFloat, half: CGFloat)] = [(0, 0.42, 0.15), (0.24, 0.7, 0.22), (0.48, 1, 0.29)]
         var x = -spacing * next()
         while x < canvas.width + spacing {
-            let fromMiddle = abs(x - centerX)
-            let treeHeight = heights.lowerBound + (heights.upperBound - heights.lowerBound) * next()
-            let footY = ground + 6 * next()
-            if fromMiddle > clearing {
-                let scale = 0.7 + 0.5 * min(1, (fromMiddle - clearing) / (centerX - clearing))
-                tree(ctx, foot: CGPoint(x: x, y: footY), height: treeHeight * scale, hex)
+            let size = heights.lowerBound + (heights.upperBound - heights.lowerBound) * next()
+            let treeHeight = size * (0.45 + 0.55 * fromMiddle(x))
+            // Sink the foot a little, so no gap shows on a slope.
+            let apex = ground(x) + 3 - treeHeight
+            for tier in tiers {
+                ctx.move(to: CGPoint(x: x, y: apex + treeHeight * tier.top))
+                ctx.addLine(to: CGPoint(x: x + treeHeight * tier.half, y: apex + treeHeight * tier.bottom))
+                ctx.addLine(to: CGPoint(x: x - treeHeight * tier.half, y: apex + treeHeight * tier.bottom))
+                ctx.closePath()
+                ctx.fillPath()
             }
-            x += spacing * (0.7 + 0.6 * next())
+            x += spacing * (0.6 + 0.8 * next())
         }
     }
 
-    // Applications as the light above the icon's tree: a glowing golden sun, wide enough to hold the
-    // folder and its label, with a white rim and a faint ring of halo.
-    let sunRadius: CGFloat = 90
-    let haloRadius: CGFloat = 112
+    // Applications as the sun that grows the forest: a golden disk that holds the folder and its
+    // label, inside a thin ring, with its light falling down the window.
+    let sunRadius: CGFloat = 93
+    let ringRadius: CGFloat = 110
+    // The middle of the folder and its label together, below the middle of the icon.
+    var sunY: CGFloat { applicationsY + 15 }
 
-    func sun(_ ctx: CGContext, center: CGPoint) {
-        glow(ctx, at: center, radius: 240, gold, 0.42)
-        ctx.setStrokeColor(color(amber, 0.4))
+    func sun(_ ctx: CGContext) {
+        func circle(_ radius: CGFloat) -> CGRect {
+            CGRect(x: centerX - radius, y: sunY - radius, width: radius * 2, height: radius * 2)
+        }
+        let center = CGPoint(x: centerX, y: sunY)
+        glow(ctx, at: center, radius: 400, gold, 0.5)
+        ctx.setStrokeColor(color(amber, 0.45))
         ctx.setLineWidth(1)
-        ctx.strokeEllipse(in: CGRect(x: center.x - haloRadius, y: center.y - haloRadius, width: haloRadius * 2, height: haloRadius * 2))
-        let radius = sunRadius
-        let disk = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        ctx.strokeEllipse(in: circle(ringRadius))
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 4), blur: 24, color: color(amber, 0.45))
-        ctx.setFillColor(color(sunlight, 0.9))
-        ctx.fillEllipse(in: disk)
-        ctx.restoreGState()
-        ctx.saveGState()
-        ctx.addEllipse(in: disk)
+        ctx.addEllipse(in: circle(sunRadius))
         ctx.clip()
-        radialGradient(ctx, at: CGPoint(x: center.x, y: center.y - 10), radius: radius * 1.1, [
-            (0, color(0xffffff, 0.95)), (0.55, color(sunlight, 0.95)), (1, color(gold, 0.95)),
+        radialGradient(ctx, at: center, radius: sunRadius * 1.02, [
+            (0, color(0xffffff)), (0.5, color(0xfffae6)), (0.82, color(0xffeaa6)), (1, color(gold)),
         ])
         ctx.restoreGState()
-        ctx.setStrokeColor(color(0xffffff, 0.85))
-        ctx.setLineWidth(1.5)
-        ctx.strokeEllipse(in: disk.insetBy(dx: 0.75, dy: 0.75))
     }
+
+    // The app icon's three chevrons, as points from the apex of its tree (0, 0) to the foot of its
+    // trunk (0, 1).
+    let chevronStrokes: [[CGPoint]] = [
+        [CGPoint(x: -0.2045, y: 0.184), CGPoint(x: 0, y: 0), CGPoint(x: 0.2045, y: 0.184)],
+        [CGPoint(x: -0.3253, y: 0.5446), CGPoint(x: 0, y: 0.2519), CGPoint(x: 0.3253, y: 0.5446)],
+        [CGPoint(x: -0.4461, y: 0.9033), CGPoint(x: 0, y: 0.5019), CGPoint(x: 0.4461, y: 0.9033)],
+    ]
+    // How far the lowest chevron's arms reach below the apex.
+    let chevronsDepth: CGFloat = 0.9033
 
     // The icon's three chevrons between the sun and Bruk.app, its trunk, pointing up and stronger
     // toward the light.
@@ -298,7 +298,7 @@ struct Layout {
         let apex = CGPoint(x: centerX, y: top)
         for (points, alpha) in zip(chevronStrokes, [0.9, 0.5, 0.22]) {
             ctx.setStrokeColor(color(forest, CGFloat(alpha)))
-            stroke(ctx, points, apex: apex, height: height)
+            ctx.addLines(between: points.map { CGPoint(x: apex.x + $0.x * height, y: apex.y + $0.y * height) })
             ctx.strokePath()
         }
         ctx.restoreGState()
@@ -336,25 +336,29 @@ struct Layout {
 
         let paper = CGGradient(
             colorsSpace: srgb,
-            colors: [color(0xfcfbf4), color(0xf8f5ec), color(cream)] as CFArray,
+            colors: [color(0xfdfbf2), color(0xfaf6ea), color(0xf3eedd)] as CFArray,
             locations: [0, 0.6, 1]
         )!
         ctx.drawLinearGradient(paper, start: .zero, end: CGPoint(x: 0, y: canvas.height), options: [.drawsAfterEndLocation])
 
-        sun(ctx, center: CGPoint(x: centerX, y: applicationsY))
+        sun(ctx)
 
-        // The chevrons fill most of the space between the sun's halo and the top of Bruk.app's icon.
-        let gapTop = applicationsY + haloRadius
+        // The chevrons float between the sun's ring and the top of Bruk.app's icon.
+        let gapTop = sunY + ringRadius
         let gapBottom = appY - iconSize / 2
-        let chevronHeight = min(112, (gapBottom - gapTop) * 0.8 / chevronsDepth)
+        let chevronHeight: CGFloat = 74
         chevrons(ctx, top: (gapTop + gapBottom - chevronHeight * chevronsDepth) / 2, height: chevronHeight)
 
-        // A clearing for Bruk.app, between a faint far row of the icon's trees and a nearer one.
-        glow(ctx, at: CGPoint(x: centerX, y: appY), radius: 110, 0xffffff, 0.75)
-        treeLine(ctx, ground: appY + 72, heights: 22...34, spacing: 22, clearing: 100, seed: 7, 0xd9e2ce)
-        treeLine(ctx, ground: height + 16, heights: 44...70, spacing: 50, clearing: 150, seed: 11, 0xc9d5bc)
+        // Three ridges, from far and pale to near and green, warmed by the sun around the middle.
+        ridge(ctx, edge: 482, middle: 566, heights: 26...42, spacing: 15, seed: 7, 0xe6e6c4)
+        ridge(ctx, edge: 532, middle: 586, heights: 40...70, spacing: 24, seed: 11, 0xcfdab6)
+        ridge(ctx, edge: 592, middle: 616, heights: 50...90, spacing: 34, seed: 23, 0xb1c4a0)
+        ctx.saveGState()
+        ctx.setBlendMode(.softLight)
+        glow(ctx, at: CGPoint(x: centerX, y: appY + 60), radius: 320, gold, 0.65)
+        ctx.restoreGState()
 
-        caption("Drag \(volume) up to Applications to install", centeredAt: CGPoint(x: centerX, y: appY + 100))
+        caption("Drag \(volume) to Applications", centeredAt: CGPoint(x: centerX, y: appY + 116))
 
         NSGraphicsContext.current = nil
         guard let image = ctx.makeImage() else {
