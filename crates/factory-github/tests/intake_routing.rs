@@ -637,3 +637,103 @@ fn preview_separates_filter_hits_from_trust_and_completion_and_reports_partial_r
         .unwrap_err();
     assert_eq!(error, "Lookup failed");
 }
+
+#[test]
+fn preview_counts_closed_work_no_intake_accepts_from_snapshots_without_lookups() {
+    use factory_module_api::issues::{Issue, IssueFilterClause, IssueList};
+    use factory_types::{ProjectSourceId, WorkKey, WorkKind};
+
+    let source = ProjectSourceId::new("repo");
+    let kind = WorkKind::Issue;
+    let row = |name, label| {
+        let mut row = ProjectIntake::new(name, source.clone(), kind);
+        row.filters.push(IssueFilterClause::label(label));
+        row
+    };
+    let accepting = |mut row: ProjectIntake| {
+        row.accept_done = true;
+        row.include_already_completed = true;
+        row
+    };
+    let bug = |n| {
+        Issue::new(n, "Bug", "")
+            .with_label("bug")
+            .with_author_trusted(true)
+    };
+    let done = |n| bug(n).with_completed_at("2024-01-01T00:00:00Z");
+    let saved = row("Saved", "bug");
+    let mut queue = ProjectWorkQueue::empty("project");
+    queue.intakes.add(saved.clone()).unwrap();
+    let sync = |queue: &mut ProjectWorkQueue, issues| {
+        queue.apply_issue_list(&source, kind, "Tracker", &IssueList::new("repo", issues));
+    };
+    // #1–#30 are closed, #31 is open, and #32 closed while its run goes on.
+    sync(&mut queue, (1..=32).map(bug).collect());
+    let running = WorkKey::new(source.clone(), kind, 32);
+    queue.start_issue(&running).unwrap();
+    let mut issues: Vec<_> = (1..=30).chain([32]).map(done).collect();
+    issues.push(bug(31));
+    sync(&mut queue, issues);
+    assert_eq!(
+        queue.work_item(&running).unwrap().stage,
+        WorkQueueStage::InProgress
+    );
+
+    let draft = row("Draft", "bug");
+    let mut disabled = accepting(row("Disabled", "bug"));
+    disabled.enabled = false;
+    let mut pulls = accepting(row("Pulls", "bug"));
+    pulls.kind = WorkKind::PullRequest;
+    // The numbers looked up, what matched and what the draft would take.
+    let preview = |rows: Vec<ProjectIntake>, complete| {
+        let mut queue = queue.clone();
+        queue.intakes = ProjectIntakes::try_from(rows).unwrap();
+        let before = queue.clone();
+        let mut calls = Vec::new();
+        let preview = queue
+            .preview_intake(
+                draft.id,
+                |_| Ok(IssueList::new("repo", vec![]).with_complete(complete)),
+                |target| {
+                    calls.push(target.number);
+                    Ok(queue
+                        .snapshot(&WorkKey::new(source.clone(), target.kind, target.number))
+                        .cloned())
+                },
+            )
+            .unwrap();
+        assert_eq!(queue, before);
+        calls.sort_unstable();
+        (calls, preview.matching, preview.eligible)
+    };
+    let everything: Vec<u32> = (1..=32).collect();
+    for complete in [true, false] {
+        // Only open work and the running card need a fresh answer. The rest still matches.
+        assert_eq!(
+            preview(
+                vec![
+                    draft.clone(),
+                    saved.clone(),
+                    disabled.clone(),
+                    pulls.clone()
+                ],
+                complete
+            ),
+            (vec![31, 32], 32, 1),
+            "complete={complete}"
+        );
+        // The unsaved intake counts among the enabled ones.
+        assert_eq!(
+            preview(vec![accepting(draft.clone()), saved.clone()], complete),
+            (everything.clone(), 32, 32)
+        );
+        // So does an enabled one further down.
+        assert_eq!(
+            preview(
+                vec![draft.clone(), accepting(row("Later", "bug"))],
+                complete
+            ),
+            (everything.clone(), 32, 1)
+        );
+    }
+}
