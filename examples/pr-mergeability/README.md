@@ -5,16 +5,17 @@ one **Merge** recommendation for a GitHub.com PR. **READY** means the
 reviewers found the change ready to deploy, even when a manual promotion
 or feature flag controls exposure.
 
-Repository rules enforce CI separately. The workflow never requests check
-results or GitHub's combined merge status. It can publish while checks are
-pending or failing. Reviewers inspect the code and test assertions for
-defects and missing coverage. A READY recommendation leaves all repository
-requirements in effect.
+This is an independent assessment of the PR's source commit. If that commit
+changes during review, Bruk starts another review, up to three attempts total.
+Changes to the target branch alone never restart a review.
+The repository handles CI, draft status, Git conflicts, approvals and thread
+resolution. Reviewers investigate concerns raised in discussion and inspect
+code and test assertions for defects and missing coverage. A READY
+recommendation leaves all repository requirements in effect.
 
-For a current, open PR the workflow submits **one GitHub comment review**
-with the reasons, reviewed SHAs, Git conflicts, approvals and
-a six-row table of final ratings and conclusions. It publishes READY, HOLD
-and BLOCK as advisory feedback.
+The workflow submits **one GitHub comment review** with the reasons, reviewed
+SHAs and a six-row table of final ratings and conclusions. It publishes
+READY, HOLD and BLOCK as advisory feedback.
 It never approves, requests changes, changes code, merges or deploys.
 Compare the [GitHub review](github-review.md) with the [full local report](sample.md)
 for the same fictional release gate.
@@ -43,10 +44,23 @@ for the same fictional release gate.
 
 ## How the review works
 
-Bruk checks out the isolated PR head. The pin step checks the selected PR
-and base branch against GitHub, verifies the clean local head and saves the
-Git merge-base diff and GitHub snapshot. Only fixed shell commands from the
-trusted chart run outside the agent sandbox.
+Bruk checks out the PR head in an isolated worktree. The opening step
+checks the selected PR and base branch and saves `snapshot.json` once.
+It provides the description, linked issues and discussion for the whole
+run. Only fixed shell commands from the trusted chart run outside the agent
+sandbox.
+
+The opening step produces the snapshot in the [workflow trace](../../man/costs/opentelemetry.md#follow-a-run).
+With [Langfuse artifact links](../../man/costs/langfuse.md#open-files-from-a-trace)
+enabled, the trace can link to that version. The optional
+[OpenTelemetry log event](../../man/workflows/events.md) `review.snapshot_captured`
+references the snapshot's artifact version on a successful pin. The event
+contains no PR text. Artifact publishing and event delivery each require
+separate configuration.
+
+For each attempt, Bruk verifies the clean run branch, records the exact
+base and head in `revision.json` and builds `diff.txt` from the merge base.
+Reviewers use those SHAs even if the initial snapshot lists older commits.
 
 Bruk starts four independent read-only [reviewer](../../.agents/bruk/agents/mergeability-reviewer.md)
 sessions using GPT-6.3 Astra. Each gets its own copy of the same evidence and
@@ -54,17 +68,18 @@ access to the head checkout. Each produces a private JSON reply. The all-lane
 join waits for every lane. An unavailable lane contributes a missing file so
 its siblings' blockers survive the join.
 
-The next step reads GitHub again and checks the worktree. The PR must still
-be open and the base, head and other reviewed evidence must match the
-snapshot. A separate read-only
+Bruk combines the replies locally in `reviews.json`. A separate read-only
 [Astra assessor](../../.agents/bruk/agents/mergeability-assessor.md) reconciles
-the four reviews, groups duplicates, preserves dissent and writes the report.
+the reviews for that revision, groups duplicates, preserves
+dissent and writes the report.
 The report step uses jq to attach the original replies and reject READY for
-stale evidence, missing reviews, unresolved prerequisites or missing deployment
-safeguards. Any blocker wins. Otherwise, an outstanding hold prevents READY.
+incomplete evidence, missing reviews or missing deployment safeguards.
+Any blocker wins. Otherwise, an outstanding hold prevents READY. If the
+report fails validation, the assessor gets one retry with the same inputs.
+That correction does not consume another full review attempt.
 
 The JSON uses `merge` for the single verdict and `summary` for its decisive
-reason. It includes `base`, `head`, `freshness`, `checks`, `findings` and
+reason. It includes `base`, `head`, `checks`, `findings` and
 `reviewers`. Each `checks.<check>.rating` gives the final rating. Find each
 independent assessment at `reviewers.<lane>.checks.<check>`. A null lane
 means its review was unavailable.
@@ -76,12 +91,16 @@ the pinned head as `commit_id` and the fixed event `COMMENT`. The public
 table shows one final rating and one short conclusion per check.
 The per-reviewer matrix, evidence, dissent and findings stay in Bruk.
 
-Immediately before submission the workflow verifies the checkout and compares
-the live PR and both SHAs with the pinned snapshot. A rejected report,
-unverified read or late change to reviewed evidence allows one refresh in
-total before submission. If the PR closes, the revision changes or verification
-still fails, the run fails and the report stays local. A push can still race
-the final request, so check the SHAs on the review.
+Immediately before posting, Bruk asks GitHub only for `headRefOid`, the
+commit at the tip of the PR source branch. A change to the target branch,
+discussion, approvals or CI leaves the review in place.
+
+If the source commit changed, Bruk keeps the report local, fetches the PR
+ref and target branch from `origin`, and updates only the run's isolated
+branch. It rebuilds the diff and reruns all four reviewers and the assessor.
+If the source moves again during the third attempt, or GitHub cannot
+confirm the head, the run stops without posting. A push can still race the
+POST, so the request always specifies the exact reviewed commit.
 
 The workflow sets `review_status` to `submitted` and records `review_url` only
 when GitHub returns a commented review on the pinned head with a review URL
@@ -90,9 +109,9 @@ PR review history before rerunning. A new run can submit another review.
 
 ## Reassess changes
 
-Start a fresh run after a push, new finding or mitigation. Keep
-previous conclusions out of the new review. The assessor highlights changes
-between the pinned snapshot and recheck. To compare two completed reviews
+Start a fresh run for a push after publication or to include newer
+discussion, findings or mitigations in the starting snapshot. Keep
+previous conclusions out of the new review. To compare two completed reviews
 of the same PR, save their reports as `before.md` and `after.md` and run
 
 ```sh
@@ -113,17 +132,16 @@ validate the workflow, intake and agents and simulate the chart. It also
 runs the chart's shell commands in a temporary repository with a fake
 `gh`. Reviewer replies and assessor verdicts are scripted. Each unsafe
 fixture also tries an incorrect READY and expects rejection. The tests
-check that all GitHub reads exclude CI and that a review can reach READY
-without check results. They also cover the exact request and sample body,
-private-field exclusion, stale evidence and ambiguous GitHub responses.
+check the startup snapshot event, a target branch update, a source push
+and force-push, and the three-attempt limit. They also cover the exact
+request and sample body, private-field exclusion and ambiguous GitHub responses.
 
 | Fixture | Merge |
 |---|---|
 | Low-risk change | READY |
-| Transient read failure before submission | READY after one refresh |
+| Target branch and discussion change | READY on the first attempt |
 | One dissenting blocker | BLOCK |
 | Failed reviewer | HOLD |
-| Stale revision | HOLD locally, run fails |
 | Separate gate, missing monitoring | HOLD |
 | Immediate exposure, missing monitoring | HOLD |
 
@@ -139,11 +157,11 @@ private-field exclusion, stale evidence and ambiguous GitHub responses.
   followed automatically. Partial evidence or an unverified dependency
   requires HOLD. Each lane's JSON reply is capped at 64 KiB.
 - Codex can run local reads through its command sandbox. Its tool list
-  cannot independently restrict shell commands. The pin step refuses
+  cannot independently restrict shell commands. The preparation step refuses
   repository rules and proposed Codex configuration changes because
   [Codex can still load repository settings](../../man/agents/openai-codex.md#sessions).
   Use a trusted host and keep sandbox escapes disabled.
 - A provider startup hold may need operator intervention. A failed pin or
   unusable assessment stops with HOLD. Check the run
-  artifacts and start a new review. Advice covers only the last verified
-  revision and evidence. It never locks a branch or enforces a release gate.
+  artifacts and start a new review. Advice covers the SHAs shown in the
+  report. It never locks a branch or enforces a release gate.

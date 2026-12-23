@@ -2,8 +2,6 @@
 
 Base `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` · Head `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`
 
-**Git conflicts** None · **Approvals** Approved
-
 | Check | Result | Conclusion |
 |---|---|---|
 | Blast radius | CLEAR | Desktop beta testers see the new label first, then all desktop senders. |

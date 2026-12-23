@@ -23,7 +23,9 @@ call() {
 }
 
 draft=$(jq -nc --rawfile yaml .agents/bruk/workflows/pr-mergeability.yaml '{ $yaml }')
-call validate_workflow "$draft" | jq -e '.valid' >/dev/null
+call validate_workflow "$draft" | jq -e '.valid and
+  [.event_previews[].name] == ["review.snapshot_captured"] and
+  (.event_previews[0].fields.snapshot.artifact_version | type == "string")' >/dev/null
 call check_intake "$(jq -c '.kind="pull_request"' <<<"$draft")" | jq -e '.intake.compatible' >/dev/null
 for agent in mergeability-reviewer mergeability-assessor; do
   file=".agents/bruk/agents/$agent.md"
@@ -32,17 +34,25 @@ for agent in mergeability-reviewer mergeability-assessor; do
   call validate_agent "$(jq -nc --rawfile markdown "$file" '{ $markdown }')" | jq -e '.valid' >/dev/null
 done
 call export_workflow_json '{"id":"project/pr-mergeability","full":true}' > "$tmp/chart"
-for step in pin recheck report; do
+for step in pin collect report; do
   jq -er ".states.$step.invoke.input | select(.writes == false) | .command" "$tmp/chart" > "$tmp/$step.sh"
 done
-jq -er '.states.publish.invoke.input | select(.writes == true) | .command' "$tmp/chart" > "$tmp/publish.sh"
-# All three reads must omit check results and the CI-dependent aggregate merge status.
+for step in prepare publish; do
+  jq -er ".states.$step.invoke.input | select(.writes == true) | .command" "$tmp/chart" > "$tmp/$step.sh"
+done
+# Only startup gets the full query. Every reviewer and downstream step uses this attempt's revision.
 jq -e '(.context.query | contains("mergeable") and
     (test("mergeStateStatus|statusCheckRollup|CheckRun|StatusContext|isRequired") | not)) and
-  all(.states.pin, .states.recheck, .states.publish; .invoke.input.env.QUERY == "{{ context.query }}") and
-  all(.states.assess, .states.report, .states.publish;
+  [.. | objects | select(.input.env.QUERY?) | .id] == ["snapshot"] and
+  .states.pin.invoke.onDone[0].meta.bruk.emit["review.snapshot_captured"].snapshot == "{{ steps.snapshot.artifacts.snapshot }}" and
+  all(.states.prepare, .states.assess, .states.report;
     .invoke.input.artifacts.inputs.snapshot.from == "steps.snapshot.artifacts.snapshot") and
-  .states.assess.invoke.input.artifacts.inputs.current.from == "steps.recheck.artifacts.current"' "$tmp/chart" >/dev/null
+  all(.states.reviews.states[].states.review, .states.assess, .states.report, .states.publish;
+    .invoke.input.artifacts.inputs.revision.from == "steps.prepare.artifacts.revision") and
+  all(.states.reviews.states[].states.review;
+    .invoke.input.artifacts.inputs.diff.from == "steps.prepare.artifacts.diff") and
+  all(.states.assess, .states.report;
+    .invoke.input.artifacts.inputs.reviews.from == "steps.collect.artifacts.reviews")' "$tmp/chart" >/dev/null
 cp examples/pr-mergeability/github-review.md "$tmp/example.md"
 export QUERY URL=https://github.com/example/store/pull/17 PR_KEY='#17' BASE_BRANCH=main BRUK_RUN_BRANCH=review
 QUERY=$(jq -er .context.query "$tmp/chart")
@@ -51,8 +61,15 @@ cat > "$tmp/gh" <<'FAKE'
 #!/bin/sh
 set -eu
 if test "$1 $2" = "api graphql"; then
-  test "$6" = "query=$QUERY"
-  cat "$FIXTURE"
+  if test "$6" = "query=$QUERY"; then
+    echo snapshot >> "$FIXTURE.reads"
+    cat "$FIXTURE"
+  else
+    echo head >> "$FIXTURE.reads"
+    test "$(printf '%s' "$6" | tr -d '[:space:]')" = 'query=queryHead($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){headRefOid}}}'
+    test "${14}" = '.data.repository.pullRequest.headRefOid'
+    jq -r .head "$FIXTURE"
+  fi
   # A failed read can still return plausible partial data.
   test "${MOCK_FAILURE:-}" != read || exit 1
   exit 0
@@ -61,15 +78,15 @@ test "$*" = "api --hostname github.com --method POST repos/example/store/pulls/1
 cat >> "$FIXTURE.requests"
 test "${MOCK_FAILURE:-}" != lost || exit 75
 jq -c --arg mock "${MOCK_FAILURE:-}" '
-  {state:"COMMENTED",commit_id:.head,html_url:(.url+"#pullrequestreview-42")}
+  {state:"COMMENTED",commit_id,html_url:env.LINK}
   | if $mock=="wrong" then .commit_id="d"*40
     elif $mock=="pending" then .state="PENDING"
     elif $mock=="bad-url" then .html_url |= rtrimstr("42")
-    else . end' "$FIXTURE"
+    else . end' "$FIXTURE.requests"
 FAKE
 chmod +x "$tmp/gh"
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 git init -q -b main "$tmp/repo"
 cd "$tmp/repo"
 git config user.name Fixture
@@ -83,24 +100,22 @@ git commit -qm label
 head=$(git rev-parse HEAD)
 git worktree add -q -b review "$tmp/run"
 cd "$tmp/run"
-mkdir "$tmp/in" "$tmp/check" "$tmp/out" "$tmp/public"
+mkdir "$tmp/pinned" "$tmp/prepared" "$tmp/lanes" "$tmp/check" "$tmp/out" "$tmp/public"
 export LINK="$URL#pullrequestreview-42"
 sed "s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/$base/;s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/$head/" \
   "$tmp/example.md" > "$tmp/expected.md"
-recheck() {
-  BRUK_INPUT_DIR="$tmp/in" BRUK_OUTPUT_DIR="$tmp/check" /bin/sh "$tmp/recheck.sh"
+prepare_revision() {
+  PREVIOUS_HEAD="${1:-}" BRUK_INPUT_DIR="$tmp/pinned" BRUK_OUTPUT_DIR="$tmp/prepared" /bin/sh "$tmp/prepare.sh"
+}
+collect_reviews() {
+  BRUK_INPUT_DIR="$tmp/lanes" BRUK_OUTPUT_DIR="$tmp/check" /bin/sh "$tmp/collect.sh"
 }
 stage_review() {
   /bin/sh "$tmp/report.sh" >/dev/null
-  cp "$tmp/in/snapshot.json" "$tmp/out/review.md" "$tmp/public/"
+  cp "$tmp/prepared/revision.json" "$tmp/out/review.md" "$tmp/public/"
 }
 publish() {
   BRUK_INPUT_DIR="$tmp/public" /bin/sh "$tmp/publish.sh"
-}
-expect_refresh() {
-  local status=0
-  publish || status=$?
-  test "$status" = 75 && test ! -e "$FIXTURE.requests" || exit 1
 }
 jq -n --arg base "$base" --arg head "$head" --arg url "$URL" \
   '{$url,$base,$head,baseRefName:"main",mergeable:"MERGEABLE",
@@ -108,17 +123,44 @@ jq -n --arg base "$base" --arg head "$head" --arg url "$URL" \
     reviewThreads:{pageInfo:{hasNextPage:false},nodes:[]}}' > "$tmp/clean"
 
 lanes='["operations","security_data","correctness","integration"]'
-for scenario in low-risk dissent failed stale gated read-retry immediate; do
+collect_reviews
+jq -e --argjson lanes "$lanes" 'keys==($lanes|sort) and all(.[]; .==null)' "$tmp/check/reviews.json" >/dev/null
+cp "$tmp/clean" "$FIXTURE"
+if MOCK_FAILURE=read BRUK_OUTPUT_DIR="$tmp/pinned" /bin/sh "$tmp/pin.sh" >/dev/null; then
+  echo "Accepted a failed startup read" >&2
+  exit 1
+fi
+for change in '.state="CLOSED"' '.head="invalid"' '.baseRefName="other"'; do
+  jq "$change" "$tmp/clean" > "$FIXTURE"
+  if BRUK_OUTPUT_DIR="$tmp/pinned" /bin/sh "$tmp/pin.sh" >/dev/null; then
+    echo "Accepted an invalid starting PR for $change" >&2
+    exit 1
+  fi
+done
+for scenario in low-risk dissent failed moved gated immediate; do
   case "$scenario" in
-    low-risk|read-retry) merge=READY ;;
+    low-risk|moved) merge=READY ;;
     dissent) merge=BLOCK ;;
-    failed|stale|gated|immediate) merge=HOLD ;;
+    failed|gated|immediate) merge=HOLD ;;
   esac
+  rm -f "$FIXTURE.reads" "$FIXTURE.requests"
   cp "$tmp/clean" "$FIXTURE"
-  BRUK_OUTPUT_DIR="$tmp/in" /bin/sh "$tmp/pin.sh" | grep -qx "$base"
-  grep -q 'label = Send' "$tmp/in/diff.txt"
+  if [[ $scenario == moved ]]; then
+    # Repository rules are independent of the advisory verdict.
+    jq '.isDraft=true | .mergeable="CONFLICTING" | .reviewDecision="REVIEW_REQUIRED"
+      | .reviewThreads.nodes=[{isResolved:false}]' "$tmp/clean" > "$FIXTURE"
+  fi
+  BRUK_OUTPUT_DIR="$tmp/pinned" /bin/sh "$tmp/pin.sh"
+  prepare_revision | grep -qx "$base"
+  grep -q 'label = Send' "$tmp/prepared/diff.txt"
+  cmp "$FIXTURE" "$tmp/pinned/snapshot.json"
+  if [[ $scenario == moved ]]; then
+    # Target branch movement and discussion changes must not restart the review.
+    jq '.base="d"*40 | .comments.nodes=[{body:"New comment"}]' "$tmp/clean" > "$FIXTURE"
+    touch after-pin
+  fi
   for lane in operations security_data correctness integration; do
-    file="$tmp/in/$lane.json"
+    file="$tmp/lanes/$lane.json"
     if [[ $scenario == failed && $lane == security_data ]]; then rm -f "$file"; continue; fi
     jq -n --arg base "$base" --arg head "$head" --arg reviewer "$lane" --arg case "$scenario" '
       def cell($rating): {$rating,evidence:"ui.txt:1",rationale:"Simulated evidence"};
@@ -133,11 +175,8 @@ for scenario in low-risk dissent failed stale gated read-retry immediate; do
         elif ($case=="gated" or $case=="immediate") and $reviewer=="operations"
         then .checks.detectability=cell("HOLD") else . end' > "$file"
   done
-  if [[ $scenario == stale ]]; then jq '.head="c"*40' "$tmp/in/snapshot.json" > "$FIXTURE"; fi
-  FRESHNESS=$(recheck)
-  export FRESHNESS
-  if [[ $scenario == stale ]]; then test "$FRESHNESS" = STALE_OR_UNVERIFIED; else test "$FRESHNESS" = CURRENT; fi
-  cp "$tmp/in/snapshot.json" "$tmp/check/"
+  collect_reviews
+  cp "$tmp/pinned/snapshot.json" "$tmp/prepared/revision.json" "$tmp/check/"
   export BRUK_INPUT_DIR="$tmp/check" BRUK_OUTPUT_DIR="$tmp/out"
   assessment() {
     jq -n --arg case "$scenario" --arg base "$base" --arg head "$head" --arg merge "$1" '
@@ -158,37 +197,26 @@ for scenario in low-risk dissent failed stale gated read-retry immediate; do
         elif $case=="dissent" then
           .summary="The retry path can send twice."
           | .checks.potential_damage=row("BLOCK";"The author must prevent duplicate sends and add a test that asserts a retry sends only once.")
-        elif $case=="failed" or $case=="stale" then
+        elif $case=="failed" then
           .summary="Evidence is incomplete."
           | .checks.verification_evidence=row("HOLD";"The maintainer must rerun all reviews on the current revision.")
         else . end' > "$tmp/check/assessment.json"
   }
-  rm -f "$FIXTURE.requests"
   assessment "$merge"
   stage_review
-  if [[ $scenario == read-retry ]]; then
-    MOCK_FAILURE=read expect_refresh
-    FRESHNESS=$(recheck)
-    test "$FRESHNESS" = CURRENT
-    assessment "$merge"
-    stage_review
-  fi
   jq -e --arg case "$scenario" --arg merge "$merge" '
-    .merge==$merge and (has("rollout") | not) and (.reviewers | length)==4 and
+    .merge==$merge and (has("rollout") or has("freshness") | not) and (.reviewers | length)==4 and
     all(.checks[]; .rating and (has("merge") or has("rollout") | not)) and
     ((.reviewers.security_data==null)==($case=="failed"))' "$tmp/out/results.json" >/dev/null
-  if [[ $scenario == stale ]]; then
-    expect_refresh
-    test -s "$tmp/out/report.md"
-  else
-    test "$(publish)" = "$LINK"
-    jq -se --arg head "$head" --rawfile body "$tmp/out/review.md" '
-      . == [{event:"COMMENT",commit_id:$head,body:$body}] and
-      ($body | contains("Private") or contains("Simulated evidence") or contains("INJECTED") or contains("Required CI") | not)
-      and ($body | split("\n") | map(select(startswith("| "))) | length)==7' "$FIXTURE.requests" >/dev/null
-    if [[ $scenario == gated || $scenario == immediate ]]; then diff -u "$tmp/expected.md" "$tmp/out/review.md"; fi
-    if [[ $scenario == dissent ]]; then grep -Fq '| Potential damage | BLOCK |' "$tmp/out/review.md"; fi
-  fi
+  test "$(publish)" = "$LINK"
+  test "$(cat "$FIXTURE.reads")" = $'snapshot\nhead'
+  rm -f after-pin
+  jq -se --arg head "$head" --rawfile body "$tmp/out/review.md" '
+    . == [{event:"COMMENT",commit_id:$head,body:$body}] and
+    ($body | test("Private|Simulated evidence|INJECTED|Required CI|Approvals|Git conflicts") | not)
+    and ($body | split("\n") | map(select(startswith("| "))) | length)==7' "$FIXTURE.requests" >/dev/null
+  if [[ $scenario == gated || $scenario == immediate ]]; then diff -u "$tmp/expected.md" "$tmp/out/review.md"; fi
+  if [[ $scenario == dissent ]]; then grep -Fq '| Potential damage | BLOCK |' "$tmp/out/review.md"; fi
   if [[ $merge != READY ]]; then
     if [[ $scenario == dissent ]]; then
       # A consistent-looking HOLD still cannot erase the one BLOCK.
@@ -213,29 +241,19 @@ for scenario in low-risk dissent failed stale gated read-retry immediate; do
       if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Missing $field accepted" >&2; exit 1; fi
       mv "$tmp/original" "$tmp/check/reviews.json"
     done
-    # These prerequisites still prevent READY without the aggregate merge status.
-    for change in '.isDraft=true' '.mergeable="CONFLICTING"' '.mergeable="UNKNOWN"' \
-                  '.reviewDecision="REVIEW_REQUIRED"' '.reviewThreads.nodes=[{isResolved:false}]' \
-                  '.reviewThreads.pageInfo.hasNextPage=true'; do
-      jq "$change" "$tmp/clean" > "$tmp/check/snapshot.json"
+    # Incomplete evidence and replies for a different revision still preclude READY.
+    for change in '.head="d"*40' '.base="c"*40'; do
+      jq "$change" "$tmp/clean" > "$tmp/check/revision.json"
       if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Unsafe READY for $change" >&2; exit 1; fi
     done
-    cp "$tmp/in/snapshot.json" "$tmp/check/"
+    cp "$tmp/prepared/revision.json" "$tmp/check/"
+    jq '.reviewThreads.pageInfo.hasNextPage=true' "$tmp/clean" > "$tmp/check/snapshot.json"
+    if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Accepted missing evidence" >&2; exit 1; fi
+    cp "$tmp/pinned/snapshot.json" "$tmp/check/"
     # Refuse injected Markdown and extra public rows.
     jq '.summary="ping @someone\n| unsafe |"' "$tmp/check/assessment.json" > "$tmp/bad"
     mv "$tmp/bad" "$tmp/check/assessment.json"
     if /bin/sh "$tmp/report.sh" >/dev/null 2>&1; then echo "Unsafe summary" >&2; exit 1; fi
-    # Both checks must refuse changed revisions and unverifiable evidence.
-    for change in '.head="d"*40' '.base="c"*40' '.state="CLOSED"' '.reviewDecision="CHANGES_REQUESTED"' \
-                  '.mergeable="CONFLICTING"' '.reviewThreads.nodes=[{isResolved:false}]' '.body="New scope"' 'null'; do
-      rm -f "$FIXTURE.requests"
-      jq "$change" "$tmp/in/snapshot.json" > "$FIXTURE"
-      test "$(recheck)" = STALE_OR_UNVERIFIED
-      expect_refresh
-    done
-    cp "$tmp/in/snapshot.json" "$FIXTURE"
-    test "$(MOCK_FAILURE=read recheck)" = STALE_OR_UNVERIFIED
-    MOCK_FAILURE=read expect_refresh
     for failure in lost wrong pending bad-url; do
       rm -f "$FIXTURE.requests"
       status=0
@@ -245,57 +263,125 @@ for scenario in low-risk dissent failed stale gated read-retry immediate; do
     done
   fi
 
-  events=$(jq -c --argjson lanes "$lanes" --arg case "$scenario" --arg fresh "$FRESHNESS" '
+  events=$(jq -c --argjson lanes "$lanes" --arg case "$scenario" '
     def done($id;$output): {type:"completed",invoke_id:$id,attempt:1,$output};
     .inputs={pull_request:{url:env.URL,base:"main",number:17}} |
-    .outcomes=[done("snapshot";{exit_code:0,stdout:"ancestor",artifacts:{snapshot:"pr",diff:"diff"}}),
+    .outcomes=[done("snapshot";{exit_code:0,artifacts:{snapshot:"pr"}}),
+      done("prepare";{exit_code:0,stdout:"ancestor",artifacts:{revision:"rev",diff:"diff"}}),
       ($lanes[] | if .=="security_data" and $case=="failed"
       then {type:"failed",invoke_id:.,attempt:1,error:{message:"offline"}}
       else done(.;{artifacts:{(.):.}}) end),
-      done("recheck";{exit_code:0,stdout:$fresh,artifacts:{reviews:"reviews",current:"live"}}),
+      done("collect";{exit_code:0,artifacts:{reviews:"reviews"}}),
       done("assess";{artifacts:{assessment:"assessment"}}),
-      done("advice";{exit_code:0,stdout:"fixture",artifacts:{results:"results",report:"report",review:"review"}})]
-      | if $case=="stale" then .outcomes += (.outcomes[-3:] | map(.attempt=2))
-        elif $case=="read-retry" then
-          .outcomes += [done("publish";{exit_code:75})]
-          | .outcomes += (.outcomes[-4:-1] | map(.attempt=2))
-          | .outcomes += [done("publish";{exit_code:0,stdout:env.LINK}) | .attempt=2]
-        else .outcomes += [done("publish";{exit_code:0,stdout:env.LINK})] end' <<<"$draft")
-  call simulate_workflow "$events" | jq -e --argjson lanes "$lanes" --arg case "$scenario" '
-    ["recheck","assess","advice"] as $assess |
-    .status==(if $case=="stale" then "failed" else "completed" end) and
-    ([.trace[1].pending[].invoke_id]|sort)==($lanes|sort) and
-    ([.trace[0:5][].pending|length]==[1,4,3,2,1]) and
-    [.trace[5:][].pending[].invoke_id]==
-      ($assess + (if $case=="stale" then $assess
-                  elif $case=="read-retry" then ["publish"] + $assess + ["publish"]
-                  else ["publish"] end))' >/dev/null
+      done("advice";{exit_code:0,stdout:"fixture",artifacts:{results:"results",report:"report",review:"review"}}),
+      done("publish";{exit_code:0,stdout:env.LINK})]' <<<"$draft")
+  call simulate_workflow "$events" | jq -e --argjson lanes "$lanes" '
+    .status=="completed" and .trace[0].pending[0].invoke_id=="snapshot" and
+    .trace[1].pending[0].invoke_id=="prepare" and
+    ([.trace[2].pending[].invoke_id]|sort)==($lanes|sort) and
+    ([.trace[0:6][].pending|length]==[1,1,4,3,2,1]) and
+    [.trace[6:][].pending[].invoke_id]==["collect","assess","advice","publish"]' >/dev/null
   printf '%-12s Merge %s\n' "$scenario" "$merge"
 done
-# A second pre-submission mismatch or a changed revision after refresh must fail.
-late=$(jq -c '
-  .outcomes[-1].output={exit_code:75}
-  | .outcomes += (.outcomes[-4:-1] | map(.attempt=2))
-  | .outcomes[-3].output.stdout="STALE_OR_UNVERIFIED"' <<<"$events")
-call simulate_workflow "$late" | jq -e '
-  .status=="failed" and
-  [.trace[].pending[] | select(.invoke_id=="recheck") | .attempt] == [1,2] and
-  [.trace[].pending[] | select(.invoke_id=="publish") | .attempt] == [1]' >/dev/null
-exhausted=$(jq -c '.outcomes[-3].output.stdout="CURRENT"
-  | .outcomes += [.outcomes[-4] | .attempt=2]' <<<"$late")
+# A rejected report retries the assessor on the same revision.
+retry=$(jq -c '
+  .outcomes = .outcomes[:-1] + (.outcomes[-3:-1] | map(.attempt=2)) + .outcomes[-1:]
+  | .outcomes[-4].output={exit_code:1}' <<<"$events")
+call simulate_workflow "$retry" | jq -e '
+  .status=="completed" and
+  [.trace[6:][].pending[].invoke_id]==["collect","assess","advice","assess","advice","publish"]' >/dev/null
+exhausted=$(jq -c '.outcomes[-2].output={exit_code:1} | .outcomes |= .[:-1]' <<<"$retry")
 call simulate_workflow "$exhausted" | jq -e '
-  .status=="failed" and [.trace[].pending[] | select(.invoke_id=="publish") | .attempt]==[1,2]' >/dev/null
-for outcome in nonzero failed empty wrong-pr; do
+  .status=="failed" and [.trace[6:][].pending[].invoke_id]==["collect","assess","advice","assess","advice"]' >/dev/null
+for outcome in nonzero unreadable failed empty wrong-pr; do
   failure=$(jq -c --arg outcome "$outcome" '
     .outcomes[-1] |= if $outcome=="failed" then
       {type:"failed",invoke_id:"publish",attempt:1,error:{message:"unknown result"}}
+      elif $outcome=="unreadable" then .output={exit_code:74}
       elif $outcome=="empty" then .output={exit_code:0,stdout:""}
       elif $outcome=="wrong-pr" then .output={exit_code:0,stdout:"https://github.com/example/store/pull/18#pullrequestreview-42"}
       else .output={exit_code:1} end' <<<"$events")
   call simulate_workflow "$failure" | jq -e '
     .status=="failed" and [.trace[].pending[] | select(.invoke_id=="publish") | .attempt]==[1]' >/dev/null
 done
-echo "Verified review payload, late changes and no automatic retry after an uncertain submission."
+# Every changed source SHA needs a new checkout, four reviewers and a new report.
+for result in completed failed; do
+  changes=$(jq -c --arg result "$result" --arg head "$head" '
+    .outcomes[1:] as $round |
+    .outcomes = [.outcomes[0], (range(1;4) as $n | $round[] |
+      .attempt=$n | if .invoke_id=="publish" and ($n<3 or $result=="failed")
+      then .output={exit_code:75,stdout:$head} else . end)]' <<<"$events")
+  call simulate_workflow "$changes" | jq -e --arg result "$result" --argjson lanes "$lanes" '
+    [.trace[].pending[]] as $pending |
+    .status==$result and
+    [$pending[] | select(.invoke_id=="snapshot") | .attempt]==[1] and
+    all(($lanes+["prepare","collect","assess","advice","publish"])[]; . as $id |
+      [$pending[] | select(.invoke_id==$id) | .attempt] | unique == [1,2,3])' >/dev/null
+done
+echo "Verified the three-attempt limit and full review loop."
+
+# Exercise the real shell steps against a file-only origin with a GitHub PR ref.
+# The last fixture left a valid first-attempt review ready for publication.
+rm -f "$FIXTURE.requests" "$FIXTURE.reads"
+git clone -q --no-local "$tmp/repo" "$tmp/author"
+git -C "$tmp/author" config user.name Fixture
+git -C "$tmp/author" config user.email fixture@example.org
+git -C "$tmp/author" switch -q -c change "$head"
+git -C "$tmp/author" branch -f main "$base"
+git config "url.file://$tmp/author.insteadOf" git@github.com:example/store.git
+for bad in null '"not-a-sha"'; do
+  jq ".head=$bad" "$tmp/clean" > "$FIXTURE"
+  status=0
+  publish || status=$?
+  test "$status" = 74
+  test ! -e "$FIXTURE.requests"
+done
+cp "$tmp/clean" "$FIXTURE"
+status=0
+MOCK_FAILURE=read publish || status=$?
+test "$status" = 74
+test ! -e "$FIXTURE.requests"
+for push in advance rewrite; do
+  if [[ $push == rewrite ]]; then git -C "$tmp/author" switch -q -c rewritten "$base"; fi
+  echo "label = $push" > "$tmp/author/ui.txt"
+  git -C "$tmp/author" add ui.txt
+  git -C "$tmp/author" commit -qm "$push"
+  next=$(git -C "$tmp/author" rev-parse HEAD)
+  git -C "$tmp/author" update-ref refs/pull/17/head "$next"
+  jq --arg next "$next" '.head=$next' "$tmp/clean" > "$FIXTURE"
+  status=0
+  previous=$(publish 2>"$tmp/moved") || status=$?
+  test "$status" = 75
+  test "$previous" = "$head"
+  grep -Fq "PR source changed from $head to $next" "$tmp/moved"
+  test ! -e "$FIXTURE.requests"
+  if BRUK_RUN_BRANCH=main prepare_revision "$previous" >/dev/null; then echo "Replaced another branch" >&2; exit 1; fi
+  if prepare_revision "$next" >/dev/null; then echo "Replaced an unexpected commit" >&2; exit 1; fi
+  touch local-edit
+  if prepare_revision "$previous" >/dev/null; then echo "Overwrote a dirty checkout" >&2; exit 1; fi
+  rm local-edit
+  prepare_revision "$previous" | grep -qx "$base"
+  test "$(git rev-parse HEAD)" = "$next"
+  test "$(git branch --show-current)" = review
+  test -z "$(git for-each-ref refs/bruk/review)"
+  grep -qx "label = $push" ui.txt
+  grep -qx "+label = $push" "$tmp/prepared/diff.txt"
+  jq -e --arg next "$next" --arg base "$base" '.head==$next and .base==$base' "$tmp/prepared/revision.json" >/dev/null
+  cp "$tmp/prepared/revision.json" "$tmp/check/"
+  if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Reused an older assessment" >&2; exit 1; fi
+  head=$next
+  for file in "$tmp/lanes"/*.json; do
+    jq --arg head "$head" '.head=$head' "$file" > "$tmp/updated"
+    mv "$tmp/updated" "$file"
+  done
+  collect_reviews
+  assessment "$merge"
+  stage_review
+done
+test "$(publish)" = "$LINK"
+jq -se --arg head "$head" 'length==1 and .[0].commit_id==$head and (.[0].body|contains($head))' "$FIXTURE.requests" >/dev/null
+test "$(git -C "$tmp/repo" rev-parse HEAD)" = "$(jq -r .head "$tmp/clean")"
+echo "Verified a push and force-push, then one comment on the stable source commit."
 test ! -e INJECTED && test -z "$(git status --porcelain)" || exit 1
 exec 3>&- 4<&-
 wait "$pid"

@@ -19,25 +19,21 @@ progress text or other messages.
 
 ## Audit the evidence
 
-- Use snapshot.json for the reviewed PR, base and head. Compare with
-  current.json. CURRENT means the reviewed evidence still matches.
-- Repository rules enforce CI independently. Ignore CI status, even if
-  mentioned in discussion or reviewer replies. Never wait for runs, require
-  results or report their status. Assess failure paths from the implementation
-  and test assertions. Preserve concrete defects and gaps in coverage.
-- A null live reply, different revision, closed PR or freshness other than
-  CURRENT precludes READY. Keep the report on the pinned revision, preserve
-  blockers, identify the changed or unverifiable evidence and explain the
-  need for a fresh review. Never transfer findings to a newer SHA.
+- Use revision.json for both SHAs. The startup snapshot.json supplies PR
+  context and discussion. Its SHAs may be older. Assess only the reviews
+  for this attempt. Never transfer findings from an earlier revision.
+- Leave CI, draft status, Git mergeability, approvals and thread resolution
+  to the repository. Exclude these statuses from ratings and reports, even
+  when a reviewer mentions them. Evaluate substantive concerns in discussion
+  against the implementation and test assertions. Preserve concrete defects
+  and gaps in coverage.
 - reviews.json has independent slots correctness, integration, security_data
   and operations. Check the reviewer ID, both SHAs, claimed and verified
   intent, companions, cited release path and all six checks. A null, failed,
   incomplete, wrong-revision or invalid review imposes HOLD.
   Keep every valid blocker from the remaining evidence. Show missing cells
   as HOLD with IDs pointing to the exact missing reply or field.
-- Inspect the open/draft state, mergeable for Git conflicts, reviewDecision
-  and reviewThreads. A draft, outstanding approval, unresolved thread,
-  partial page, unknown conflict status or disputed evidence requires HOLD.
+- A truncated page of evidence or disputed evidence requires HOLD.
 - Trace dependencies through linked issues, description, discussion, incoming
   references and each lane's companion list. Identify must-ship PRs and order.
   Hold for disagreement or unverified prerequisites.
@@ -53,7 +49,7 @@ potential_damage, verification_evidence, detectability and containment_recovery.
 Apply the following rules across all four reviewers and prerequisites in
 order. Always assess all six checks. Never vote, average or suppress dissent.
 
-1. BLOCK for any demonstrated fix-required defect or Git conflict.
+1. BLOCK for any demonstrated fix-required defect.
    One blocker prevails over every other rating.
 2. HOLD for any open prerequisite, serious risk needing human judgment,
    unknown, disputed conclusion or missing proof that could change a decision.
@@ -78,13 +74,13 @@ string READY, HOLD or BLOCK), summary, checks, findings and report.
 Under checks use the six exact IDs above. Each object contains rating,
 reason, evidence (an array of IDs) and conclusion. Include every prerequisite
 failure in the corresponding check. Use verification_evidence for missing
-reviews or stale evidence. The verdict must match the worst aggregate check.
+reviews or incomplete evidence. The verdict must match the worst aggregate check.
 findings is an array of distinct issues with check, rating, evidence IDs,
 dissent, human owner role, action and clear_when. Include every hold and
 blocker. Bruk attaches the four original replies separately.
 
 Bruk submits the merge decision, SHAs, aggregate ratings and the following
-seven strings to GitHub for a current PR. Write them for the PR audience.
+seven strings to GitHub for the reviewed commit. Write them for the PR audience.
 
 - summary gives the decisive reason for the merge recommendation.
 - checks.<id>.conclusion gives one concise conclusion for that row. Explain
@@ -103,8 +99,7 @@ with this line, substituting the exact verdict and decisive reason.
 
     **Merge — READY** Reason and evidence IDs.
 
-Give the reviewed SHAs and PR URL, then separate Git conflict and approval
-statuses. State the release path and any freshness warning.
+Give the reviewed SHAs, PR URL and release path.
 Render the table below with ratings and evidence IDs in all 30 result cells.
 Use C, I, S, O plus row number for lane evidence and P numbers for
 prerequisites.
@@ -121,5 +116,4 @@ prerequisites.
 Below the matrix consolidate duplicate findings, preserve disagreements and
 give the owner, next action or human decision and clearing proof for each
 BLOCK or HOLD. Resolve every ID to a specific source and rationale. Highlight
-changes since the snapshot and mitigations supported by evidence. Never
-invent an earlier assessment. Check the text against the JSON before replying.
+mitigations supported by evidence. Check the text against the JSON before replying.

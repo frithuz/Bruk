@@ -3,6 +3,14 @@ description: Assess whether a pinned PR is ready to merge and deploy. Submit one
 meta:
   bruk:
     name: PR mergeability matrix
+    telemetry:
+      schema_version: 1
+      workflow_id: review.mergeability
+      steps: {pin/snapshot: review.snapshot}
+      events:
+        review.snapshot_captured:
+          fields:
+            snapshot: {type: artifact_version}
     inputs:
       pull_request:
         type: pull_request
@@ -18,9 +26,10 @@ context:
   results_file: ""
   review_status: pending
   review_url: ""
-  retries: 0
-  # Reads use the same literal query. PR text never becomes shell or GraphQL source.
-  # Use mergeable for Git conflicts. Repository rules enforce CI independently.
+  review_attempt: 0
+  previous_head: ""
+  report_retries: 0
+  # Read once at startup. Repository status is metadata for the reviewed revision.
   query: |
     query Review($owner:String!, $repo:String!, $number:Int!) {
       repository(owner:$owner, name:$repo) {
@@ -61,7 +70,7 @@ context:
 initial: pin
 states:
   pin:
-    meta: {bruk: {name: Pin the GitHub revision and merge-base diff}}
+    meta: {bruk: {name: Capture the starting PR metadata}}
     invoke:
       id: snapshot
       src: bruk.shell
@@ -90,25 +99,87 @@ states:
           pr="$BRUK_OUTPUT_DIR/snapshot.json"
           gh api graphql --hostname github.com -f query="$QUERY" -f owner="${repo%/*}" \
             -f repo="${repo#*/}" -F number="${URL##*/}" --jq '.data.repository.pullRequest' > "$pr"
-          head=$(git rev-parse --verify HEAD)
-          base=$(jq -er --arg url "$URL" --arg branch "$BASE_BRANCH" --arg head "$head" '
-            select(.url == $url and .baseRefName == $branch and .head == $head)
-            | .base | select(test("^[0-9a-f]{40}$"))' "$pr")
-          status=$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)
-          test -z "$status"
-          # Codex loads repository rules even in read-only mode. Do not launch it with PR-supplied rules.
-          test ! -L .codex && test ! -e .codex/rules && test ! -L .codex/rules || exit 1
+          jq -e --arg url "$URL" --arg branch "$BASE_BRANCH" '
+            .url == $url and .state == "OPEN" and .baseRefName == $branch and
+            (.head | test("^[0-9a-f]{40}$")) and (.base | test("^[0-9a-f]{40}$"))' "$pr" >/dev/null
+        artifacts:
+          outputs:
+            snapshot: {path: snapshot.json, media_type: application/json}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.snapshot)"}}
+          meta:
+            bruk:
+              emit:
+                review.snapshot_captured:
+                  snapshot: "{{ steps.snapshot.artifacts.snapshot }}"
+          target: prepare
+        - target: unpinned
+      onError: {target: unpinned}
+  prepare:
+    meta: {bruk: {name: Prepare the PR revision and merge-base diff}}
+    entry:
+      - {type: bruk.increment, params: {field: review_attempt}}
+      - {type: bruk.reset, params: {field: report_retries}}
+    invoke:
+      id: prepare
+      src: bruk.shell
+      input:
+        writes: true
+        env:
+          PREVIOUS_HEAD: "{{ context.previous_head }}"
+        command: |
+          set -eu
+          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+          export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0
+          pr="$BRUK_INPUT_DIR/snapshot.json"
+          head=$(jq -er .head "$pr")
+          base=$(jq -er .base "$pr")
+          test -n "$BRUK_RUN_BRANCH" && test -f .git && test ! -L .git || exit 1
+          current=$(git rev-parse --verify HEAD)
+          check_run_checkout() {
+            test "$(git symbolic-ref HEAD)" = "refs/heads/$BRUK_RUN_BRANCH"
+            test "$(git rev-parse --verify HEAD)" = "$1"
+            status=$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)
+            test -z "$status"
+          }
+          check_run_checkout "$current"
+          # Bruk fetched both tips at launch. Fetch again only for a new source
+          # revision or if a push raced checkout. Use the PR ref even for forks.
+          if test -n "$PREVIOUS_HEAD" || test "$current" != "$head" || ! git cat-file -e "$base^{commit}"; then
+            test -z "$PREVIOUS_HEAD" || test "$current" = "$PREVIOUS_HEAD" || exit 1
+            url=$(jq -er .url "$pr")
+            branch=$(jq -er .baseRefName "$pr")
+            git check-ref-format "refs/heads/$branch"
+            refs="refs/bruk/review/$$"
+            trap 'git update-ref --no-deref -d "$refs/head"; git update-ref --no-deref -d "$refs/base"' EXIT
+            git fetch --quiet --no-tags --no-recurse-submodules --no-write-fetch-head --refmap= origin \
+              "refs/pull/${url##*/}/head:$refs/head" "refs/heads/$branch:$refs/base"
+            head=$(git rev-parse --verify "$refs/head^{commit}")
+            base=$(git rev-parse --verify "$refs/base^{commit}")
+          fi
           ancestor=$(git merge-base "$base" "$head")
+          # Refuse PR-supplied Codex configuration before checking out the new tree.
           git diff --no-ext-diff --no-textconv --quiet "$ancestor" "$head" -- .codex .agents/mcp_config.toml
+          if test "$current" != "$head"; then
+            # Never replace work added while the fetch was in progress.
+            check_run_checkout "$current"
+            git -c core.hooksPath=/dev/null switch --quiet --no-overwrite-ignore --no-recurse-submodules \
+              -C "$BRUK_RUN_BRANCH" "$head"
+            check_run_checkout "$head"
+          fi
+          test ! -L .codex && test ! -e .codex/rules && test ! -L .codex/rules || exit 1
+          jq --arg head "$head" --arg base "$base" '{url, $head, $base}' "$pr" > "$BRUK_OUTPUT_DIR/revision.json"
           git diff --no-ext-diff --no-textconv --no-color --ignore-submodules=none \
             "$ancestor" "$head" -- > "$BRUK_OUTPUT_DIR/diff.txt"
           printf '%s\n' "$ancestor"
         artifacts:
+          inputs:
+            snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
           outputs:
-            snapshot: {path: snapshot.json, media_type: application/json}
+            revision: {path: revision.json, media_type: application/json}
             diff: {path: diff.txt, media_type: text/plain}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.snapshot) && exists(event.output.artifacts.diff)"}}
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.revision) && exists(event.output.artifacts.diff)"}}
           target: reviews
         - target: unpinned
       onError: {target: unpinned}
@@ -118,9 +189,9 @@ states:
       src: bruk.fail
       input:
         message: >-
-          Merge HOLD. No trusted snapshot. The maintainer must check
-          GitHub access, origin, the clean checkout, both tips and Codex configuration.
-          Rerun with verified matching tips and trusted settings.
+          Merge HOLD. Could not prepare the PR revision. Check that the PR
+          is open, GitHub is reachable, origin and both tips match, the checkout
+          is clean and the Codex configuration is trusted.
   reviews:
     type: parallel
     # An unavailable review is a completed lane with no file. Marking the lane
@@ -137,11 +208,13 @@ states:
                 agent: mergeability-reviewer
                 prompt: |
                   Your reviewer ID is correctness. Check requirements, invariants, edge cases, concurrency, ordering, partial failure and retries.
-                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.snapshot.stdout }}.
+                  Use the base and head in revision.json for this attempt.
+                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.prepare.stdout }}.
                 artifacts:
                   inputs:
                     snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-                    diff: {from: steps.snapshot.artifacts.diff, path: diff.txt, media_type: text/plain}
+                    revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
+                    diff: {from: steps.prepare.artifacts.diff, path: diff.txt, media_type: text/plain}
                   outputs:
                     correctness: {from: reply, media_type: application/json, max_bytes: 65536}
               timeout: 30m
@@ -161,11 +234,13 @@ states:
                 agent: mergeability-reviewer
                 prompt: |
                   Your reviewer ID is integration. Trace downstream callers, configuration defaults, compatibility, related PRs, dependencies and release order.
-                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.snapshot.stdout }}.
+                  Use the base and head in revision.json for this attempt.
+                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.prepare.stdout }}.
                 artifacts:
                   inputs:
                     snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-                    diff: {from: steps.snapshot.artifacts.diff, path: diff.txt, media_type: text/plain}
+                    revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
+                    diff: {from: steps.prepare.artifacts.diff, path: diff.txt, media_type: text/plain}
                   outputs:
                     integration: {from: reply, media_type: application/json, max_bytes: 65536}
               timeout: 30m
@@ -185,11 +260,13 @@ states:
                 agent: mergeability-reviewer
                 prompt: |
                   Your reviewer ID is security_data. Examine permissions, trust boundaries, sensitive information, schema migrations, and data integrity.
-                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.snapshot.stdout }}.
+                  Use the base and head in revision.json for this attempt.
+                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.prepare.stdout }}.
                 artifacts:
                   inputs:
                     snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-                    diff: {from: steps.snapshot.artifacts.diff, path: diff.txt, media_type: text/plain}
+                    revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
+                    diff: {from: steps.prepare.artifacts.diff, path: diff.txt, media_type: text/plain}
                   outputs:
                     security_data: {from: reply, media_type: application/json, max_bytes: 65536}
               timeout: 30m
@@ -209,11 +286,13 @@ states:
                 agent: mergeability-reviewer
                 prompt: |
                   Your reviewer ID is operations. Trace failure signals, silent failures, staged exposure, halt conditions and state recovery.
-                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.snapshot.stdout }}.
+                  Use the base and head in revision.json for this attempt.
+                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.prepare.stdout }}.
                 artifacts:
                   inputs:
                     snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-                    diff: {from: steps.snapshot.artifacts.diff, path: diff.txt, media_type: text/plain}
+                    revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
+                    diff: {from: steps.prepare.artifacts.diff, path: diff.txt, media_type: text/plain}
                   outputs:
                     operations: {from: reply, media_type: application/json, max_bytes: 65536}
               timeout: 30m
@@ -224,55 +303,35 @@ states:
           unavailable: {type: final, entry: {type: bruk.lane, params: {status: ok, value: missing}}}
     onDone:
       actions: [{type: bruk.join, params: {field: reviews, policy: all}}]
-      target: recheck
-  recheck:
-    meta: {bruk: {name: Refresh GitHub evidence after all four reviews}}
+      target: collect
+  collect:
+    meta: {bruk: {name: Combine the four independent reviews}}
     invoke:
-      id: recheck
+      id: collect
       src: bruk.shell
       input:
         writes: false
-        env:
-          QUERY: "{{ context.query }}"
-          URL: "{{ inputs.pull_request.url }}"
         command: |
           set -eu
-          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GH_REPO
-          export GIT_OPTIONAL_LOCKS=0 GH_PROMPT_DISABLED=1
-          repo=${URL#https://github.com/}
-          repo=${repo%/pull/*}
+          # All four files are optional. An empty input still produces four null slots.
+          set -- "$BRUK_INPUT_DIR"/*.json
+          test -f "$1" || set -- /dev/null
           # The keys come from the chart's file names, never the replies.
           jq -n 'reduce inputs as $review
             ({correctness:null,integration:null,security_data:null,operations:null};
              (input_filename | split("/")[-1] | split(".")[0]) as $id
              | if has($id) then .[$id] = $review else . end)' \
-             "$BRUK_INPUT_DIR"/*.json > "$BRUK_OUTPUT_DIR/reviews.json"
-          live="$BRUK_OUTPUT_DIR/current.json"
-          if ! gh api graphql --hostname github.com -f query="$QUERY" -f owner="${repo%/*}" \
-              -f repo="${repo#*/}" -F number="${URL##*/}" --jq '.data.repository.pullRequest' > "$live" ||
-             ! jq -se 'length == 1 and (.[0] | type == "object")' "$live" >/dev/null; then
-            printf 'null\n' > "$live"
-          fi
-          head=$(git rev-parse --verify HEAD)
-          status=$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)
-          if test -z "$status" && jq -e --arg head "$head" --slurpfile pin "$BRUK_INPUT_DIR/snapshot.json" '
-            .head == $head and .state == "OPEN" and . == $pin[0]' "$live" >/dev/null; then
-            printf 'CURRENT\n'
-          else
-            printf 'STALE_OR_UNVERIFIED\n'
-          fi
+             "$@" > "$BRUK_OUTPUT_DIR/reviews.json"
         artifacts:
           inputs:
-            snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
             correctness: {from: steps.correctness.artifacts.correctness, path: correctness.json, media_type: application/json, required: false}
             integration: {from: steps.integration.artifacts.integration, path: integration.json, media_type: application/json, required: false}
             security_data: {from: steps.security_data.artifacts.security_data, path: security_data.json, media_type: application/json, required: false}
             operations: {from: steps.operations.artifacts.operations, path: operations.json, media_type: application/json, required: false}
           outputs:
             reviews: {path: reviews.json, media_type: application/json}
-            current: {path: current.json, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.reviews) && exists(event.output.artifacts.current)"}}
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.reviews)"}}
           target: assess
         - target: unavailable
       onError: {target: unavailable}
@@ -284,15 +343,15 @@ states:
       input:
         agent: mergeability-assessor
         prompt: |
-          Synthesize the four joined reviews. The freshness check returned
-          {{ steps.recheck.stdout }}. The pinned merge base is {{ steps.snapshot.stdout }}.
-          Read snapshot.json, current.json and reviews.json in BRUK_INPUT_DIR.
+          Synthesize the four reviews of the revision in revision.json.
+          The merge base is {{ steps.prepare.stdout }}.
+          Read revision.json, snapshot.json and reviews.json in BRUK_INPUT_DIR.
           Return the complete assessment in one JSON reply.
         artifacts:
           inputs:
             snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-            current: {from: steps.recheck.artifacts.current, path: current.json, media_type: application/json}
-            reviews: {from: steps.recheck.artifacts.reviews, path: reviews.json, media_type: application/json}
+            revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
+            reviews: {from: steps.collect.artifacts.reviews, path: reviews.json, media_type: application/json}
           outputs:
             assessment:
               from: reply
@@ -317,18 +376,11 @@ states:
       src: bruk.shell
       input:
         writes: false
-        env:
-          FRESHNESS: "{{ trim(steps.recheck.stdout) }}"
         command: |
           set -eu
           cd "$BRUK_INPUT_DIR"
-          # Keep the original reviewer objects. Reject contradictory or stale readiness.
-          jq -e --slurpfile pr snapshot.json --slurpfile lanes reviews.json --arg fresh "$FRESHNESS" '
-            def complete:
-              .state == "OPEN" and .isDraft == false and .mergeable == "MERGEABLE" and
-              (.reviewDecision == null or .reviewDecision == "APPROVED") and
-              all(.reviewThreads.nodes[]; .isResolved == true) and
-              all(.. | objects; .hasNextPage != true);
+          # Check the review against the supplied evidence and retain all four replies.
+          jq -e --slurpfile pr revision.json --slurpfile start snapshot.json --slurpfile lanes reviews.json '
             def present: type == "string" and test("\\S");
             def verdict:
               [.checks[].rating] as $ratings |
@@ -358,14 +410,14 @@ states:
                 else true end);
             ["behavioral_complexity","blast_radius","containment_recovery",
              "detectability","potential_damage","verification_evidence"] as $keys |
-            . + {url:$pr[0].url, reviewers:$lanes[0], freshness:$fresh}
+            . + {url:$pr[0].url, reviewers:$lanes[0]}
             | select(.base == $pr[0].base and .head == $pr[0].head)
             | select((.checks | keys) == $keys)
             | select(.merge == verdict and preserves)
             | .merge as $merge
             | select(.report | startswith("**Merge — " + $merge + "**"))
             | select(.merge != "READY" or
-                ($fresh == "CURRENT" and ($pr[0] | complete) and (.reviewers | to_entries | all(
+                (($start[0] | all(.. | objects; .hasNextPage != true)) and (.reviewers | to_entries | all(
                   .key == .value.reviewer and .value.base == $pr[0].base and
                   .value.head == $pr[0].head and (.value.checks | keys) == $keys and
                   (.value.release.mode == "gated" or .value.release.mode == "immediate") and
@@ -374,7 +426,7 @@ states:
             | del(.report)' assessment.json > "$BRUK_OUTPUT_DIR/results.json"
           jq -er .report assessment.json > "$BRUK_OUTPUT_DIR/report.md"
           # Only final ratings and short public text go into the GitHub body.
-          jq -er --slurpfile pr snapshot.json '
+          jq -er '
             def public:
               if type == "string" and test("\\S") and length <= 320 and
                  (test("[[:cntrl:]<>|`@\\[\\]\\\\*_~]|://") | not)
@@ -385,17 +437,9 @@ states:
             def row($key; $label):
               .checks[$key] |
               "| \($label) | \(.rating | rating) | \(.conclusion | public) |";
-            def prerequisites:
-              ({"MERGEABLE":"None", "CONFLICTING":"Present"}[.mergeable // ""] // "Unknown") as $conflicts |
-              ({"APPROVED":"Approved", "CHANGES_REQUESTED":"Changes requested",
-                "REVIEW_REQUIRED":"Review required"}[.reviewDecision // ""] // "No decision reported") as $approvals |
-              "**Git conflicts** \($conflicts) · **Approvals** \($approvals)";
             "**Merge — \(.merge)** \(.summary | public)",
             "",
             "Base `\(.base)` · Head `\(.head)`",
-            "",
-            (if .freshness == "CURRENT" then ($pr[0] | prerequisites)
-             else "**GitHub evidence** Stale or unverified" end),
             "",
             "| Check | Result | Conclusion |",
             "|---|---|---|",
@@ -410,7 +454,8 @@ states:
         artifacts:
           inputs:
             snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-            reviews: {from: steps.recheck.artifacts.reviews, path: reviews.json, media_type: application/json}
+            revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
+            reviews: {from: steps.collect.artifacts.reviews, path: reviews.json, media_type: application/json}
             assessment: {from: steps.assess.artifacts.assessment, path: assessment.json, media_type: application/json}
           outputs:
             report: {path: report.md, media_type: text/markdown}
@@ -427,47 +472,43 @@ states:
           actions:
             - {type: bruk.assign, params: {field: report, value: "{{ event.output.stdout }}"}}
             - {type: bruk.assign, params: {field: results_file, value: "{{ event.output.artifacts.results }}"}}
-          target: publication
+          target: publish
         - target: retry
       onError: {target: retry}
-  publication:
-    always:
-      - guard: {type: bruk.when, params: {expr: "trim(steps.recheck.stdout) == 'CURRENT'"}}
-        target: publish
-      - target: refresh
   publish:
-    meta: {bruk: {name: Submit the summary as a GitHub comment review}}
+    meta: {bruk: {name: Check the PR head and submit the GitHub comment review}}
     invoke:
       id: publish
       src: bruk.shell
       input:
         writes: true
         env:
-          QUERY: "{{ context.query }}"
           URL: "{{ inputs.pull_request.url }}"
         artifacts:
           inputs:
-            snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
+            revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
             review: {from: steps.advice.artifacts.review, path: review.md, media_type: text/markdown}
         command: |
           set -eu
-          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GH_REPO
-          export GIT_OPTIONAL_LOCKS=0 GH_PROMPT_DISABLED=1
+          unset GH_REPO
+          export GH_PROMPT_DISABLED=1
           repo=${URL#https://github.com/}
           repo=${repo%/pull/*}
-          pr="$BRUK_INPUT_DIR/snapshot.json"
-          head=$(jq -er --arg url "$URL" '
-            select(.url == $url and .state == "OPEN")
-            | .head | select(test("^[0-9a-f]{40}$"))' "$pr") || exit 75
-          # Only a failure before the write may request a fresh assessment.
-          status=$(git -c core.fsmonitor=false status --porcelain --untracked-files=all) || exit 75
-          test -z "$status" && test "$(git rev-parse --verify HEAD)" = "$head" || exit 75
-          live=$(gh api graphql --hostname github.com -f query="$QUERY" -f owner="${repo%/*}" \
-            -f repo="${repo#*/}" -F number="${URL##*/}" --jq '.data.repository.pullRequest') || exit 75
-          printf '%s\n' "$live" | jq -se --slurpfile pin "$pr" '. == $pin' >/dev/null || exit 75
-          # Never replay a POST after an ambiguous failure. Bind to the exact reviewed commit.
+          head=$(jq -er .head "$BRUK_INPUT_DIR/revision.json")
           request=$(jq -en --arg head "$head" --rawfile body "$BRUK_INPUT_DIR/review.md" \
             'select($body | test("\\S")) | {event:"COMMENT",commit_id:$head,body:$body}') || exit 1
+          # Only a confirmed source change before the POST can restart review.
+          live=$(gh api graphql --hostname github.com \
+            -f query='query Head($owner:String!, $repo:String!, $number:Int!) {
+              repository(owner:$owner, name:$repo) { pullRequest(number:$number) { headRefOid } }
+            }' -f owner="${repo%/*}" -f repo="${repo#*/}" -F number="${URL##*/}" \
+            --jq '.data.repository.pullRequest.headRefOid') || exit 74
+          printf '%s' "$live" | jq -Res 'test("^[0-9a-f]{40}\\z")' >/dev/null || exit 74
+          if test "$live" != "$head"; then
+            printf 'PR source changed from %s to %s. Skipping submission.\n' "$head" "$live" >&2
+            printf '%s\n' "$head"
+            exit 75
+          fi
           result=$(printf '%s\n' "$request" |
             gh api --hostname github.com --method POST "repos/$repo/pulls/${URL##*/}/reviews" --input -) || exit 1
           printf '%s\n' "$result" | jq -ser --arg head "$head" --arg url "$URL" '
@@ -486,10 +527,34 @@ states:
             - {type: bruk.assign, params: {field: review_url, value: "{{ trim(event.output.stdout) }}"}}
             - {type: bruk.assign, params: {field: review_status, value: submitted}}
           target: done
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 75"}}
-          target: refresh
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 75 && len(trim(event.output.stdout ?? '')) == 40"}}
+          actions: [{type: bruk.assign, params: {field: previous_head, value: "{{ trim(event.output.stdout) }}"}}]
+          target: head_changed
+        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 74"}}
+          target: head_unavailable
         - target: publication_failed
       onError: {target: publication_failed}
+  head_changed:
+    always:
+      - guard: {type: bruk.attempts_left, params: {field: review_attempt, limit: 3}}
+        target: prepare
+      - target: unstable
+  unstable:
+    invoke:
+      id: unstable_head
+      src: bruk.fail
+      input:
+        message: >-
+          The PR source commit changed during all three review attempts.
+          No GitHub review submitted. Rerun when the PR branch is stable.
+  head_unavailable:
+    invoke:
+      id: unverified_head
+      src: bruk.fail
+      input:
+        message: >-
+          Could not verify the PR source commit. No GitHub review submitted.
+          Check GitHub access before retrying.
   publication_failed:
     invoke:
       id: unconfirmed_review
@@ -499,27 +564,12 @@ states:
           GitHub review submission unconfirmed. Check the PR review history and
           gh permissions before rerunning to avoid a duplicate. The local report,
           results and review body are in the advice step.
-  refresh:
-    # Only paths that have not attempted a POST can return to recheck.
-    always:
-      - guard: {type: bruk.attempts_left, params: {field: retries, limit: 1}}
-        actions: [{type: bruk.increment, params: {field: retries}}]
-        target: recheck
-      - target: evidence_failed
-  evidence_failed:
-    invoke:
-      id: unverified_evidence
-      src: bruk.fail
-      input:
-        message: >-
-          No GitHub review submitted. The open PR, pinned revision, clean checkout
-          or GitHub evidence changed or could not be verified after a refresh.
-          See the advice step for the local report and results. Verify the PR and rerun.
   retry:
+    # Give the assessor one chance to correct an invalid report using the same inputs.
     always:
-      - guard: {type: bruk.attempts_left, params: {field: retries, limit: 1}}
-        actions: [{type: bruk.increment, params: {field: retries}}]
-        target: recheck
+      - guard: {type: bruk.attempts_left, params: {field: report_retries, limit: 1}}
+        actions: [{type: bruk.increment, params: {field: report_retries}}]
+        target: assess
       - target: unavailable
   unavailable:
     invoke:
@@ -529,7 +579,7 @@ states:
         message: >-
           Merge HOLD. No GitHub review submitted. Check the evidence and
           assessment artifacts, resolve missing or contradictory results and
-          rerun on matching revisions. Earlier local reports remain in the advice step.
+          rerun the review.
   done: {type: final}
 output:
   report: "{{ context.report }}"

@@ -4,9 +4,6 @@ Reviewed https://github.com/example/store/pull/17
 
 Base `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` · Head `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`
 
-- **Git conflicts** — CLEAR · MERGEABLE
-- **Approval** — CLEAR · APPROVED
-- **PR status** — CLEAR · OPEN, draft false, 0 unresolved threads
 - **Release path** — gated
 
 | Check | Correctness | Integration | Security and data | Operations | Result |
