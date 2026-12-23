@@ -64,7 +64,8 @@ whole item across this profile's bindings.
 
 Bruk › Licenses… shows the notices and offers the build's SBOM as CycloneDX or SPDX JSON.
 Both entry points handle `<binary> license` and `<binary> sbom` before opening a profile or
-checking the relay's flag (see below).
+checking the relay's flag (see below). They handle `<binary> upgrade` there too, which updates a
+closed Release app on macOS.
 
 Its build script (`build/`) lists the crates with cargo-about, from the crate the app is built
 from: `factory-desktop` under Cargo, and nsh's macOS runner (`rust-macos` in the workspace nsh

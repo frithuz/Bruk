@@ -588,10 +588,34 @@ pub fn install_downloaded_update(
     install_shipped_update(&shipped, archive_path, before_swap)
 }
 
+/// As `install_downloaded_update`, but asks `may_swap` once the new app is unpacked and checked,
+/// right before the swap. Its error leaves the installed app as it is and is returned unchanged.
+/// Blocking.
+pub fn install_downloaded_update_if(
+    archive_path: &Path,
+    may_swap: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
+    let shipped = load_shipped_config()?.ok_or_else(|| {
+        "Cannot install update: Bruk is not running from a packaged .app bundle.".to_owned()
+    })?;
+    install_shipped_update_if(&shipped, archive_path, may_swap)
+}
+
 fn install_shipped_update(
     shipped: &ShippedConfig,
     archive_path: &Path,
     before_swap: impl FnOnce(),
+) -> Result<Option<PathBuf>, String> {
+    install_shipped_update_if(shipped, archive_path, || {
+        before_swap();
+        Ok(())
+    })
+}
+
+fn install_shipped_update_if(
+    shipped: &ShippedConfig,
+    archive_path: &Path,
+    may_swap: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<PathBuf>, String> {
     require_public_key(&shipped.config, "install update")?;
     let installation = Installation::of(&shipped.exe, &shipped.config.id, &shipped.raw)
@@ -603,12 +627,16 @@ fn install_shipped_update(
     // A refused candidate must not discard an earlier, valid staged update.
     clear_staged_update();
 
-    // Capture the original bundle path BEFORE swapping directories, since renaming the running
-    // `.app` causes `current_exe()` to point at the moved/deleted bundle.
-    before_swap();
+    let staged = installation
+        .stage(archive_path)
+        .map_err(|err| format!("Could not install update: {err}"))?;
 
-    let new_exe = installation
-        .install(archive_path)
+    // The caller captures the original bundle path BEFORE swapping directories, since renaming the
+    // running `.app` causes `current_exe()` to point at the moved/deleted bundle.
+    may_swap()?;
+
+    let new_exe = staged
+        .finish()
         .map_err(|err| format!("Could not install update: {err}"))?;
 
     let _ = fs::remove_file(archive_path);

@@ -4,6 +4,25 @@
 
 [Bruk and Bruk Dev](bruk-dev.md) explains which app opens your work and how to keep separate profiles.
 
+## Update from Terminal
+
+You can update Bruk without opening it. Quit Bruk first, then run this in Terminal:
+
+```sh
+/Applications/Bruk.app/Contents/MacOS/Bruk upgrade
+```
+
+Bruk checks for a newer release, verifies the download and installs it, then prints the version it
+installed. If you already have the latest release, it prints your version and downloads nothing.
+Bruk stays closed afterwards.
+
+If Bruk is open, the command stops before downloading anything. Quit Bruk and run it again, or
+choose **Bruk › Check for Updates…** to update in the app. Helpers your agents use, such as
+`Bruk mcp`, can keep running. If an update can't be installed, the command says why and leaves
+the Bruk you have in place.
+
+[Bruk Dev](bruk-dev.md) can't update itself this way. Rebuild it from your checkout instead.
+
 ## Licenses
 
 Bruk includes fonts, Rust code and other works that other people made, each used under its

@@ -1450,6 +1450,7 @@ dependencies = [
  "factory-workflow-runtime",
  "factory-workflows",
  "futures",
+ "libc",
  "log",
  "nsh-base",
  "nsh-core",
@@ -1555,7 +1556,10 @@ version = "0.0.0"
 dependencies = [
  "factory-app",
  "factory-types",
+ "libc",
  "nsh-platform-macos",
+ "nsh-updater",
+ "serde_json",
  "tempfile",
 ]
 

@@ -13,7 +13,7 @@ How to use Bruk, and how to build on its module API.
 | [Costs](costs/README.md) | Tokens, reported costs, the Dashboard, [OpenTelemetry](costs/opentelemetry.md) and [Langfuse](costs/langfuse.md) |
 | [Managing modules](modules/managing.md) | [Install a folder or ZIP](modules/managing.md#installing-a-local-module), review access, turn modules on or off, update, restart or remove them |
 | [Troubleshooting](troubleshooting/README.md) | Reading Bruk's [system logs](troubleshooting/logging.md) |
-| [About Bruk](about/README.md) | [Bruk and Bruk Dev](about/bruk-dev.md), [Reading and searching the manual](about/documentation.md), the fonts and code Bruk includes, and their licenses |
+| [About Bruk](about/README.md) | [Bruk and Bruk Dev](about/bruk-dev.md), [updating Bruk from Terminal](about/README.md#update-from-terminal), [Reading and searching the manual](about/documentation.md), the fonts and code Bruk includes, and their licenses |
 
 ## Building on Bruk
 
