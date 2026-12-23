@@ -15,6 +15,8 @@ mod artifacts;
 mod common;
 #[path = "agent_modules_flows/recovery.rs"]
 mod recovery;
+#[path = "agent_modules_flows/version_pins.rs"]
+mod version_pins;
 
 use std::{
     io::{BufRead, BufReader, Write},

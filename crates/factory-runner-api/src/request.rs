@@ -35,7 +35,24 @@ pub struct AgentHold {
     pub cause: String,
 }
 
+/// What a hold for a session that couldn't be put on its model version says, before the version.
+const SESSION_MODEL_REFUSED: &str = "session couldn't be put on the model";
+
 impl AgentHold {
+    /// Why a step is held whose `agent` couldn't put its session on the version `model`.
+    pub fn session_model(agent: &str, model: &str) -> Self {
+        Self {
+            needs_sign_in: false,
+            cause: format!("{agent}'s {SESSION_MODEL_REFUSED} {model}"),
+        }
+    }
+
+    /// Whether a held run's `summary` says it was held for [`AgentHold::session_model`], which the
+    /// models the account last listed may not show.
+    pub fn is_session_model(summary: &str) -> bool {
+        summary.contains(SESSION_MODEL_REFUSED)
+    }
+
     /// How a run held for this is held.
     pub fn held_as(&self) -> RunHold {
         if self.needs_sign_in {

@@ -109,6 +109,9 @@ impl WorkflowHold {
             ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
                 "This workflow runs once it offers the model again, or with a model it offers."
             }
+            ChatLock::Frozen(FrozenChat::ModelUnverified { .. }) => {
+                "Check it on its page in Settings \u{203a} Providers to run this workflow."
+            }
             ChatLock::Frozen(FrozenChat::UnavailableAccount { .. }) => {
                 "Choose an approved account or repair it in Settings › Providers."
             }

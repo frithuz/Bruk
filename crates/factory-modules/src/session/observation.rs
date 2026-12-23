@@ -156,7 +156,9 @@ pub(super) fn error(span: &mut Span, error: &HostError, quiet: bool) -> Outcome 
         HostError::Agent(AgentError::Protocol { .. }) => Failure::Protocol,
         HostError::UnknownAgent(_)
         | HostError::ModuleOff { .. }
-        | HostError::Agent(AgentError::NotInstalled { .. }) => Failure::Unavailable,
+        | HostError::Agent(AgentError::NotInstalled { .. } | AgentError::ModelUnavailable { .. }) => {
+            Failure::Unavailable
+        }
         HostError::Workspace(_) => Failure::Workspace,
         _ => Failure::Other,
     };

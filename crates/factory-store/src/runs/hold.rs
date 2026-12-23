@@ -366,7 +366,13 @@ impl HeldRun {
             None => HeldRunBanner {
                 run_id: self.saved.id.clone(),
                 state: self.saved.status,
-                message: if started {
+                message: if AgentHold::is_session_model(&self.saved.summary) {
+                    // The account's models don't show what the session found (BRUK-909).
+                    format!(
+                        "{}. Resume tries step '{before}' again, or restart it fresh with a model its agent offers.",
+                        self.saved.summary
+                    )
+                } else if started {
                     format!(
                         "Everything this run needs is reachable again. Resume to go on from step '{before}', or restart it fresh."
                     )
@@ -590,6 +596,9 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
             ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
                 "Retry the step once it offers the model again."
             }
+            ChatLock::Frozen(FrozenChat::ModelUnverified { .. }) => {
+                "Check it on its page in Settings \u{203a} Providers to retry the step."
+            }
             // Only a chat is saved with an agent id Bruk can't read.
             ChatLock::Frozen(FrozenChat::UnreadableAgent { .. }) => "Stop the run.",
             ChatLock::NeedsSignIn { reason, .. } => match reason {
@@ -635,6 +644,9 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
         }
         ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
             "Resume once it offers the model again, or restart fresh with a model it offers."
+        }
+        ChatLock::Frozen(FrozenChat::ModelUnverified { .. }) => {
+            "Check it on its page in Settings \u{203a} Providers to resume."
         }
         // Only a chat is saved with an agent id Bruk can't read.
         ChatLock::Frozen(FrozenChat::UnreadableAgent { .. }) => "Restart fresh.",

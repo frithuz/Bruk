@@ -1332,3 +1332,5 @@ fn a_failed_turn_fails_its_step_however_each_agent_reports_it() {
 
 #[path = "agent_modules/conversations.rs"]
 mod conversations;
+#[path = "agent_modules/version_pins.rs"]
+mod version_pins;

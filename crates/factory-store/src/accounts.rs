@@ -175,7 +175,12 @@ impl Core {
                 Some(id) => self
                     .account_lock(provider, id, step.agent.model.as_deref(), true)
                     .map(|lock| {
-                        if matches!(lock, ChatLock::Frozen(FrozenChat::ModelGone { .. })) {
+                        if matches!(
+                            lock,
+                            ChatLock::Frozen(
+                                FrozenChat::ModelGone { .. } | FrozenChat::ModelUnverified { .. }
+                            )
+                        ) {
                             blocking = mandatory;
                         }
                         let fix = if automatic && !lock.is_frozen() {

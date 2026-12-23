@@ -2089,8 +2089,13 @@ fn run_through_module(
         // Its module was turned off (or the host came up without it) after the run looked
         // before the step: the run stops before it, as it would have then.
         Err(NoHost::NotProvided(why)) => {
+            let code = match &why {
+                NotProvided::TurnedOff { .. } => "module_disabled",
+                NotProvided::NotLoaded { .. } => "module_unavailable",
+            };
+            let hold = not_provided_hold(&why);
             return Err(hold_before_session(
-                env, step, &bundle, step_index, node_path, &why,
+                env, step, &bundle, step_index, node_path, hold, code,
             ));
         }
     };
@@ -2302,6 +2307,23 @@ fn run_through_module(
         if env.control.is_paused() && matches!(end, SessionEnd::Blocked) {
             env.control.requeue_steering(steering.to_vec());
             return Err(RunnerError::HeldAtGate);
+        }
+        // The session couldn't be put on the version its agent is pinned to. Nothing was sent, a
+        // conversation's reply included, so the run stops before the step and can go on from there.
+        if let SessionEnd::NotOpened(HostError::Agent(AgentError::ModelUnavailable { model })) =
+            &end
+        {
+            env.control.requeue_steering(steering.to_vec());
+            let hold = AgentHold::session_model(&provider.label(), &env.redactor.redact(model));
+            return Err(hold_before_session(
+                env,
+                step,
+                &bundle,
+                step_index,
+                node_path,
+                hold,
+                "model_unavailable",
+            ));
         }
         if reopening
             && matches!(
@@ -2869,9 +2891,10 @@ fn time_out_step(
 
 /// Stops the run before an agent step whose agent the host doesn't run as its session is about to
 /// open (BRUK-136): its module was turned off after the run looked before the step (BRUK-105),
-/// or the host Bruk was starting came up without it. The run is held before the step, frozen,
-/// as it would have been had it seen that then, rather than failing the step: the step, which
-/// never reached its agent, shows as queued again once the run is held, its transcript says why,
+/// or the host Bruk was starting came up without it. Or whose session couldn't be put on the model
+/// version its agent is pinned to (BRUK-909). `hold` says why. The run is held before the step,
+/// frozen, as it would have been had it seen that then, rather than failing the step: the step,
+/// which never got a prompt, shows as queued again once the run is held, its transcript says why,
 /// and going on (Resume) runs it from the start.
 fn hold_before_session(
     env: &StepEnv<'_>,
@@ -2879,9 +2902,9 @@ fn hold_before_session(
     bundle: &StepContextBundle,
     step_index: usize,
     node_path: &NodePath,
-    why: &NotProvided,
+    hold: AgentHold,
+    code: &str,
 ) -> RunnerError {
-    let hold = not_provided_hold(why);
     let _ = env.tx.send(RunnerEvent::TranscriptAppended {
         step_index,
         node_path: node_path.clone(),
@@ -2893,14 +2916,10 @@ fn hold_before_session(
         },
     });
     log::info!(
-        "workflow.step.held_before_session run_id={} step_index={step_index} invoke_id={} provider={} code={}",
+        "workflow.step.held_before_session run_id={} step_index={step_index} invoke_id={} provider={} code={code}",
         env.request.run_id,
         step.id,
         bundle.provider.as_str(),
-        match why {
-            NotProvided::TurnedOff { .. } => "module_disabled",
-            NotProvided::NotLoaded { .. } => "module_unavailable",
-        },
     );
     RunnerError::Held(Box::new(RunHeldAt {
         before: HeldStep {

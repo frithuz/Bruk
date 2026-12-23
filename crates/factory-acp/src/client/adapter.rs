@@ -9,7 +9,7 @@
 use factory_module_api::{
     agent::{
         AgentError, AgentEvent, AuthEvent, McpServerConfig, PermissionRequest, SessionConfigOption,
-        SessionStartRequest, ToolEvidence,
+        SessionStartRequest, ToolEvidence, offered_model,
     },
     services::LogLevel,
 };
@@ -434,8 +434,19 @@ pub(crate) fn find_option<'a>(
         })
 }
 
+/// The value of the choice in `option`, the agent's model option, that stands for `model`
+/// ([`offered_model`]).
+pub(crate) fn offered_choice<'a>(option: &'a SessionConfigOption, model: &str) -> Option<&'a str> {
+    let choices = option.choices.iter();
+    offered_model(model, choices.map(|c| (c.value.as_str(), c.label.as_str())))
+}
+
 /// The model, the reasoning effort and the overrides the agent has options for, in that order.
 /// Settings the agent has no option for are left out.
+///
+/// A model named by its full version ID goes as the choice that stands for that version
+/// ([`offered_model`]). [`AcpConnection::open_session`](super::AcpConnection::open_session) opens no
+/// session that offers none.
 pub fn default_config_settings(
     request: &SessionStartRequest,
     options: &[SessionConfigOption],
@@ -444,7 +455,8 @@ pub fn default_config_settings(
     if let Some(model) = &request.model
         && let Some(option) = find_option(options, &["model"], "model")
     {
-        settings.push(ConfigSetting::new(option.id.clone(), model.clone()));
+        let value = offered_choice(option, model).unwrap_or(model);
+        settings.push(ConfigSetting::new(option.id.clone(), value));
     }
     if let Some(effort) = &request.reasoning_effort
         && let Some(option) = find_option(options, EFFORT_OPTION_IDS, "thought_level")

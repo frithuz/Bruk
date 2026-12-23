@@ -119,3 +119,22 @@ fn manual_machines_bind_and_route_actual_outcomes() {
     assert!(retry.execution.pending().is_empty());
     assert!(retry.execution.next_deadline().is_some());
 }
+
+/// The page on project definitions shows how an agent pins a version of a model (BRUK-909), in an
+/// agent file that keeps its effort.
+#[test]
+fn the_manual_shows_an_agent_pinned_to_a_model_version() {
+    let page = include_str!("../../../man/projects/definitions.md");
+    let pinned = page
+        .split("```")
+        .skip(1)
+        .step_by(2)
+        .find(|block| block.lines().any(|line| line == "model: claude-opus-5-5"))
+        .expect("an example with `model: claude-opus-5-5`");
+    assert!(
+        pinned
+            .lines()
+            .any(|line| line.starts_with("reasoning_effort: ")),
+        "{pinned}"
+    );
+}

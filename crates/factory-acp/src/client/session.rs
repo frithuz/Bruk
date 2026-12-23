@@ -17,6 +17,7 @@ use factory_module_api::{
     agent::{
         AgentError, AgentEvent, AgentSession, AgentSessionCallbacks, McpServerState, PromptOutcome,
         PromptRequest, SessionConfigOption, SessionStartRequest, StopReason, UsageReport,
+        pins_model_version,
     },
     services::{LogLevel, diagnostic_id},
     settings::SelectChoice,
@@ -25,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     AcpConnection, ConfigSetting, ConfigValue, EventFilter, OpenKind, SessionOpen,
+    adapter::{find_option, offered_choice},
     connection::{EarlyMessage, Shared},
     content,
     error::{CallError, mentions},
@@ -1292,11 +1294,47 @@ impl AcpConnection {
             })?;
         }
         let options = lock(&core.state).options.clone();
+        // A session asked for one version of a model runs on that version or not at all.
+        let pinned = request
+            .model
+            .as_deref()
+            .filter(|model| pins_model_version(model));
+        let model_option = find_option(&options, &["model"], "model");
+        let unavailable = |model: &str, err: &str| {
+            core.log(
+                LogLevel::Warn,
+                &format!(
+                    "acp.session.model_unavailable model={} err={err}",
+                    diagnostic_id(model)
+                ),
+            );
+            AgentError::ModelUnavailable {
+                model: model.to_owned(),
+            }
+        };
+        if let Some(model) = pinned
+            && model_option
+                .and_then(|option| offered_choice(option, model))
+                .is_none()
+        {
+            return Err(unavailable(model, "not_offered"));
+        }
         for setting in adapter.config_settings(request, &options) {
             if mode_option.as_deref() == Some(setting.option_id.as_str()) {
                 continue;
             }
             if let Err(err) = apply_setting(self, core, &setting) {
+                if let Some(model) = pinned
+                    && model_option.is_some_and(|option| option.id == setting.option_id)
+                {
+                    return Err(match err {
+                        // These say what else is wrong, whichever model it was asked for.
+                        AgentError::AuthRequired { .. }
+                        | AgentError::Cancelled
+                        | AgentError::ProcessFailed { .. } => err,
+                        _ => unavailable(model, err.kind()),
+                    });
+                }
                 let value = setting.value.as_text();
                 // Configuration overrides can be arbitrary. Only model and effort are identifiers.
                 let shown = if request.model.as_ref() == Some(&value)
