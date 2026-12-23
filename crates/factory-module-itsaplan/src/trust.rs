@@ -40,7 +40,7 @@ pub(crate) fn members_forbidden(project: &str) -> String {
 }
 
 /// What a project chose under Trusted authors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Trust {
     pub(crate) members: bool,
     /// In lower case, each once; empty trusts every member.

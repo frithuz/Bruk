@@ -3687,3 +3687,281 @@ fn a_saved_project_stays_shown_and_saved_whether_listed_or_not() {
     assert_eq!(project_choices(&page), choices(&[("MKT", "MKT")]));
     assert!(project_notice(&page).is_some());
 }
+
+// ---- What a sync costs (BRUK-921) --------------------------------------------------------------
+
+/// Answers the completed column's list with `issues`, for the window as the clock is now.
+fn serve_done(f: &Fixture, filters: &str, issues: Vec<Value>) {
+    let week_ago = time::format(f.now.load(Ordering::SeqCst) - 7 * 86_400);
+    f.serve(
+        &list_url(4, &format!("{filters}&updatedFrom={week_ago}")),
+        issues,
+    );
+}
+
+/// Looks up issue `number` directly, as Bruk does for one a list left out.
+fn look_up(f: &Fixture, project: &IssueProject, number: u32) -> Result<Issue, ModuleError> {
+    f.source()
+        .lookup_work(
+            &f.ctx(),
+            project,
+            WorkTarget::issue(number),
+            &CancelToken::new(),
+        )
+        .map(|issue| issue.expect("a readable issue"))
+}
+
+#[test]
+fn a_filtered_list_leaves_the_other_issues_details_for_the_next_list() {
+    let f = Fixture::new();
+    let p = f.board();
+    let feature = with(listed(2, 2, &at(2)), json!({ "typeId": 21 }));
+    let all = vec![listed(1, 2, &at(1)), feature.clone(), listed(3, 2, &at(3))];
+    f.serve(&open_url(2), all.clone());
+    f.serve_details(1..=4);
+    let first = f.list(&p, &[]).unwrap();
+    assert_eq!(f.details_read(0).len(), 3);
+
+    for column in [1, 3] {
+        f.serve(&list_url(column, "&typeId=21"), vec![]);
+    }
+    f.serve(&list_url(2, "&typeId=21"), vec![feature.clone()]);
+    f.serve(
+        &list_url(4, &format!("&typeId=21&updatedFrom={WEEK_AGO}")),
+        vec![],
+    );
+    let features = [clause("type", "Feature")];
+    let before = f.urls().len();
+    let filtered = f.list(&p, &features).unwrap();
+    assert!(filtered.complete);
+    assert_eq!(numbers(&filtered), [2]);
+    assert_eq!(f.list(&p, &[]).unwrap(), first);
+    assert_eq!(f.details_read(before), Vec::<String>::new());
+
+    // A filtered list can still add what it found and update what changed.
+    let changed = with(feature, json!({ "updatedAt": "2026-12-06T10:00:00Z" }));
+    let added = with(listed(4, 2, &at(4)), json!({ "typeId": 21 }));
+    f.serve(
+        &list_url(2, "&typeId=21"),
+        vec![changed.clone(), added.clone()],
+    );
+    let before = f.urls().len();
+    assert_eq!(numbers(&f.list(&p, &features).unwrap()), [2, 4]);
+    assert_eq!(f.details_read(before), [details_url(2), details_url(4)]);
+    f.serve(
+        &open_url(2),
+        vec![all[0].clone(), changed, all[2].clone(), added],
+    );
+    let before = f.urls().len();
+    assert_eq!(numbers(&f.list(&p, &[]).unwrap()), [1, 2, 3, 4]);
+    assert_eq!(f.details_read(before), Vec::<String>::new());
+}
+
+#[test]
+fn an_issue_gone_from_a_complete_unfiltered_list_has_its_details_read_again() {
+    let f = Fixture::new();
+    let p = f.board();
+    let all = vec![listed(1, 2, &at(1)), listed(2, 2, &at(2))];
+    f.serve(&open_url(2), all.clone());
+    f.serve_details(1..=2);
+    f.list(&p, &[]).unwrap();
+
+    f.serve(&open_url(2), vec![all[0].clone()]);
+    let list = f.list(&p, &[]).unwrap();
+    assert!(list.complete);
+    assert_eq!(numbers(&list), [1]);
+
+    // It comes back unchanged, so only a dropped entry makes its details be read again.
+    f.serve(&open_url(2), all);
+    let before = f.urls().len();
+    assert_eq!(numbers(&f.list(&p, &[]).unwrap()), [1, 2]);
+    assert_eq!(f.details_read(before), [details_url(2)]);
+}
+
+#[test]
+fn lookups_share_the_project_and_members_a_list_read_for_thirty_seconds() {
+    let f = Fixture::new();
+    f.board();
+    f.respond(PROJECT, board_answer(members_permission()));
+    f.respond(&members_url(1), members_page(ada_and_grace(), 1, 2));
+    let p = project(json!({ "project": "acme.MKT", "trust_roles": ["owner"] }));
+    for number in 12..=14 {
+        f.respond(&details_url(number), found(number, 4, json!([])));
+    }
+    // The requests one lookup sends.
+    let requests = |number: u32| {
+        let before = f.urls().len();
+        let issue = look_up(&f, &p, number).unwrap();
+        assert_eq!(issue.number, number);
+        assert!(issue.author_trusted, "Ada is an owner");
+        f.urls()[before..].to_vec()
+    };
+    let access = || vec![PROJECT.to_owned(), members_url(1)];
+    let fresh = |number| [access(), vec![details_url(number)]].concat();
+
+    f.list(&p, &[]).unwrap();
+    for number in 12..=14 {
+        assert_eq!(requests(number), [details_url(number.into())]);
+    }
+    // Lookups don't make what was read last any longer.
+    f.advance(29);
+    assert_eq!(requests(12), [details_url(12)]);
+    f.advance(1);
+    assert_eq!(requests(12), fresh(12));
+    assert_eq!(requests(13), [details_url(13)]);
+
+    // Lists and Test & Sync read their own, which the lookups after them share.
+    for testing in [false, true] {
+        f.advance(29);
+        serve_done(&f, "", vec![]);
+        let before = f.urls().len();
+        if testing {
+            f.test_and_sync(&p).unwrap();
+        } else {
+            f.list(&p, &[]).unwrap();
+        }
+        let urls = f.urls()[before..].to_vec();
+        for url in access() {
+            assert_eq!(urls.iter().filter(|sent| **sent == url).count(), 1, "{url}");
+        }
+        f.advance(29);
+        assert_eq!(requests(14), [details_url(14)], "testing={testing}");
+    }
+
+    // The columns to choose from are always read from It's a Plan.
+    let before = f.urls().len();
+    f.source()
+        .tracker_states(&f.ctx(), &p, WorkKind::Issue, &CancelToken::new())
+        .unwrap();
+    assert_eq!(f.urls()[before..], [PROJECT]);
+}
+
+#[test]
+fn lookups_never_share_access_across_servers_keys_projects_or_trust_settings() {
+    let base = json!({ "project": "acme.MKT", "server": SERVER, "api_key": "project-key" });
+    let other_server = "https://other.example.com/api/projects/acme.MKT";
+    let other_project = "https://plan.example.com/api/projects/acme.OPS";
+    for (changes, replaced_key, expected) in [
+        (
+            json!({ "server": "https://other.example.com" }),
+            None,
+            other_server,
+        ),
+        (json!({ "project": "acme.OPS" }), None, other_project),
+        (json!({ "api_key": "pane-key" }), None, PROJECT),
+        (json!({}), Some("iap-project-replaced-000"), PROJECT),
+        (json!({ "trust_members": false }), None, PROJECT),
+    ] {
+        let f = Fixture::new();
+        f.board();
+        f.respond(&details_url(12), found(12, 4, json!([])));
+        for url in [other_server, other_project] {
+            f.respond(url, HttpFixture::status(404));
+        }
+        let p = project(base.clone());
+        f.list(&p, &[]).unwrap();
+        let before = f.urls().len();
+        assert!(look_up(&f, &p, 12).unwrap().author_trusted);
+        assert_eq!(f.urls()[before..], [details_url(12)], "the same settings");
+
+        if let Some(key) = replaced_key {
+            f.host.secrets().insert_picked("project-key", key);
+        }
+        let before = f.urls().len();
+        let issue = look_up(&f, &project(with(base.clone(), changes.clone())), 12);
+        assert_eq!(f.urls()[before], expected, "{changes} {replaced_key:?}");
+        if expected == PROJECT {
+            assert_eq!(f.urls()[before..], [PROJECT.to_owned(), details_url(12)]);
+            assert_eq!(
+                issue.unwrap().author_trusted,
+                changes.get("trust_members").is_none()
+            );
+        } else {
+            assert!(issue.is_err());
+        }
+    }
+}
+
+#[test]
+fn a_refused_issue_request_makes_the_next_lookup_read_the_project_again() {
+    let f = Fixture::new();
+    let p = f.board();
+    let answer = || f.respond(&details_url(12), found(12, 4, json!([])));
+    let requests = || {
+        let before = f.urls().len();
+        look_up(&f, &p, 12).unwrap();
+        f.urls()[before..].to_vec()
+    };
+    answer();
+    f.list(&p, &[]).unwrap();
+    assert_eq!(requests(), [details_url(12)]);
+
+    for (status, dropped) in [(401, true), (403, true), (404, false)] {
+        f.respond(&details_url(12), HttpFixture::status(status));
+        look_up(&f, &p, 12).unwrap_err();
+        answer();
+        let expected = if dropped {
+            vec![PROJECT.to_owned(), details_url(12)]
+        } else {
+            vec![details_url(12)]
+        };
+        assert_eq!(requests(), expected, "after a {status}");
+    }
+
+    // The same goes for a list whose issues are refused after it read the project.
+    for status in [401, 403] {
+        f.respond(&open_url(1), HttpFixture::status(status));
+        f.list(&p, &[]).unwrap_err();
+        assert_eq!(
+            requests(),
+            [PROJECT.to_owned(), details_url(12)],
+            "after a list's {status}"
+        );
+    }
+}
+
+/// The project the issue measured: 72 listed issues, older closed ones of which each sync looks
+/// up 20, and one intake whose filter It's a Plan has to check.
+#[test]
+fn the_second_sync_of_an_unchanged_project_takes_about_thirty_requests() {
+    let f = Fixture::new();
+    let p = f.board();
+    let feature = with(listed(1, 2, &at(1)), json!({ "typeId": 21 }));
+    let mut open = vec![feature.clone()];
+    open.extend((2..=60).map(|number| listed(number, 2, &at(number as i64))));
+    f.serve(&open_url(2), open);
+    let done: Vec<_> = (61..=72)
+        .map(|number| {
+            with(
+                listed(number, 4, &at(number as i64)),
+                json!({ "updatedAt": days_ago(1), "completedAt": days_ago(1) }),
+            )
+        })
+        .collect();
+    for column in [1, 3] {
+        f.serve(&list_url(column, "&typeId=21"), vec![]);
+    }
+    f.serve(&list_url(2, "&typeId=21"), vec![feature]);
+    f.serve_details(1..=72);
+    for number in 101..=140 {
+        f.respond(&details_url(number), found(number, 4, json!([])));
+    }
+    let sync = |older: std::ops::RangeInclusive<u32>| {
+        serve_done(&f, "", done.clone());
+        serve_done(&f, "&typeId=21", vec![]);
+        let before = f.urls().len();
+        assert_eq!(f.list(&p, &[]).unwrap().issues.len(), 72);
+        for number in older {
+            look_up(&f, &p, number).unwrap();
+        }
+        assert_eq!(
+            numbers(&f.list(&p, &[clause("type", "Feature")]).unwrap()),
+            [1]
+        );
+        f.urls().len() - before
+    };
+    sync(121..=140);
+    f.advance(300);
+    let second = sync(101..=120);
+    assert!(second <= 30, "the second sync sent {second} requests");
+}
