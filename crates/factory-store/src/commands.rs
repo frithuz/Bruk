@@ -225,7 +225,8 @@ pub fn command_context() -> CommandContext {
         ActiveView::Inbox => View::Inbox,
         ActiveView::Machines => View::Machines,
         ActiveView::WorkQueue => View::WorkQueue,
-        ActiveView::Workflows => View::Workflows,
+        // To modules a project's definitions are one page.
+        ActiveView::Workflows | ActiveView::Agents | ActiveView::AgentEditor => View::Workflows,
         ActiveView::WorkflowEditor => View::WorkflowEditor,
         ActiveView::WorkflowRun => View::WorkflowRun,
         ActiveView::ProjectSettings => View::ProjectSettings,

@@ -27,6 +27,8 @@ use factory_types::{AgentProviderId, ProjectId, ProjectSandboxMode};
 use crate::definitions::{
     AgentTaskStepDef, AgentToolsPolicy, BrukCatalog, CatalogError, ResolvedAgent,
 };
+use crate::included_files::IncludedFileError;
+use crate::instructions::{InstructionProblem, assemble};
 
 /// Errors returned while compiling a step context bundle.
 #[derive(Debug, Error)]
@@ -41,6 +43,28 @@ pub enum StepContextError {
     /// or chat turn as one of the agent's or step's own would.
     #[error("skill '{skill}' referenced by subagent '{subagent}' was not found in catalog")]
     SubagentSkillNotFound { subagent: String, skill: String },
+    /// A file the agent or a subagent includes has no text to give. The session must not start
+    /// without it.
+    #[error("agent '{agent}' includes the file '{path}', which can't be used: {error}")]
+    IncludedFile {
+        path: String,
+        agent: String,
+        error: IncludedFileError,
+    },
+}
+
+impl StepContextError {
+    /// The error for the first of an agent's instruction problems, with `skill` for a skill
+    /// that isn't there.
+    fn from_problem(problem: InstructionProblem, skill: impl FnOnce(String) -> Self) -> Self {
+        match problem {
+            InstructionProblem::Base(err) => Self::Catalog(err.into()),
+            InstructionProblem::UnknownSkill(reference) => skill(reference),
+            InstructionProblem::File { path, agent, error } => {
+                Self::IncludedFile { path, agent, error }
+            }
+        }
+    }
 }
 
 /// Whether the run input `key` holds text from outside the workflow: the run's prompt and the
@@ -235,26 +259,13 @@ pub fn compile_step_context(
         }
     }
 
-    let mut sections = Vec::new();
-    if let Some(agent) = resolved_agent.as_ref()
-        && !agent.instructions.trim().is_empty()
-    {
-        sections.push(agent.instructions.trim().to_owned());
-    }
-
-    let mut included_skill_ids = Vec::new();
-    for skill_ref in &skill_refs {
-        let skill = catalog
-            .resolve_skill(skill_ref)
-            .ok_or_else(|| StepContextError::SkillNotFound(skill_ref.clone()))?;
-        included_skill_ids.push(skill.canonical_id());
-        if !skill.instructions.trim().is_empty() {
-            sections.push(format!(
-                "## Skill: {}\n\n{}",
-                skill.name,
-                skill.instructions.trim()
-            ));
-        }
+    let files = &catalog.included_files;
+    let mut assembled = assemble(catalog, resolved_agent.as_ref(), &skill_refs, files);
+    if !assembled.problems.is_empty() {
+        return Err(StepContextError::from_problem(
+            assembled.problems.remove(0),
+            StepContextError::SkillNotFound,
+        ));
     }
 
     // Collect ONLY subagents explicitly declared by this agent.
@@ -274,24 +285,15 @@ pub fn compile_step_context(
                 &resolved_sub.tools,
                 sub_sandbox,
             );
-            let mut sub_sections = Vec::new();
-            if !resolved_sub.instructions.trim().is_empty() {
-                sub_sections.push(resolved_sub.instructions.trim().to_owned());
-            }
-            for sub_skill_ref in &resolved_sub.skills {
-                let sk = catalog.resolve_skill(sub_skill_ref).ok_or_else(|| {
-                    StepContextError::SubagentSkillNotFound {
+            let mut sub = assemble(catalog, Some(&resolved_sub), &resolved_sub.skills, files);
+            if !sub.problems.is_empty() {
+                return Err(StepContextError::from_problem(
+                    sub.problems.remove(0),
+                    |skill| StepContextError::SubagentSkillNotFound {
                         subagent: sub_ref.clone(),
-                        skill: sub_skill_ref.clone(),
-                    }
-                })?;
-                if !sk.instructions.trim().is_empty() {
-                    sub_sections.push(format!(
-                        "## Skill: {}\n\n{}",
-                        sk.name,
-                        sk.instructions.trim()
-                    ));
-                }
+                        skill,
+                    },
+                ));
             }
             subagents.push(SubagentContextSpec {
                 id: resolved_sub.id.clone(),
@@ -302,7 +304,7 @@ pub fn compile_step_context(
                 } else {
                     resolved_sub.description
                 },
-                prompt: sub_sections.join("\n\n"),
+                prompt: sub.instructions.into_text(),
                 model: resolved_sub.model,
                 reasoning_effort: resolved_sub.reasoning_effort,
                 tools: resolved_sub.tools,
@@ -340,9 +342,9 @@ pub fn compile_step_context(
         sandbox,
         tools,
         include_repo_instructions,
-        included_skill_ids,
+        included_skill_ids: assembled.skill_ids,
         subagents,
-        system_instructions: sections.join("\n\n"),
+        system_instructions: assembled.instructions.into_text(),
         rendered_prompt,
         mcp,
         secret_problems,

@@ -1,5 +1,6 @@
 use crate::server::Help;
 use factory_workflows::BrukCatalog;
+use factory_workflows::included_files::normalize_included_path;
 use factory_workflows::{AgentDef, CatalogError, DefinitionOrigin, validate_identifier};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -74,6 +75,7 @@ fn describe(a: Agent) -> Result<Value, &'static str> {
         "extends": raw.extends,
         "lineage": r.lineage,
         "instructions": r.instructions,
+        "include_files": r.include_files,
         "skills": r.skills,
         "tools": r.tools,
         "sandbox": r.sandbox,
@@ -109,6 +111,21 @@ fn skill_references_resolve() {
     for s in BUILTINS.effective_skills() {
         assert_eq!(BUILTINS.resolve_skill(&s.canonical_id()), Some(s));
     }
+}
+
+#[test]
+fn included_files_are_only_checked_for_their_paths() {
+    let check = |path: &str| {
+        validate(Draft {
+            markdown: format!("---\ninclude_files: [{path}]\n---\nText."),
+            fallback_id: None,
+        })
+        .unwrap()
+    };
+    let fine = check("docs/style.md");
+    assert_eq!(fine["valid"], true);
+    assert_eq!(fine["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(check("../style.md")["valid"], false);
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -182,6 +199,16 @@ fn validate(a: Draft) -> Result<Value, &'static str> {
             } else {
                 warnings.push("Reference needs project context.".into())
             }
+        }
+    }
+    if !agent.include_files.is_empty() {
+        warnings.push("Included files are read from the project and weren't checked here.".into());
+        if agent
+            .include_files
+            .iter()
+            .any(|path| normalize_included_path(path).is_err())
+        {
+            errors.push("Included files need paths from the project folder, like docs/style.md.");
         }
     }
     if let Ok(r) = BUILTINS.resolve_agent_draft(&agent) {

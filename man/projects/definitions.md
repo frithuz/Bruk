@@ -42,7 +42,8 @@ layer. [Publish a draft](../workflows/README.md#duplicating-and-publishing) befo
 
 ## Agents
 
-An agent's frontmatter says how it runs, and the text after it is its instructions.
+An agent's frontmatter says how it runs, and the text after it is its instructions. Edit the file, or
+use [**Agents** in the project's sidebar](agents.md).
 
 ```markdown
 ---
@@ -67,18 +68,51 @@ Review the change. Report what's wrong, most serious first.
 | `reasoning_effort` | Its effort, or the nearest its agent offers (see [Models and effort](../agents/README.md#models-and-effort)). |
 | `sandbox` | `read_only`, `workspace_write` or `full_access`; else the project's mode. A chat's access goes over it. |
 | `tools.allow`, `tools.deny` | The tools it may and may not use, in Claude's names and rule syntax (`Bash(git log:*)`, `mcp__linear`), meaning what they do to Claude: `Edit` covers `Write` and `NotebookEdit` too (see [Tool lists](../agents/README.md#tool-lists)). Name individual MCP tools in `tools.allow` to [review automatic changes for this agent](../agents/mcp-servers.md#allow-changes-for-one-agent). |
-| `skills` | The skills whose instructions it gets after its own. |
+| `include_files` | Text files of the project whose text it gets after its own instructions (see [Included files](#included-files)). |
+| `skills` | The skills whose instructions it gets after its own and the included files. |
 | `subagents` | The agents it can hand work to (see [Subagents](../agents/subagents.md)). |
 | `include_repo_instructions` | On by default. Set to `false` to skip [repository skills](#skills) and leave out the repository's settings, hooks and instruction files where the provider supports it. See [What an agent sees](../agents/README.md#what-an-agent-sees) for each provider's behavior. |
 | `mcp` | The MCP servers it needs; it then gets only those (see [MCP servers](../agents/mcp-servers.md)). |
 
 `extends` only adds to the agent it names: its instructions come after the base's, and its lists
-(`skills`, `subagents`, `tools` and `mcp`) add to the base's. Its `provider`, `model`,
+(`include_files`, `skills`, `subagents`, `tools` and `mcp`) add to the base's. Its `provider`, `model`,
 `reasoning_effort`, `sandbox` and `include_repo_instructions` fill in only what the base leaves
 unset: one that would change what the base sets keeps the base's, and Validate warns about it for
 each step that uses the agent. Its own `name` stands, and its `description` unless it has none. An
 agent that extends its own id builds on the one it overrides, so a project's `reviewer` with
 `extends: reviewer` builds on Bruk's.
+
+### Creating and editing agents in Bruk
+
+Open **Agents** in the project's sidebar and choose **New Agent**, or select one of the project's
+agents and choose **Edit**. The form has the instructions and every key above (`extends` is **Base
+agent**), and says which values are set here, come from a base or are left to a default. **Save** writes `.agents/bruk/agents/<id>.md`, or the file the agent came from,
+and changes only what you changed: comments, order and keys Bruk doesn't know stay. New chats and runs
+use it from then on. If the file changed or was deleted since you opened it, Bruk keeps your edits and
+asks what to do. See [Creating and editing agents](agents.md) for the rest, including the preview and
+the estimate of an agent's size.
+
+### Included files
+
+`include_files` lists text files by their paths from the project folder:
+
+```yaml
+include_files: [docs/style.md, docs/testing.md]
+```
+
+Bruk adds the whole text of each under a heading with its path, after the instructions of the agent
+and its bases and before its skills. A base's files come first, then the agent's own, in the order
+they're listed. A file that's listed twice is added once. Bruk doesn't read a path or a link that's
+only mentioned in the instructions or in an included file.
+
+The files are read with the project's definitions, and watched like them. New chats and runs get the
+text as it was last loaded. Running and held runs keep the text they started with.
+
+A file must be UTF-8 text of at most 256 KiB inside the project. A link that leads out of it isn't
+followed. An agent can include 32 files at most, with its bases'. If one is missing or can't be used,
+chats and steps with the agent don't start and say which file it is. **Validate** and the
+[agent editor](agents.md#including-files) name it too. The text goes to the agent's provider, so don't
+include files with secrets.
 
 ## Skills
 

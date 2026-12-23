@@ -282,21 +282,37 @@ fn the_clarified_crates_are_taken_under_licenses_bruk_allows() {
 
 #[test]
 fn what_crates_embed_is_listed_while_they_are_in_the_app() {
-    match listed("two-face") {
-        Some(two_face) => {
-            let works = embedded();
-            assert_eq!(works.len(), 1);
-            let works = &works[0];
-            assert_eq!(works.by, two_face);
-            assert!(works.about.contains(&two_face.to_string()));
-            assert!(!works.notices.is_empty());
-            for notice in works.notices {
-                assert!(!notice.covers.is_empty());
-                assert!(!notice.text.trim().is_empty(), "{:?}", notice.covers);
-            }
+    let mut expected = 0;
+    for name in ["two-face", "tiktoken-rs"] {
+        let Some(by) = listed(name) else { continue };
+        expected += 1;
+        let works = embedded()
+            .iter()
+            .find(|works| works.by == by)
+            .unwrap_or_else(|| panic!("nothing says what {name} embeds"));
+        assert!(works.about.contains(&by.to_string()));
+        assert!(!works.notices.is_empty());
+        for notice in works.notices {
+            assert!(!notice.covers.is_empty());
+            assert!(!notice.text.trim().is_empty(), "{:?}", notice.covers);
         }
-        None => assert!(embedded().is_empty()),
     }
+    assert_eq!(embedded().len(), expected);
+}
+
+#[test]
+fn tiktokens_license_names_its_authors() {
+    let dir = std::path::Path::new("unused");
+    let (works, problems) = embedded::read([("tiktoken-rs", "1.2.3", dir)]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].by, ("tiktoken-rs".to_owned(), "1.2.3".to_owned()));
+    assert_eq!(works[0].notices.len(), 1);
+    assert!(
+        works[0].notices[0]
+            .text
+            .contains("Copyright (c) 2022 OpenAI, Shantanu Jain")
+    );
 }
 
 fn crate_with(name: &str, texts: &[(&str, bool)], files: &[&str]) -> guards::Listed {

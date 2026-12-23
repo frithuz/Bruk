@@ -154,8 +154,9 @@ grants exceptions. Each person reviews exceptions locally. A repository edit alo
 can't grant them.
 
 Other agents, chats without an agent and subagents still ask before changes. If the resolved
-agent definition or an attached skill changes, review the exceptions again. To restore
-prompts from the next turn, uncheck the exception and save. Unchecking the tool in the
+agent definition, an attached skill or an [included file](../projects/definitions.md#included-files)
+changes, review the exceptions again. To restore prompts from the next turn, uncheck the exception
+and save. Unchecking the tool in the
 changes group blocks it for everyone in the project's read-only chats.
 
 ## Workflow steps and other chat modes

@@ -11,6 +11,7 @@ Bruk is a Rust workspace of crates under `crates/`, built into one macOS app wit
   settings and views), `factory-ui-chat`, `factory-ui-projects`, `factory-ui-workflows`,
   `factory-ui-ops` and `factory-ui-preferences`.
 - **Domain**: `factory-types`, `factory-config` (the Bruk folder), `factory-secrets`,
+  `factory-tokens` (local token estimates with `o200k_base`),
   `factory-workflows` (definitions and planning), `factory-workflow-runtime` (execution and
   recovery), `factory-runner-api` (run requests, controls and events), `factory-runner`
   (runs steps), `factory-chat`,
@@ -57,7 +58,9 @@ whole item across this profile's bindings.
   crate's copy of that license, or the license's standard text, marked as such, for a crate that
   ships none;
 - and what those crates embed from elsewhere under licenses of its own: the syntax definitions and
-  themes of two-face, whose licenses it keeps in `generated/acknowledgements_full.bin`.
+  themes of two-face, whose licenses it keeps in `generated/acknowledgements_full.bin`, and the
+  encoder and vocabularies of OpenAI's tiktoken in tiktoken-rs, which ships no license, so theirs is
+  in `build/tiktoken-LICENSE.txt`.
 
 Bruk › Licenses… shows the notices and offers the build's SBOM as CycloneDX or SPDX JSON.
 Both entry points handle `<binary> license` and `<binary> sbom` before opening a profile or

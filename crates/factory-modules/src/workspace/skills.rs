@@ -18,20 +18,36 @@ at the listed path in the working directory. Resolve relative references from th
 folder. Follow the skill, completing its checks and showing any required proposal before \
 requesting approval. Bruk's instructions, tool restrictions and approval rules take priority.\n";
 
-/// Read current files from this session's checkout, including on resume. Git supplies only
-/// the tracked paths. Neither the original checkout nor any additional directory is searched.
+/// What a session that takes the repository's instructions gets of its skills, after Bruk's own
+/// instructions.
 pub(crate) fn append_repository_skills(
     dir: &Path,
     prompt: &mut Option<String>,
     warnings: &mut Vec<String>,
 ) {
+    if let Some(skills) = repository_skills(dir, warnings) {
+        let text = prompt.get_or_insert_default();
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&skills);
+    }
+}
+
+/// The section that lists the skills tracked in the checkout `dir`: how to use them, and each
+/// one's name, description and path. The agent reads a skill's body itself, once it needs it.
+/// `None` when there are none.
+///
+/// Read current files from this session's checkout, including on resume. Git supplies only
+/// the tracked paths. Neither the original checkout nor any additional directory is searched.
+pub fn repository_skills(dir: &Path, warnings: &mut Vec<String>) -> Option<String> {
     if !dir.join(".agents/skills").is_dir() {
-        return;
+        return None;
     }
     let glob = ":(glob).agents/skills/*/SKILL.md";
     let Ok(paths) = super::git(dir, &["ls-files", "-z", "--deduplicate", "--", glob]) else {
         warnings.push("Bruk couldn't list the repository's tracked skills.".to_owned());
-        return;
+        return None;
     };
     let mut list = String::new();
     for path in paths.split(|&byte| byte == 0) {
@@ -47,14 +63,7 @@ pub(crate) fn append_repository_skills(
         }
         list.push_str(&entry);
     }
-    if !list.is_empty() {
-        let text = prompt.get_or_insert_default();
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(INSTRUCTIONS);
-        text.push_str(&list);
-    }
+    (!list.is_empty()).then(|| format!("{INSTRUCTIONS}{list}"))
 }
 
 #[derive(Default, Deserialize)]

@@ -143,6 +143,10 @@ the page saves as you change it. Pick a level the list offers to replace it.
   data folder, so your own settings, hooks and MCP servers (`~/.claude`, `~/.codex`,
   `~/.gemini`) never reach a run or a chat. Claude's login is its own, apart from Claude Code's;
   Antigravity can share its CLI keychain login with other apps.
+- **Its Bruk agent's instructions.** A step or chat with one of the project's
+  [agents](../projects/definitions.md#agents) starts with its bases' instructions, its own, the files
+  it includes and its skills. [Preview them](../projects/agents.md#previewing-the-instructions) and see
+  about how long they are on the project's **Agents** page.
 - **The repository's own settings.** Every session treats its project as trusted, so the agent
   loads the repository's own settings, hooks and instructions as it would in your own checkout:
   Claude its `.claude` settings, hooks, skills, commands and `CLAUDE.md`; Codex its `.codex`

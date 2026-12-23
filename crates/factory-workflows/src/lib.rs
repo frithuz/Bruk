@@ -2,6 +2,7 @@
 //! The projection supplies diagrams and preflight. Only the interpreter
 //! selects transitions. The host owns side effects and checkpoint storage.
 
+pub mod agent_draft;
 pub mod artifacts;
 pub mod catalog;
 pub mod chart;
@@ -10,6 +11,8 @@ pub mod engine;
 pub mod events;
 pub mod expressions;
 pub mod frozen;
+pub mod included_files;
+pub mod instructions;
 pub mod machine;
 pub mod node_path;
 pub mod projection;

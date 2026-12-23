@@ -377,7 +377,7 @@ pub fn terminal_prompt(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElem
 }
 
 /// Person / agent outline icon for the Inspector Agent section header.
-pub fn user_agent(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+pub fn user_agent(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5.4" r="2.4"/><path d="M3.4 13.2a4.6 4.6 0 0 1 9.2 0"/></svg>"#,
         13.5,

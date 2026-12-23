@@ -6,6 +6,7 @@
 //! only what reads that domain.
 
 pub mod accounts;
+pub mod agent_editor;
 mod agent_pages;
 pub mod artifacts;
 pub mod audit;
@@ -84,10 +85,10 @@ pub use chats::composer::{
     chat_default_effort_label, chat_default_model_label, chat_effort_options, chat_model_options,
     chat_new_account, chat_new_agent, chat_new_effort, chat_new_model, chat_new_provider,
     chat_new_sandbox, chat_new_workspace, chat_no_agent, chat_provider_options,
-    chat_worktree_available, effort_label, retry_new_chat_account, set_active_chat_sandbox,
-    set_chat_new_account, set_chat_new_agent, set_chat_new_effort, set_chat_new_model,
-    set_chat_new_provider, set_chat_new_sandbox, set_chat_new_workspace,
-    watch_chat_new_model_agent,
+    chat_worktree_available, effort_label, provider_effort_options, provider_model_options,
+    retry_new_chat_account, set_active_chat_sandbox, set_chat_new_account, set_chat_new_agent,
+    set_chat_new_effort, set_chat_new_model, set_chat_new_provider, set_chat_new_sandbox,
+    set_chat_new_workspace, watch_chat_new_model_agent,
 };
 pub use chats::git::{
     ActiveChatChanges, ChatGitSummary, active_chat_changes, apply_active_chat_to_checkout,

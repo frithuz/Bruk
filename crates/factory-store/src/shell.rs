@@ -61,6 +61,9 @@ pub enum ActiveView {
     WorkQueue,
     Workflows,
     WorkflowEditor,
+    /// A project's agents.
+    Agents,
+    AgentEditor,
     WorkflowRun,
     ProjectSettings,
     Workspace,

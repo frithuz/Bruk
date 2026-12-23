@@ -393,6 +393,7 @@ fn finish(
 /// showed, the form to start a run, the update it found.
 fn forget_what_outlives_the_folder() {
     batch(|| {
+        crate::agent_editor::forget_everything();
         crate::agent_pages::forget_everything();
         crate::folder_icon::forget_everything();
         crate::module_pages::forget_everything();

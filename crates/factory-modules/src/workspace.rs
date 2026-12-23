@@ -32,6 +32,7 @@ use crate::worktrees::{
 
 mod skills;
 pub(crate) use skills::append_repository_skills;
+pub use skills::repository_skills;
 
 /// Files up to this size are kept in memory when a read-only step starts, so the host can put
 /// back what the agent changed even in files that already had uncommitted changes.

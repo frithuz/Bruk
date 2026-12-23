@@ -8,6 +8,8 @@
 
 #[path = "agent_modules_flows/accounts_queue.rs"]
 mod accounts_queue;
+#[path = "agent_modules_flows/agent_editor.rs"]
+mod agent_editor;
 #[path = "agent_modules_flows/artifacts.rs"]
 mod artifacts;
 mod common;
@@ -166,6 +168,8 @@ struct OpenedSession {
     resumed: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<String>,
+    /// The instructions Bruk gave it.
+    instructions: Option<String>,
     /// How it was told to start the relay to Bruk's own MCP server, when it was given its tools:
     /// the program and its arguments.
     bruk_relay: Option<(String, Vec<String>)>,
@@ -864,6 +868,7 @@ impl AgentProvider for FakeAgent {
             resumed: request.resume_session_id.clone(),
             model: request.model.clone(),
             reasoning_effort: request.reasoning_effort.clone(),
+            instructions: request.system_instructions.clone(),
             bruk_relay: request.bruk_mcp_server.as_ref().and_then(|server| {
                 match &server.transport {
                     McpServerTransport::Stdio { command, args, .. } => {

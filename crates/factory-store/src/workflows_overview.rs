@@ -419,6 +419,7 @@ pub fn reload_active_project_catalog() {
         let project = core().with_untracked(Core::selected_project_name);
         crate::runs::held_back::reset_after_reload(&project);
         refresh_active_project();
+        crate::agent_editor::refresh_catalog(&project);
         crate::chart_editor::refresh_catalog(&project);
     });
 }
@@ -532,7 +533,15 @@ pub(crate) fn reload_catalogs_for_modules() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refresh {
     Modules,
+    /// A change on disk was noticed, which counts while the project reloads by itself.
     Files,
+    /// Bruk wrote a definition, so the project reloads whatever its setting.
+    Saved,
+}
+
+/// Reads `project`'s definitions again after one of them was saved.
+pub(crate) fn reload_after_save(project: &str, root: PathBuf) {
+    read_catalogs(vec![(project.to_owned(), root)], Refresh::Saved);
 }
 
 fn read_catalogs(projects: Vec<(String, PathBuf)>, reason: Refresh) {
@@ -594,12 +603,12 @@ fn read_catalogs(projects: Vec<(String, PathBuf)>, reason: Refresh) {
                                 {
                                     continue;
                                 }
-                                if reason == Refresh::Files {
-                                    if !settings
+                                if reason != Refresh::Modules {
+                                    let reloads = settings
                                         .project_settings
                                         .get(&name)
-                                        .is_some_and(|s| s.auto_reload_workflows)
-                                    {
+                                        .is_some_and(|s| s.auto_reload_workflows);
+                                    if reason == Refresh::Files && !reloads {
                                         workflows.catalog_reads.cancel(&name);
                                         continue;
                                     }
@@ -612,6 +621,7 @@ fn read_catalogs(projects: Vec<(String, PathBuf)>, reason: Refresh) {
                     })
                 });
                 for project in applied {
+                    crate::agent_editor::refresh_catalog(&project);
                     crate::chart_editor::refresh_catalog(&project);
                 }
             });

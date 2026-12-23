@@ -20,13 +20,14 @@ use factory_types::{
     format_cost_cents,
 };
 use factory_ui_common::confirmation::confirm_destructive;
-use factory_ui_common::controls::{
-    activity_progress, button, detail_tab, detail_tabs, focus_ring, input, select,
+use factory_ui_common::context::{
+    self, ContextControl, Usage, UsageRow, compact_tokens, grouped_tokens, share_of, usage_summary,
+    usage_table,
 };
+use factory_ui_common::controls::{button, detail_tab, detail_tabs, focus_ring, input, select};
 use factory_ui_common::diff::diff_file_card;
 use nsh_base::{
-    SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, collapsible, table,
-    table_body, table_cell, table_head, table_header, table_row, text_view,
+    SelectEvent, SelectItem, SelectValue, TextViewPart, TextViewParts, collapsible, text_view,
     text_view::{MarkdownOptions, TextViewLinks},
     tooltip,
 };
@@ -50,8 +51,9 @@ const DEFAULT_MODEL_VALUE: &str = "__default_model__";
 const DEFAULT_EFFORT_VALUE: &str = "__default_effort__";
 /// How close to the end the transcript must be scrolled to keep following new text.
 const FOLLOW_THRESHOLD: f32 = 56.0;
-const CONTEXT_PANEL_WIDTH: f32 = 300.0;
 const CHANGES_PANEL_WIDTH: f32 = 380.0;
+/// The narrowest a conversation gets beside a panel: 220 points of transcript next to Changes.
+const BESIDE_PANEL_WIDTH: f32 = CHANGES_PANEL_WIDTH + 220.0;
 /// Items of a context group listed before "+N more".
 const CONTEXT_GROUP_SHOWN: usize = 8;
 /// The widest the header's worktree button grows with its branch name.
@@ -135,7 +137,7 @@ pub fn chat_view() -> impl IntoElement {
                             || store::selected_project_id().is_some(),
                             move || chat_composer(draft, true, move || picking_model.set(true)),
                         ));
-                    conversation_panes(stacked)
+                    context::panes(stacked, BESIDE_PANEL_WIDTH)
                         .child(setup)
                         .child(when(
                             || store::selected_project_id().is_some() && store::chat_context_open(),
@@ -1333,7 +1335,7 @@ fn chat_conversation(draft: Signal<String>, browsing: Stored<bool>) -> impl Into
         .min_h(px(0.0))
         .child(chat_header(meta, lock))
         .child(
-            conversation_panes(stacked)
+            context::panes(stacked, BESIDE_PANEL_WIDTH)
                 // The composer sits under the transcript, so it stays centered on it when the
                 // context panel is open.
                 .child(
@@ -1391,39 +1393,6 @@ fn chat_conversation(draft: Signal<String>, browsing: Stored<bool>) -> impl Into
                     changes_panel(stacked)
                 })),
         )
-}
-
-fn conversation_panes(stacked: Signal<bool>) -> View {
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        // Keep at least 220 points of transcript beside Changes.
-        // Switching axis preserves focus, draft and scroll positions.
-        .on_layout(move |b: &nsh_core::geometry::Bounds<Points>| {
-            stacked.set(b.size.width.0 < CHANGES_PANEL_WIDTH + 220.0);
-        })
-        .style_with(move |s| {
-            if stacked.get() {
-                s.flex_col()
-            } else {
-                s.flex_row()
-            }
-        })
-}
-
-fn conversation_panel(stacked: Signal<bool>, width: f32) -> View {
-    view()
-        .style_with(move |s| {
-            if stacked.get() {
-                s.h(relative(0.45)).border_t_1()
-            } else {
-                s.w(px(width)).border_l_1()
-            }
-        })
-        .flex_shrink_0()
-        .min_h(px(0.0))
-        .border_color(palette::divider_color())
-        .bg(palette::header_bg())
 }
 
 fn transcript(
@@ -2081,186 +2050,77 @@ fn worktree_button(branch: String, path: std::path::PathBuf) -> impl IntoElement
         )
 }
 
-/// Opens the context panel; shows how full the window is once a turn has measured it.
-fn context_button(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
-    let open = computed(store::chat_context_open);
-    let context = computed(move || meta.get().and_then(|m| m.context));
+// --- Context window ---------------------------------------------------------------------
 
-    button()
-        .test_id("chat-context-btn")
-        .accessibility_label(move || {
-            Some(
-                match context.get() {
-                    Some((used, window)) if window > 0 => format!(
-                        "Context window, {}, {}% full",
-                        context_total_label(used, window),
-                        (used as f64 / window as f64 * 100.0)
-                            .round()
-                            .clamp(0.0, 100.0)
-                    ),
-                    Some((used, _)) if used > 0 => {
-                        format!("Context window, {}", context_total_label(used, 0))
-                    }
-                    _ => "Context window".to_owned(),
-                }
-                .into(),
-            )
-        })
-        .on_press(store::toggle_chat_context)
-        .flex_row()
-        .items_center()
-        .gap(px(7.0))
-        .h(px(28.0))
-        .px(px(9.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(move || {
-            if open.get() {
-                palette::card_selected_border()
-            } else {
-                palette::border_color()
-            }
-        })
-        .bg(move || {
-            if open.get() {
-                palette::card_selected_bg()
-            } else {
-                palette::control_bg()
-            }
-        })
-        .hover(|s| s.bg(palette::subtle_surface_bg()))
-        .active(|s| s.opacity(0.85))
-        .child(dynamic(move || {
-            context_utilization(context.get())
-                .test_id("chat-context-meter")
-                .w(px(30.0))
-                .into_element()
-        }))
-        .child(
-            text(move || match context.get() {
-                Some((used, window)) if window > 0 => {
-                    format!("{} / {}", compact_tokens(used), compact_tokens(window))
-                }
-                Some((used, _)) if used > 0 => compact_tokens(used),
-                _ => "Context".to_owned(),
-            })
-            .tabular_nums()
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette::text_secondary()),
-        )
+const CONTEXT_IDS: context::ContextIds = context::ContextIds {
+    button: "chat-context-btn",
+    meter: "chat-context-meter",
+    panel: "chat-context-panel",
+    close: "chat-context-close",
+};
+
+/// A window of 0 tokens is one the agent hasn't measured.
+fn window_usage(used: u64, window: u64) -> Usage {
+    Usage {
+        name: "Context window".to_owned(),
+        used,
+        limit: (window > 0).then_some(window),
+    }
 }
 
-/// The compact gauge in the header and the full meter in the open panel.
-fn context_utilization(context: Option<(u64, u64)>) -> nsh_base::ProgressElement {
-    let (used, window) = context.unwrap_or_default();
-    let fraction = (window > 0).then(|| (used as f64 / window as f64).clamp(0.0, 1.0));
-    activity_progress(
-        format!("Context window, {}", context_total_label(used, window)),
-        fraction,
-        palette::segmented_track_bg(),
-        fullness_color(fraction.unwrap_or_default() as f32),
+/// Opens the context panel; shows how full the window is once a turn has measured it.
+fn context_button(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
+    let control = move || {
+        let (used, window) = meta.with(|m| m.as_ref()?.context).unwrap_or_default();
+        let usage = window_usage(used, window);
+        let total = usage.total_label();
+        let (text, label) = match usage.fraction() {
+            Some(fraction) => (
+                format!("{} / {}", compact_tokens(used), compact_tokens(window)),
+                format!("Context window, {total}, {:.0}% full", fraction * 100.0),
+            ),
+            None if used > 0 => (compact_tokens(used), format!("Context window, {total}")),
+            None => ("Context".to_owned(), "Context window".to_owned()),
+        };
+        ContextControl {
+            usage,
+            text,
+            label,
+            gauge: true,
+        }
+    };
+    context::context_button(
+        CONTEXT_IDS,
+        control,
+        store::chat_context_open,
+        store::toggle_chat_context,
+        None,
     )
 }
 
-/// Blue while there is room, amber past 70%, red past 90%.
-fn fullness_color(fraction: f32) -> palette::Color {
-    if fraction >= 0.9 {
-        palette::destructive_text()
-    } else if fraction >= 0.7 {
-        palette::warning_text()
-    } else {
-        palette::link_blue()
-    }
-}
-
-/// "850", "17.6K", "200K", "1M", "1.5M".
-fn compact_tokens(tokens: u64) -> String {
-    let (value, unit) = match tokens {
-        0..1_000 => return tokens.to_string(),
-        1_000..1_000_000 => (tokens as f64 / 1_000.0, "K"),
-        _ => (tokens as f64 / 1_000_000.0, "M"),
-    };
-    let digits = if value >= 100.0 {
-        format!("{value:.0}")
-    } else {
-        format!("{value:.1}")
-    };
-    let digits = digits.strip_suffix(".0").unwrap_or(&digits).to_owned();
-    format!("{digits}{unit}")
-}
-
-/// A slice's share of the window: "62%", "1.9%", "<0.1%".
-fn window_share(tokens: u64, window: u64) -> String {
-    if window == 0 {
-        return String::new();
-    }
-    let pct = tokens as f64 / window as f64 * 100.0;
-    if pct >= 10.0 {
-        format!("{pct:.0}%")
-    } else if pct >= 0.1 {
-        format!("{pct:.1}%")
-    } else if tokens > 0 {
-        "<0.1%".to_owned()
-    } else {
-        "0%".to_owned()
-    }
-}
-
-// --- Context window ---------------------------------------------------------------------
-
 fn context_panel(stacked: Signal<bool>) -> impl IntoElement {
     let context = computed(store::active_chat_context);
-
-    conversation_panel(stacked, CONTEXT_PANEL_WIDTH)
-        .test_id("chat-context-panel")
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(14.0))
-                .pt(px(12.0))
-                .pb(px(8.0))
-                .child(
-                    text("Context window")
-                        .flex_1()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    button()
-                        .test_id("chat-context-close")
-                        .accessibility_label("Hide context window")
-                        .on_press(store::toggle_chat_context)
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(6.0))
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(icons::close_x(palette::text_subdued())),
-                ),
-        )
-        .child(
-            scroll().flex_1().min_h(px(0.0)).child(
-                view()
-                    .px(px(14.0))
-                    .pb(px(16.0))
-                    .gap(px(14.0))
-                    .child(dynamic(move || context.with(|c| context_body(c.as_ref()))))
-                    .child(dynamic(move || {
-                        context.with(|c| match c {
-                            Some(context) => token_use_section(context),
-                            None => view().into_element(),
-                        })
-                    }))
-                    .child(dynamic(move || {
-                        context.with(|c| mcp_servers_section(c.as_ref()))
-                    })),
-            ),
-        )
+    let body = view()
+        .gap(px(14.0))
+        .child(dynamic(move || context.with(|c| context_body(c.as_ref()))))
+        .child(dynamic(move || {
+            context.with(|c| match c {
+                Some(context) => token_use_section(context),
+                None => view().into_element(),
+            })
+        }))
+        .child(dynamic(move || {
+            context.with(|c| mcp_servers_section(c.as_ref()))
+        }));
+    context::context_panel(
+        stacked,
+        CONTEXT_IDS,
+        "Context window",
+        "Hide context window",
+        store::toggle_chat_context,
+        None,
+        body,
+    )
 }
 
 fn context_body(context: Option<&ActiveChatContext>) -> AnyElement {
@@ -2337,11 +2197,6 @@ fn context_body(context: Option<&ActiveChatContext>) -> AnyElement {
 }
 
 fn context_summary(usage: &ChatContextUsage, running: bool) -> impl IntoElement {
-    let fraction = if usage.window_tokens == 0 {
-        0.0
-    } else {
-        (usage.used_tokens as f32 / usage.window_tokens as f32).clamp(0.0, 1.0)
-    };
     let mut detail = Vec::new();
     if usage.window_tokens > 0 {
         detail.push(format!("{}% full", usage.used_percent()));
@@ -2352,51 +2207,12 @@ fn context_summary(usage: &ChatContextUsage, running: bool) -> impl IntoElement 
     if running {
         detail.push("live".to_owned());
     }
-    view()
-        .gap(px(3.0))
-        .child(
-            text(context_total_label(usage.used_tokens, usage.window_tokens))
-                .test_id("chat-context-total")
-                .tabular_nums()
-                .text_size(px(17.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_primary()),
-        )
-        .child(
-            context_utilization(Some((usage.used_tokens, usage.window_tokens)))
-                .test_id("chat-context-progress"),
-        )
-        .child(when(
-            {
-                let shown = !detail.is_empty();
-                move || shown
-            },
-            {
-                let detail = detail.join(" · ");
-                move || {
-                    text(detail.clone())
-                        .text_size(px(11.5))
-                        .text_color(if fraction >= 0.7 {
-                            fullness_color(fraction)
-                        } else {
-                            palette::text_subdued()
-                        })
-                }
-            },
-        ))
-}
-
-/// "4.2K of 200K tokens", or "4.2K tokens" before the window's size is known.
-fn context_total_label(used: u64, window: u64) -> String {
-    if window > 0 {
-        format!(
-            "{} of {} tokens",
-            compact_tokens(used),
-            compact_tokens(window)
-        )
-    } else {
-        format!("{} tokens", compact_tokens(used))
-    }
+    usage_summary(
+        "chat-context-total",
+        Some("chat-context-progress"),
+        &window_usage(usage.used_tokens, usage.window_tokens),
+        &detail.join(" · "),
+    )
 }
 
 /// Which icon a slice of the window gets.
@@ -2431,136 +2247,6 @@ fn context_slice_of(category: &factory_chat::ChatContextCategory) -> icons::Cont
     }
 }
 
-/// One row of a [`usage_table`].
-struct UsageRow {
-    id: String,
-    icon: Option<(icons::ContextSlice, palette::Color)>,
-    name: String,
-    tokens: String,
-    share: String,
-    /// A total row, set apart from the rows above it.
-    total: bool,
-}
-
-/// A table of token counts: a column of named, colored-icon rows, their tokens, and their
-/// share of a whole. Screen readers get a table with column headers; the icons are hidden
-/// from them since each row's name says what it is.
-fn usage_table(
-    test_id: &str,
-    label: &'static str,
-    first_column: &'static str,
-    tokens_width: f32,
-    rows: Vec<UsageRow>,
-) -> impl IntoElement {
-    const SHARE_COL: f32 = 44.0;
-    let header_cell = |label: &'static str, width: Option<f32>| {
-        let name = text(label)
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(palette::text_subdued());
-        if let Some(w) = width {
-            table_head().w(px(w)).child(name.text_right())
-        } else {
-            table_head().flex_1().min_w(px(0.0)).child(name)
-        }
-    };
-    let header = table_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(8.0))
-        .py(px(5.0))
-        .bg(palette::table_header_bg())
-        .border_b_1()
-        .border_color(palette::divider_color())
-        .child(header_cell(first_column, None))
-        .child(header_cell("Tokens", Some(tokens_width)))
-        .child(header_cell("Share", Some(SHARE_COL)));
-
-    let last = rows.len().saturating_sub(1);
-    let mut body = table_body();
-    for (index, row) in rows.into_iter().enumerate() {
-        let weight = if row.total {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        };
-        let mut name_cell = table_cell()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex_row()
-            .items_center()
-            .gap(px(7.0));
-        if let Some((slice, color)) = row.icon {
-            name_cell = name_cell.child(
-                view()
-                    .accessibility_elements_hidden(true)
-                    .child(icons::context_slice(slice, color)),
-            );
-        }
-        name_cell = name_cell.child(
-            text(row.name)
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_size(px(12.0))
-                .font_weight(if row.total {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if row.total {
-                    palette::text_primary()
-                } else {
-                    palette::text_secondary()
-                }),
-        );
-        let mut line = table_row()
-            .test_id(&format!("{test_id}-row-{}", row.id))
-            .items_center()
-            .gap(px(8.0))
-            .px(px(8.0))
-            .py(px(6.0))
-            .child(name_cell)
-            .child(
-                table_cell().w(px(tokens_width)).child(
-                    text(row.tokens)
-                        .text_right()
-                        .tabular_nums()
-                        .text_size(px(12.0))
-                        .font_weight(weight)
-                        .text_color(palette::text_primary()),
-                ),
-            )
-            .child(
-                table_cell().w(px(SHARE_COL)).child(
-                    text(row.share)
-                        .text_right()
-                        .tabular_nums()
-                        .text_size(px(11.5))
-                        .text_color(palette::text_subdued()),
-                ),
-            );
-        if row.total {
-            line = line.bg(palette::table_header_bg());
-        }
-        if index != last {
-            line = line.border_b_1().border_color(palette::divider_color());
-        }
-        body = body.child(line);
-    }
-
-    table()
-        .test_id(test_id)
-        .accessibility_label(label)
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .overflow_hidden()
-        .bg(palette::card_bg())
-        .child(table_header().child(header))
-        .child(body)
-}
-
 /// The window's slices as a table: what is in it, the compaction reserve, then free space;
 /// each with a colored icon, its tokens, and its share of the window.
 fn context_table(usage: &ChatContextUsage) -> impl IntoElement {
@@ -2580,7 +2266,7 @@ fn context_table(usage: &ChatContextUsage) -> impl IntoElement {
             name: category.name.clone(),
             tokens: compact_tokens(category.tokens),
             share: if window > 0 {
-                window_share(category.tokens, window)
+                share_of(category.tokens, window)
             } else {
                 "—".to_owned()
             },
@@ -2598,19 +2284,6 @@ fn context_table(usage: &ChatContextUsage) -> impl IntoElement {
 }
 
 // --- Token use ---------------------------------------------------------------------------
-
-/// "17,631".
-fn grouped_tokens(tokens: u64) -> String {
-    let digits = tokens.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
 
 /// The chat's tokens by kind (input, output, cache reads and writes), live while a reply runs.
 fn token_use_section(context: &ActiveChatContext) -> AnyElement {
@@ -2647,7 +2320,7 @@ fn token_use_section(context: &ActiveChatContext) -> AnyElement {
             name: name.to_owned(),
             tokens: grouped_tokens(count),
             share: if total > 0 {
-                window_share(count, total)
+                share_of(count, total)
             } else {
                 "—".to_owned()
             },
@@ -4506,7 +4179,7 @@ fn changes_panel(stacked: Signal<bool>) -> impl IntoElement {
 
     let refresh_disabled = move || changes.get().is_some_and(|c| c.loading || c.busy);
 
-    conversation_panel(stacked, CHANGES_PANEL_WIDTH)
+    context::side_panel(stacked, CHANGES_PANEL_WIDTH)
         .test_id("chat-changes-panel")
         .child(
             nsh_base::toolbar()

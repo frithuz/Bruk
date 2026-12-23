@@ -142,6 +142,10 @@ pub struct ProjectSettings {
     /// step's workflow says otherwise; `None` follows Preferences (see [`crate::subagents`]).
     #[serde(default)]
     pub max_concurrent_subagents: Option<u32>,
+    /// How many tokens people want an agent's instructions to stay under in this project, by
+    /// Bruk's own estimate. Only the agent editor says when one is over; nothing is held back.
+    #[serde(default)]
+    pub instruction_budget: Option<u32>,
     /// How many steps of a run run at once in its parallel blocks' lanes in this project, unless
     /// its workflow says otherwise; `None` follows Preferences (see [`crate::parallel_steps`],
     /// BRUK-175).
@@ -300,6 +304,7 @@ impl ProjectSettings {
             intakes: ProjectIntakes::default(),
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
+            instruction_budget: None,
             max_parallel_steps: None,
             auto_start_matching_work: false,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
@@ -379,6 +384,7 @@ impl ProjectSettings {
             intakes: factory_github::work_queue::sample_intakes(),
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
+            instruction_budget: None,
             max_parallel_steps: None,
             auto_start_matching_work: true,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,

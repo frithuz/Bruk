@@ -465,6 +465,7 @@ impl AppStateMut<'_> {
         if self.editors.active_workflow_editor_key.0 == name {
             self.editors.active_workflow_editor_key = Default::default();
         }
+        crate::agent_editor::forget_project(name);
         crate::chart_editor::forget_project(name);
         self.run_views
             .workflow_runs_detail

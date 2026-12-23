@@ -21,6 +21,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -37,6 +38,11 @@ use factory_types::{
     AgentProviderId, ClaudeModelOption, GateChoice, ProjectSandboxMode, ProviderLabel, WorkKind,
     is_retired_provider,
 };
+
+use crate::included_files::{
+    IncludedFileRef, IncludedFiles, MAX_INCLUDED_FILES, normalize_included_path,
+};
+use crate::instructions::assemble;
 
 /// Relative root directory for project-checked-in Bruk definitions.
 pub const BRUK_CONFIG_DIR: &str = ".agents/bruk";
@@ -111,10 +117,17 @@ pub enum CatalogError {
     ModuleLoad { name: String, message: String },
     #[error("agent '{0}' was not found in catalog")]
     AgentNotFound(String),
+    #[error(transparent)]
+    Extends(#[from] ExtendsError),
+}
+
+/// Why an agent's bases can't all be resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ExtendsError {
     #[error("cyclic agent `extends` chain detected: {0}")]
-    AgentExtendsCycle(String),
+    Cycle(String),
     #[error("agent '{agent}' extends missing base agent '{base}'")]
-    AgentExtendsNotFound { agent: String, base: String },
+    NotFound { agent: String, base: String },
 }
 
 /// Which layer supplied a definition.
@@ -376,6 +389,9 @@ struct AgentFrontmatter {
     subagents: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     include_repo_instructions: Option<bool>,
+    /// Project text files whose contents are part of the agent's instructions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    include_files: Vec<String>,
     /// MCP servers this agent needs; when set, it gets only these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mcp: Vec<String>,
@@ -421,6 +437,11 @@ pub struct AgentDef {
     pub skills: Vec<String>,
     pub subagents: Vec<String>,
     pub include_repo_instructions: Option<bool>,
+    /// Project text files whose contents are part of its instructions, as paths from the project
+    /// folder ([`crate::included_files`]). Left out when empty, so the digests of definitions
+    /// from before it stay as they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_files: Vec<String>,
     /// MCP servers this agent needs (`mcp:`); empty means every server in the project's file.
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -510,6 +531,7 @@ impl AgentDef {
             skills: dedup_strings(fm.skills),
             subagents: dedup_strings(fm.subagents),
             include_repo_instructions: fm.include_repo_instructions,
+            include_files: dedup_strings(fm.include_files),
             mcp: dedup_strings(fm.mcp),
             instructions: body.trim().to_owned(),
             origin,
@@ -536,6 +558,7 @@ impl AgentDef {
             skills: self.skills.clone(),
             subagents: self.subagents.clone(),
             include_repo_instructions: self.include_repo_instructions,
+            include_files: self.include_files.clone(),
             mcp: self.mcp.clone(),
             ..AgentFrontmatter::default()
         };
@@ -569,12 +592,28 @@ pub struct ResolvedAgent {
     pub subagents: Vec<String>,
     /// Whether repo-checked-in `CLAUDE.md` / `AGENTS.md` files remain active (default `true`).
     pub include_repo_instructions: bool,
+    /// The files the agent and its bases include, base first, each path once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include_files: Vec<IncludedFileRef>,
     /// MCP servers the agent (and its bases) need; empty means every server in the project's
     /// file.
     pub mcp: Vec<String>,
     pub instructions: String,
+    /// Which agent of the lineage each stretch of `instructions` is from. The blank lines between
+    /// them belong to none.
+    #[serde(skip)]
+    pub instruction_blocks: Vec<InstructionBlock>,
     /// Non-fatal notices (e.g., child tried to change an already-set base scalar under `extends`).
     pub notices: Vec<String>,
+}
+
+/// The text one agent of a lineage gives [`ResolvedAgent::instructions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionBlock {
+    pub canonical_id: String,
+    pub name: String,
+    /// Bytes of [`ResolvedAgent::instructions`].
+    pub range: Range<usize>,
 }
 
 /// YAML frontmatter of `skills/<id>.md` or `skills/<id>/SKILL.md`.
@@ -1475,22 +1514,10 @@ pub struct DefinitionStamp(u64);
 
 impl DefinitionStamp {
     pub fn read(project: &Path) -> Self {
-        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::hash::{DefaultHasher, Hasher};
         let root = project.join(BRUK_CONFIG_DIR);
         let mut hash = DefaultHasher::new();
-        let mut visit = |path: PathBuf| {
-            path.hash(&mut hash);
-            if let Ok(meta) = path.metadata() {
-                meta.len().hash(&mut hash);
-                meta.modified().ok().hash(&mut hash);
-                // Also catch atomic replacements and checkouts preserving mtime.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(&mut hash);
-                }
-            }
-        };
+        let mut visit = |path: PathBuf| hash_file_state(&mut hash, &path);
         visit(root.join(BRUK_MANIFEST_FILE));
         for dir in [BRUK_WORKFLOWS_SUBDIR, BRUK_COMPOSITES_SUBDIR] {
             for file in sorted_files_with_extensions(&root.join(dir), &["yaml", "yml"]) {
@@ -1504,6 +1531,37 @@ impl DefinitionStamp {
             visit(file);
         }
         Self(hash.finish())
+    }
+
+    /// This stamp, and the state of the files at `paths` that agents include. Give it the same
+    /// paths each time: with none, it's the stamp itself.
+    pub fn including<'a>(self, project: &Path, paths: impl IntoIterator<Item = &'a str>) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut paths = paths.into_iter().peekable();
+        if paths.peek().is_none() {
+            return self;
+        }
+        let mut hash = DefaultHasher::new();
+        self.0.hash(&mut hash);
+        for path in paths {
+            hash_file_state(&mut hash, &project.join(path));
+        }
+        Self(hash.finish())
+    }
+}
+
+fn hash_file_state(hash: &mut impl std::hash::Hasher, path: &Path) {
+    use std::hash::Hash;
+    path.hash(hash);
+    if let Ok(meta) = path.metadata() {
+        meta.len().hash(hash);
+        meta.modified().ok().hash(hash);
+        // Also catch atomic replacements and checkouts preserving mtime.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(hash);
+        }
     }
 }
 
@@ -1530,6 +1588,8 @@ pub struct BrukCatalog {
     /// project's checkout when the catalog loads, to report a broken file. Steps and chat turns
     /// read the file from their own working directory.
     pub project_mcp: ProjectMcpState,
+    /// The files the agents include, read with the definitions.
+    pub included_files: IncludedFiles,
 
     /// All definitions indexed by canonical `<namespace>/<id>`.
     agents_by_canonical: BTreeMap<String, AgentDef>,
@@ -1687,6 +1747,7 @@ impl BrukCatalog {
             });
         }
 
+        catalog.load_included_files(&project_root);
         catalog.install_charts(modules, registry);
         catalog.project_mcp = factory_config::mcp::load_project_mcp(&project_root);
         if let ProjectMcpState::Invalid { file, message, .. } = &catalog.project_mcp {
@@ -1739,6 +1800,20 @@ impl BrukCatalog {
                 .expect("embedded builtin skill must be valid");
             self.insert_skill(skill);
         }
+    }
+
+    /// Reads the files every loaded agent includes. The stamp gets their state first, so a change
+    /// while they're read is picked up on the next scan.
+    fn load_included_files(&mut self, project_root: &Path) {
+        let paths: BTreeSet<String> = self
+            .agents_by_canonical
+            .values()
+            .flat_map(|agent| agent.include_files.iter().take(MAX_INCLUDED_FILES))
+            .filter_map(|path| normalize_included_path(path).ok())
+            .collect();
+        let paths = || paths.iter().map(String::as_str);
+        self.definition_stamp = self.definition_stamp.including(project_root, paths());
+        self.included_files = IncludedFiles::read(project_root, paths());
     }
 
     fn install_charts(
@@ -2245,10 +2320,22 @@ impl BrukCatalog {
             .iter()
             .map(|id| self.resolve_skill(id))
             .collect::<Option<Vec<_>>>()?;
+        // Without files this is what it was before agents could include any, so a review from
+        // then still counts.
+        let definition = if agent.include_files.is_empty() {
+            serde_json::to_vec(&(agent, skills))
+        } else {
+            let files = agent
+                .include_files
+                .iter()
+                .map(|file| self.included_files.text(&file.path).ok())
+                .collect::<Option<Vec<_>>>()?;
+            serde_json::to_vec(&(agent, skills, files))
+        };
         Some(ChatMcpAgent {
             canonical_id: agent.canonical_id.clone(),
             name: agent.name.clone(),
-            definition: fingerprint(&serde_json::to_vec(&(agent, skills)).ok()?),
+            definition: fingerprint(&definition.ok()?),
             servers: agent.mcp.clone(),
             tools: ToolPolicy::from(&agent.tools),
         })
@@ -2262,9 +2349,23 @@ impl BrukCatalog {
 
     /// Resolve an unsaved leaf against the same bases as a saved agent.
     pub fn resolve_agent_draft(&self, leaf: &AgentDef) -> Result<ResolvedAgent, CatalogError> {
+        match self.resolve_agent_partly(leaf) {
+            (resolved, None) => Ok(resolved),
+            (_, Some(err)) => Err(err.into()),
+        }
+    }
+
+    /// [`Self::resolve_agent_draft`], with what can be resolved when the bases can't all be:
+    /// `leaf` and those up to the break.
+    pub(crate) fn resolve_agent_partly(
+        &self,
+        leaf: &AgentDef,
+    ) -> (ResolvedAgent, Option<ExtendsError>) {
         let mut chain = Vec::new();
         let mut visited = BTreeSet::new();
-        self.collect_agent_chain(leaf, &mut visited, &mut chain)?;
+        let broken = self
+            .collect_agent_chain(leaf, &mut visited, &mut chain)
+            .err();
         // `chain` is leaf -> ... -> root; reverse so we fold root -> ... -> leaf.
         chain.reverse();
 
@@ -2279,6 +2380,8 @@ impl BrukCatalog {
         let mut skills = Vec::new();
         let mut subagents = Vec::new();
         let mut mcp = Vec::new();
+        let mut include_files: Vec<IncludedFileRef> = Vec::new();
+        let mut instructions = String::new();
         let mut instruction_blocks = Vec::new();
         let mut notices = Vec::new();
 
@@ -2330,7 +2433,26 @@ impl BrukCatalog {
 
             let trimmed_body = agent.instructions.trim();
             if !trimmed_body.is_empty() {
-                instruction_blocks.push(trimmed_body);
+                if !instructions.is_empty() {
+                    instructions.push_str("\n\n");
+                }
+                let start = instructions.len();
+                instructions.push_str(trimmed_body);
+                instruction_blocks.push(InstructionBlock {
+                    canonical_id: canonical.clone(),
+                    name: agent.name.clone(),
+                    range: start..instructions.len(),
+                });
+            }
+            for path in &agent.include_files {
+                // One that isn't a usable path stays, to be reported.
+                let path = normalize_included_path(path).unwrap_or_else(|_| path.clone());
+                if !include_files.iter().any(|file| file.path == path) {
+                    include_files.push(IncludedFileRef {
+                        path,
+                        agent: canonical.clone(),
+                    });
+                }
             }
         }
 
@@ -2341,7 +2463,7 @@ impl BrukCatalog {
             .map(|a| a.description.clone())
             .unwrap_or_default();
 
-        Ok(ResolvedAgent {
+        let resolved = ResolvedAgent {
             id: leaf.id.clone(),
             canonical_id: leaf.canonical_id(),
             name: leaf.name.clone(),
@@ -2359,10 +2481,27 @@ impl BrukCatalog {
             skills,
             subagents,
             include_repo_instructions: include_repo_instructions.unwrap_or(true),
+            include_files,
             mcp,
-            instructions: instruction_blocks.join("\n\n"),
+            instructions,
+            instruction_blocks,
             notices,
-        })
+        };
+        (resolved, broken)
+    }
+
+    /// The bases of `leaf`, root first, as far as they can be resolved.
+    pub fn agent_bases<'a>(
+        &'a self,
+        leaf: &'a AgentDef,
+    ) -> (Vec<&'a AgentDef>, Option<ExtendsError>) {
+        let mut chain = Vec::new();
+        let broken = self
+            .collect_agent_chain(leaf, &mut BTreeSet::new(), &mut chain)
+            .err();
+        chain.remove(0);
+        chain.reverse();
+        (chain, broken)
     }
 
     fn collect_agent_chain<'a>(
@@ -2370,18 +2509,18 @@ impl BrukCatalog {
         current: &'a AgentDef,
         visited: &mut BTreeSet<String>,
         chain: &mut Vec<&'a AgentDef>,
-    ) -> Result<(), CatalogError> {
+    ) -> Result<(), ExtendsError> {
         let canonical = current.canonical_id();
         if !visited.insert(canonical.clone()) {
             let mut cycle_nodes: Vec<String> = chain.iter().map(|a| a.canonical_id()).collect();
             cycle_nodes.push(canonical);
-            return Err(CatalogError::AgentExtendsCycle(cycle_nodes.join(" -> ")));
+            return Err(ExtendsError::Cycle(cycle_nodes.join(" -> ")));
         }
         chain.push(current);
 
         if let Some(base_ref) = current.extends.as_deref() {
             let base = self.resolve_agent_base(current, base_ref).ok_or_else(|| {
-                CatalogError::AgentExtendsNotFound {
+                ExtendsError::NotFound {
                     agent: canonical.clone(),
                     base: base_ref.to_owned(),
                 }
@@ -2419,6 +2558,13 @@ impl BrukCatalog {
             }
         }
         None
+    }
+
+    /// The agent with `agent`'s id that would be used if `agent` weren't there.
+    pub fn shadowed_agent(&self, agent: &AgentDef) -> Option<&AgentDef> {
+        self.lower_namespaces_for(&agent.origin)
+            .into_iter()
+            .find_map(|ns| self.agents_by_canonical.get(&format!("{ns}/{}", agent.id)))
     }
 
     /// The namespaces below `origin`'s layer, nearest first: where an unqualified `extends` of
@@ -2555,6 +2701,15 @@ impl BrukCatalog {
                         }
                     }
                     for problem in
+                        assemble(self, Some(&resolved), &[], &self.included_files).problems
+                    {
+                        diagnostics.push(CatalogDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            subject: agent.canonical_id(),
+                            message: problem.to_string(),
+                        });
+                    }
+                    for problem in
                         self.subagent_problems(&resolved, resolved.provider.as_ref(), &models)
                     {
                         diagnostics.push(CatalogDiagnostic {
@@ -2625,29 +2780,6 @@ impl BrukCatalog {
             file_path.display()
         );
         Ok(true)
-    }
-
-    /// Writes an agent Markdown file into `<project_root>/.agents/bruk/agents/<id>.md`.
-    pub fn save_project_agent(
-        project_root: impl AsRef<Path>,
-        agent: &AgentDef,
-    ) -> Result<PathBuf, CatalogError> {
-        validate_identifier(&agent.id)?;
-        let dir = project_root
-            .as_ref()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_AGENTS_SUBDIR);
-        fs::create_dir_all(&dir).map_err(|source| CatalogError::WriteFile {
-            path: dir.clone(),
-            source,
-        })?;
-        let file_path = dir.join(format!("{}.md", agent.id));
-        let markdown = agent.to_markdown()?;
-        fs::write(&file_path, markdown).map_err(|source| CatalogError::WriteFile {
-            path: file_path.clone(),
-            source,
-        })?;
-        Ok(file_path)
     }
 }
 
@@ -3884,7 +4016,7 @@ states:
         // Cycle is detected.
         assert!(matches!(
             catalog.resolve_agent("loop-a"),
-            Err(CatalogError::AgentExtendsCycle(_))
+            Err(CatalogError::Extends(ExtendsError::Cycle(_)))
         ));
     }
 

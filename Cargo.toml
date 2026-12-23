@@ -9,6 +9,7 @@ members = [
     "crates/factory-verify",
     "crates/factory-mcp",
     "crates/factory-manual",
+    "crates/factory-tokens",
     "crates/factory-flags",
     "crates/factory-module-api",
     "crates/factory-module-protocol",
@@ -89,6 +90,7 @@ factory-runner-api = { path = "crates/factory-runner-api" }
 factory-secrets = { path = "crates/factory-secrets" }
 factory-storage = { path = "crates/factory-storage" }
 factory-store = { path = "crates/factory-store" }
+factory-tokens = { path = "crates/factory-tokens" }
 factory-types = { path = "crates/factory-types" }
 factory-test-support = { path = "crates/factory-test-support" }
 factory-test-peer = { path = "crates/factory-test-peer" }
@@ -130,6 +132,8 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = "1.2.3"
 thiserror = "2"
+tiktoken-rs = "0.12.1"
+unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1.8"
 xmachines-runtime = "=8.0.1"

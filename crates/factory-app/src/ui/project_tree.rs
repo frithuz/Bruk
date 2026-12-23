@@ -58,6 +58,7 @@ fn projects_and_statuses() -> Projects {
                 project = project.child(TreeItem::new(key, wf.name.clone()));
             }
             project = project
+                .child(TreeItem::new(format!("{id}/agents"), "Agents"))
                 .child(TreeItem::new(format!("{id}/chats"), "Chats"))
                 .child(TreeItem::new(format!("{id}/history"), "Run history"));
         }
@@ -73,6 +74,7 @@ fn page() -> Option<SharedString> {
             ActiveView::Workspace => format!("{id}/workspace"),
             ActiveView::WorkQueue => format!("{id}/queue"),
             ActiveView::Workflows => format!("{id}/workflows"),
+            ActiveView::Agents | ActiveView::AgentEditor => format!("{id}/agents"),
             ActiveView::WorkflowRun => {
                 format!("{id}/workflow/{}", store::active_workflow_run_key().1)
             }
@@ -101,6 +103,7 @@ fn open(key: &str) {
         "" | "workspace" => store::select_project(id),
         "queue" => store::open_work_queue_for_project(id),
         "workflows" => store::open_workflows_for_project(id),
+        "agents" => store::agent_editor::open_agents_for_project(id),
         "chats" => store::open_chats_for_project(id),
         "history" => store::open_run_history_for_project(id),
         _ => {
@@ -226,6 +229,7 @@ fn destination_row(
         "workspace" => ("workspace", icons::dashboard(icon_color)),
         "queue" => ("work-queue", icons::work_queue(icon_color)),
         "workflows" => ("workflows", icons::workflow_branch(14.0, icon_color)),
+        "agents" => ("agents", icons::user_agent(icon_color)),
         "chats" => ("chats", icons::chat_bubbles(14.0, icon_color)),
         "history" => ("run-history", icons::clock_progress(12.5, icon_color)),
         _ => unreachable!("unknown project destination {path}"),
@@ -260,7 +264,7 @@ fn destination_row(
                         .text_color(move || ink(active, palette::text_primary())),
                 ),
         );
-    if path != "workspace" {
+    if !matches!(path, "workspace" | "agents") {
         row = row.child(badges(id, path, active, &test_id));
     }
     link.test_id(&test_id)

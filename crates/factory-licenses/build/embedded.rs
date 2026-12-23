@@ -1,6 +1,6 @@
 //! What crates on the list embed from elsewhere under licenses of its own, for as long as they're
 //! on it (BRUK-71): the syntax definitions and themes of two-face, which nsh-base highlights code
-//! with.
+//! with, and OpenAI's encoder and vocabularies in tiktoken-rs, which token estimates are made with.
 
 use std::{fs, io::Read, path::Path};
 
@@ -14,6 +14,10 @@ pub struct Embedded {
     pub notices: Vec<Notice>,
 }
 
+/// tiktoken's own license, from https://github.com/openai/tiktoken. tiktoken-rs has a copy of its
+/// encoder and of its vocabularies, and ships no license file.
+const TIKTOKEN: &str = include_str!("tiktoken-LICENSE.txt");
+
 /// The works the crates on the list embed, given by name, version and package folder; and, for
 /// each crate whose works' licenses couldn't be read, why.
 pub fn read<'a>(
@@ -22,6 +26,21 @@ pub fn read<'a>(
     let mut embedded = Vec::new();
     let mut problems = Vec::new();
     for (name, version, dir) in crates {
+        if name == "tiktoken-rs" {
+            let mut notices = Vec::new();
+            add_notice(&mut notices, "tiktoken".to_owned(), TIKTOKEN);
+            embedded.push(Embedded {
+                title: "Token encoder and vocabularies",
+                by: (name.to_owned(), version.to_owned()),
+                about: format!(
+                    "{name} {version} embeds the encoder and the vocabularies of OpenAI's tiktoken \
+                     (https://github.com/openai/tiktoken), which Bruk estimates token counts with. \
+                     They're used under the license that follows."
+                ),
+                notices,
+            });
+            continue;
+        }
         if name != "two-face" {
             continue;
         }

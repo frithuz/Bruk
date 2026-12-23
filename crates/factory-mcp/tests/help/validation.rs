@@ -92,6 +92,15 @@ fn validate_agent() {
             .contains("tools.other")
     );
     assert!(!rows(&check("---\nextends: project/base\n---", None)["warnings"]).is_empty());
+    assert!(
+        check("---\ninclude_files: [PRIVATE.md]\n---", None)["warnings"]
+            .to_string()
+            .contains("read from the project")
+    );
+    assert_eq!(
+        check("---\ninclude_files: [../a.md]\n---", None)["valid"],
+        false
+    );
     assert_eq!(check("PRIVATE", Some("../a"))["valid"], false);
 }
 

@@ -13,7 +13,7 @@ pub(crate) use factory_ui_ops::{
 pub(crate) use factory_ui_preferences::preferences;
 pub(crate) use factory_ui_projects::{project_settings, work_queue};
 pub(crate) use factory_ui_workflows::{
-    chart_editor as workflow_editor, runs, workflow_run, workflows,
+    agent_editor, agents, chart_editor as workflow_editor, runs, workflow_run, workflows,
 };
 
 use factory_config::PreferencesTab;
@@ -196,6 +196,10 @@ fn top_header_bar() -> impl IntoElement {
                             workflows::workflows_header_controls,
                         ))
                         .child(when(
+                            || store::active_view() == ActiveView::Agents,
+                            agents::agents_header_controls,
+                        ))
+                        .child(when(
                             || store::active_view() == ActiveView::WorkflowRun,
                             workflow_run_header_controls,
                         ))
@@ -218,6 +222,16 @@ fn header_title_block() -> impl IntoElement {
                 ActiveView::Machines => "Machines".to_owned(),
                 ActiveView::WorkQueue => "Work queue".to_owned(),
                 ActiveView::Workflows => "Workflows".to_owned(),
+                ActiveView::Agents => "Agents".to_owned(),
+                ActiveView::AgentEditor => {
+                    store::agent_editor::with_agent_editor(|open| {
+                        match open.draft.agent.name.trim() {
+                            "" => "New agent".to_owned(),
+                            name => name.to_owned(),
+                        }
+                    })
+                    .unwrap_or_else(|| "Agent".to_owned())
+                }
                 ActiveView::WorkflowEditor => store::chart_editor::active()
                     .map(|s| s.editor.document().metadata().name.clone())
                     .unwrap_or_default(),
@@ -279,6 +293,27 @@ fn header_title_block() -> impl IntoElement {
                         "No project selected".to_owned()
                     } else {
                         overview.header_subtitle()
+                    }
+                }
+                ActiveView::Agents => {
+                    let list = store::agent_editor::agent_list();
+                    if list.project.is_empty() {
+                        "No project selected".to_owned()
+                    } else {
+                        format!("{} · {} agents", list.project, list.agents.len())
+                    }
+                }
+                ActiveView::AgentEditor => {
+                    let project = store::selected_project()
+                        .map(|p| p.name)
+                        .unwrap_or_default();
+                    let path = store::agent_editor::with_agent_editor(|open| {
+                        (!open.draft.agent.id.is_empty()).then(|| open.draft.shown_path())
+                    })
+                    .flatten();
+                    match path {
+                        Some(path) => format!("{project} › Agents · {path}"),
+                        None => format!("{project} › Agents"),
                     }
                 }
                 ActiveView::WorkflowEditor => {
@@ -1004,6 +1039,14 @@ fn content_pane() -> impl IntoElement {
                 .child(when(
                     || store::active_view() == ActiveView::Workflows,
                     workflows::workflows_view,
+                ))
+                .child(when(
+                    || store::active_view() == ActiveView::Agents,
+                    agents::agents_view,
+                ))
+                .child(when(
+                    || store::active_view() == ActiveView::AgentEditor,
+                    agent_editor::agent_editor_view,
                 ))
                 .child(when(
                     || store::active_view() == ActiveView::WorkflowEditor,

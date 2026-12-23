@@ -392,7 +392,7 @@ pub fn integer_setting(
 
 /// The editable combobox keeps the keyboard focus on the input as the
 /// selection moves. Use the same focus ring, popup and list in each form.
-pub(crate) fn combobox(label: impl Into<String>) -> nsh_base::ComboboxElement {
+pub fn combobox(label: impl Into<String>) -> nsh_base::ComboboxElement {
     nsh_base::combobox()
         .accessibility_label(label.into())
         .focus_within(focus_ring)
@@ -418,7 +418,7 @@ pub(crate) fn combobox(label: impl Into<String>) -> nsh_base::ComboboxElement {
 
 /// Trim a pasted query before NSH applies its title filter. Preserve the
 /// space at the end of a word while someone types the next one.
-pub(crate) fn picker_query<'a>(previous: &str, typed: &'a str) -> &'a str {
+pub fn picker_query<'a>(previous: &str, typed: &'a str) -> &'a str {
     if typed.strip_prefix(previous) == Some(" ") {
         typed.trim_start()
     } else {

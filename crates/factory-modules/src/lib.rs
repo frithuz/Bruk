@@ -173,7 +173,8 @@ pub use subagents::{
 };
 pub use views::{ModuleViews, ViewRefreshSink};
 pub use workspace::{
-    ReadOnlyCheck, WorkspaceSnapshot, check_read_only, snapshot as workspace_snapshot,
+    ReadOnlyCheck, WorkspaceSnapshot, check_read_only, repository_skills,
+    snapshot as workspace_snapshot,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -1,7 +1,7 @@
 //! The chat composer: the agent, model, effort, sandbox and workspace the next new chat uses.
 
 use factory_chat::ChatWorkspace;
-use factory_config::ProjectSettings;
+use factory_config::{AgentAccount, ProjectSettings};
 use factory_module_api::settings::SelectChoice;
 use factory_types::{AgentProviderId, ProjectSandboxMode, ProviderLabel};
 use factory_workflows::BrukCatalog;
@@ -221,15 +221,9 @@ impl Chats {
         core: &Core,
         settings: &ProjectSettingsState,
     ) -> Vec<(String, String)> {
-        let Some(account) = self.new_account(core, settings) else {
-            return Vec::new();
-        };
-        account
-            .available_efforts
-            .iter()
-            .filter(|level| level.value != AGENT_DEFAULT_EFFORT)
-            .map(|level| (level.value.clone(), effort_name(level)))
-            .collect()
+        self.new_account(core, settings)
+            .map(effort_choices)
+            .unwrap_or_default()
     }
 }
 
@@ -486,24 +480,53 @@ pub fn chat_model_options() -> Vec<(String, String)> {
             project_settings().with(|settings| {
                 chats
                     .new_account(core, settings)
-                    .map(|account| {
-                        account
-                            .available_models
-                            .iter()
-                            .cloned()
-                            .map(|m| {
-                                let name = if m.display_name.trim().is_empty() {
-                                    m.value.clone()
-                                } else {
-                                    m.display_name.clone()
-                                };
-                                (m.value, name)
-                            })
-                            .collect()
-                    })
+                    .map(model_choices)
                     .unwrap_or_default()
             })
         })
+    })
+}
+
+fn model_choices(account: &AgentAccount) -> Vec<(String, String)> {
+    account
+        .available_models
+        .iter()
+        .map(|model| {
+            let name = match model.display_name.trim() {
+                "" => model.value.clone(),
+                _ => model.display_name.clone(),
+            };
+            (model.value.clone(), name)
+        })
+        .collect()
+}
+
+fn effort_choices(account: &AgentAccount) -> Vec<(String, String)> {
+    account
+        .available_efforts
+        .iter()
+        .filter(|level| level.value != AGENT_DEFAULT_EFFORT)
+        .map(|level| (level.value.clone(), effort_name(level)))
+        .collect()
+}
+
+/// The models `provider` listed at its last check, as `(value, name)`. None before it's set up.
+pub fn provider_model_options(provider: &AgentProviderId) -> Vec<(String, String)> {
+    core().with(|core| {
+        core.preferences
+            .agent_account_for(provider)
+            .map(model_choices)
+            .unwrap_or_default()
+    })
+}
+
+/// The effort levels `provider` listed at its last check, as `(value, name)` in its order.
+pub fn provider_effort_options(provider: &AgentProviderId) -> Vec<(String, String)> {
+    core().with(|core| {
+        core.preferences
+            .agent_account_for(provider)
+            .map(effort_choices)
+            .unwrap_or_default()
     })
 }
 

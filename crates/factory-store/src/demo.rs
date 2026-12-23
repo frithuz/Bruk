@@ -175,6 +175,7 @@ pub fn set_demo_mode(enabled: bool) {
             | ActiveView::RegisterProject => prev_active_view,
             ActiveView::WorkQueue
             | ActiveView::Workflows
+            | ActiveView::Agents
             | ActiveView::ProjectSettings
             | ActiveView::Workspace
             | ActiveView::RunHistory

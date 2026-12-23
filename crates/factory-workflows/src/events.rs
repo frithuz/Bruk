@@ -54,7 +54,16 @@ pub fn agent_sha256(catalog: &BrukCatalog, agent: &ResolvedAgent) -> Option<Stri
     if lineage.is_empty() {
         return None;
     }
-    digest(&lineage)
+    // Without files this is what it was before agents could include any.
+    if agent.include_files.is_empty() {
+        return digest(&lineage);
+    }
+    let files = agent
+        .include_files
+        .iter()
+        .map(|file| catalog.included_files.text(&file.path).ok())
+        .collect::<Option<Vec<_>>>()?;
+    digest(&(lineage, files))
 }
 
 pub fn skill_sha256(skill: &SkillDef) -> Option<String> {
