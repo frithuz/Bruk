@@ -6,7 +6,7 @@ model: opus
 reasoning_effort: medium
 # Bruk refuses shell requests in read_only. Limit review to the exact Git reads below.
 sandbox: workspace_write
-include_repo_instructions: false
+include_repo_instructions: true
 mcp: [planner]
 tools:
   allow:

@@ -1,6 +1,6 @@
 //! Exercise Bruk's own project workflow without running agents or publishing.
 use factory_module_api::agent::{ToolCheck, ToolPolicy};
-use factory_types::ProjectSandboxMode;
+use factory_types::{AgentProviderId, ProjectSandboxMode};
 use factory_workflows::{
     definitions::BrukCatalog,
     machine::{Event, Machine, Run},
@@ -394,6 +394,21 @@ fn repeated_failure_or_incomplete_verification_stops_before_publication() {
                 .contains("pnpm lint\nlint still failing")
         );
     }
+}
+
+#[test]
+fn pull_request_agent_uses_claude_with_repository_instructions() {
+    let mut run = refactored(REFACTORED);
+    suite(&mut run, "test_refactor", 0);
+    let work = &run.pending()[0];
+    assert_eq!(work.invoke_id, "pull_request");
+    assert_eq!(work.src, "bruk.agent");
+    let agent = project()
+        .resolve_agent(work.input["agent"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(agent.canonical_id, "project/pull-request");
+    assert_eq!(agent.provider, Some(AgentProviderId::from_static("claude")));
+    assert!(agent.include_repo_instructions);
 }
 
 #[test]
