@@ -659,6 +659,11 @@ impl Default for WorkflowRunViewData {
     }
 }
 
+/// The run summary while a run goes on `branch` with nothing else to say.
+pub fn running_summary(branch: &str) -> String {
+    format!("Running on {branch}")
+}
+
 /// A failed step's diagnostic belongs to its transcript, outside the run summary.
 pub fn step_failure_summary(workflow: &str, index: usize) -> String {
     format!("Failed '{workflow}' at step {}", index + 1)
@@ -1253,60 +1258,14 @@ impl WorkflowRunViewData {
         }
     }
 
-    /// Pill text shown beside `Run #42`.
+    /// Pill text shown beside `Run #42`: the run's status, or what its chart waits for while it has
+    /// no runnable work. It never says how far the run got: a run at its last step can still have
+    /// work to do (BRUK-918).
     pub fn status_pill_label(&self) -> String {
-        let step_num = (self.active_step_index + 1).min(self.steps.len());
-        let total = self.steps.len();
-        match self.execution_state {
-            // When the chart has no runnable work.
-            RunExecutionState::Running => match &self.machine_wait {
-                Some(waiting) => waiting.clone(),
-                // Several steps at once, in parallel blocks' lanes (BRUK-175).
-                None if self.running_steps() > 1 => {
-                    format!("Running · {} steps", self.running_steps())
-                }
-                None => format!("Running · step {step_num} of {total}"),
-            },
-            RunExecutionState::Paused
-            | RunExecutionState::Pausing
-            | RunExecutionState::Resuming
-            | RunExecutionState::WaitingForSetup => self.status_label(),
-            RunExecutionState::NeedsApproval => {
-                format!("Needs approval · step {step_num} of {total}")
-            }
-            RunExecutionState::Succeeded => format!("Succeeded · {total} of {total}"),
-            RunExecutionState::Failed => format!("Failed · step {step_num} of {total}"),
-            RunExecutionState::Stopped => format!("Stopped · step {step_num} of {total}"),
-            // Held at a read-only step that moved its checkout (BRUK-131), rather than before one.
-            RunExecutionState::Frozen
-                if self
-                    .steps
-                    .get(self.active_step_index)
-                    .is_some_and(|step| step.status == RunStepStatus::Failed) =>
-            {
-                format!("Frozen · step {step_num} of {total}")
-            }
-            RunExecutionState::Frozen => format!("Frozen · before step {step_num} of {total}"),
-            // Held at a step that found its agent signed out (BRUK-117), rather than before one.
-            RunExecutionState::NeedsSignIn
-                if self
-                    .steps
-                    .get(self.active_step_index)
-                    .is_some_and(|step| step.status == RunStepStatus::NeedsSignIn) =>
-            {
-                format!("Needs sign-in · step {step_num} of {total}")
-            }
-            RunExecutionState::NeedsSignIn => {
-                format!("Needs sign-in · before step {step_num} of {total}")
-            }
-            RunExecutionState::TimedOut => format!("Timed out · step {step_num} of {total}"),
-            RunExecutionState::SettingsChanged => {
-                format!("Agent settings changed · before step {step_num} of {total}")
-            }
-            RunExecutionState::Interrupted => "Interrupted · awaiting recovery".to_owned(),
-            RunExecutionState::MergeConflict => {
-                format!("Merge conflict · step {step_num} of {total}")
-            }
+        match (self.execution_state, &self.machine_wait) {
+            (RunExecutionState::Running, Some(waiting)) => waiting.clone(),
+            (RunExecutionState::Interrupted, _) => "Interrupted · awaiting recovery".to_owned(),
+            _ => self.status_label(),
         }
     }
 
@@ -1582,6 +1541,7 @@ mod tests {
         run.steps[0].status = RunStepStatus::Done;
         run.settle_status();
         assert_eq!(run.status_label(), "Running");
+        assert_eq!(run.status_pill_label(), "Running");
         run.steps[1].status = RunStepStatus::Done;
         run.settle_status();
         assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
@@ -1592,6 +1552,25 @@ mod tests {
         run.steps[2].status = RunStepStatus::Done;
         run.settle_status();
         assert_eq!(run.status_pill_label(), "Waiting for answers");
+    }
+
+    /// A run at its last step can have work left, so its pill says only that it runs, or what it
+    /// waits for (BRUK-918).
+    #[test]
+    fn a_runs_pill_never_counts_its_steps() {
+        let mut run = WorkflowRunViewData::empty("api", "Release");
+        run.execution_state = RunExecutionState::Running;
+        run.steps = vec![RunStepDetail::default(); 38];
+        run.active_step_index = 37;
+        run.steps[37].status = RunStepStatus::Running;
+        assert_eq!(run.status_pill_label(), "Running");
+
+        run.machine_wait = Some("Waiting 30 s".to_owned());
+        assert_eq!(run.status_pill_label(), "Waiting 30 s");
+        run.execution_state = RunExecutionState::Failed;
+        assert_eq!(run.status_pill_label(), "Failed");
+        run.execution_state = RunExecutionState::Interrupted;
+        assert_eq!(run.status_pill_label(), "Interrupted · awaiting recovery");
     }
 
     /// A step's subagent runs, with their own entries, are saved with its transcript and read back
@@ -1655,7 +1634,7 @@ mod tests {
         let mut run = WorkflowRunViewData::sample_release_prep();
         run.execution_state = RunExecutionState::Frozen;
         run.active_step_index = 2;
-        assert_eq!(run.status_pill_label(), "Frozen · before step 3 of 5");
+        assert_eq!(run.status_pill_label(), "Frozen");
         assert!(run.execution_state.is_held());
         assert!(!run.execution_state.is_terminal());
         assert_eq!(
@@ -1673,10 +1652,7 @@ mod tests {
 
         run.execution_state = RunExecutionState::NeedsSignIn;
         run.branch_name.clear();
-        assert_eq!(
-            run.status_pill_label(),
-            "Needs sign-in · before step 3 of 5"
-        );
+        assert_eq!(run.status_pill_label(), "Needs sign-in");
         assert_eq!(
             run.footer_summary(),
             "Run #42 needs sign-in before it started"
@@ -1687,7 +1663,7 @@ mod tests {
         run.execution_state = RunExecutionState::TimedOut;
         run.branch_name = "agent/fix".to_owned();
         assert!(run.execution_state.is_held());
-        assert_eq!(run.status_pill_label(), "Timed out · step 3 of 5");
+        assert_eq!(run.status_pill_label(), "Timed out");
         assert_eq!(
             run.footer_summary(),
             format!(
@@ -1702,19 +1678,16 @@ mod tests {
         assert_eq!(RunStepStatus::TimedOut.label(), "Timed out");
         assert_eq!(RunStepStatus::NeedsSignIn.label(), "Needs sign-in");
 
-        // Frozen at a read-only step that moved its checkout (BRUK-131): at it, not before it.
+        // Frozen at a read-only step that moved its checkout (BRUK-131).
         run.execution_state = RunExecutionState::Frozen;
         run.steps[run.active_step_index].status = RunStepStatus::Failed;
-        assert_eq!(run.status_pill_label(), "Frozen · step 3 of 5");
+        assert_eq!(run.status_pill_label(), "Frozen");
 
         // Held before its next agent step for a change to the agents' settings (BRUK-154).
         run.execution_state = RunExecutionState::SettingsChanged;
         run.steps[run.active_step_index].status = RunStepStatus::Queued;
         assert!(run.execution_state.is_held());
-        assert_eq!(
-            run.status_pill_label(),
-            "Agent settings changed · before step 3 of 5"
-        );
+        assert_eq!(run.status_pill_label(), "Agent settings changed");
         assert_eq!(
             run.footer_summary(),
             format!(
@@ -1730,7 +1703,7 @@ mod tests {
         // Held at a parallel block's join for a merge conflict (BRUK-176).
         run.execution_state = RunExecutionState::MergeConflict;
         assert!(run.execution_state.is_held());
-        assert_eq!(run.status_pill_label(), "Merge conflict · step 3 of 5");
+        assert_eq!(run.status_pill_label(), "Merge conflict");
         assert_eq!(
             run.footer_summary(),
             format!(
@@ -1774,7 +1747,7 @@ mod tests {
         assert_eq!(run.project_name, "api-gateway");
         assert_eq!(run.workflow_name, "Release prep");
         assert_eq!(run.run_number, 42);
-        assert_eq!(run.status_pill_label(), "Running · step 3 of 5");
+        assert_eq!(run.status_pill_label(), "Running");
         assert_eq!(run.steps.len(), 5);
         assert_eq!(run.diffs.len(), 3);
         assert_eq!(run.steps[0].title, "Gather changes");
@@ -1992,7 +1965,7 @@ mod tests {
 
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
-        assert_eq!(run.status_pill_label(), "Stopped · step 3 of 5");
+        assert_eq!(run.status_pill_label(), "Stopped");
         assert_eq!(
             run.steer_step(2, "more work"),
             Err(WorkflowRunError::RunAlreadyTerminal)
@@ -2046,7 +2019,7 @@ mod tests {
         let mut run = WorkflowRunViewData::sample_release_prep();
         assert!(run.approve_review_gate());
         assert_eq!(run.execution_state, RunExecutionState::Succeeded);
-        assert_eq!(run.status_pill_label(), "Succeeded · 5 of 5");
+        assert_eq!(run.status_pill_label(), "Succeeded");
         assert!(
             run.steps
                 .iter()

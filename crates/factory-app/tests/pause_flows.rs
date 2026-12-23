@@ -18,13 +18,18 @@ fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
 
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
-    assert!(app.screen().shows("Running · step 3 of 5"));
+    assert!(
+        app.screen()
+            .matches("id:wf-run-state-pill >> text:Running")
+            .unwrap()
+    );
 
     // The header's Pause and Resume.
     app.press("id:wf-header-pause").unwrap();
     app.wait_for("Paused").unwrap();
     app.press("id:wf-header-pause").unwrap();
-    app.wait_for("Running · step 3 of 5").unwrap();
+    app.wait_for("id:wf-run-state-pill >> text:Running")
+        .unwrap();
 
     // Run › Pause (⌘.).
     app.press_key("mod+.").unwrap();
@@ -34,7 +39,8 @@ fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
     app.press("id:wf-header-search").unwrap();
     app.wait_for("Resume Run").unwrap();
     app.press("id:command-palette >> Resume Run").unwrap();
-    app.wait_for("Running · step 3 of 5").unwrap();
+    app.wait_for("id:wf-run-state-pill >> text:Running")
+        .unwrap();
 }
 
 #[test]

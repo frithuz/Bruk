@@ -13,11 +13,13 @@ Administrators can also [enroll repositories](audit-delivery.md#enroll-repositor
 ## Inspect and export a run
 
 Open **Project Settings** → **General** → **Audit evidence** to see the
-current repository settings. Select a run in the Workspace inspector or
-open it from Run history. **Audit evidence** shows the run ID, local
-record count, state, settings and known gaps separately from the workflow
-result. **Refresh** reads current status. It never starts a workflow or
-resends a batch. Delivery health updates while the run is on screen.
+current repository settings. Select a run in the Workspace inspector, or
+open it from Run history and scroll to the end of the right sidebar
+(**View › Show Inspector**, ⌥⌘I, if it's hidden). **Audit evidence** shows the run ID,
+local record count, state, settings and known gaps separately from the
+workflow result. **Refresh** reads current status. It never starts a
+workflow or resends a batch. Delivery health updates while the run is on
+screen.
 
 Choose **Export Audit Evidence…**. Review the JSON preview and page
 through long records with **Next** and **Previous**. **Save JSON…**

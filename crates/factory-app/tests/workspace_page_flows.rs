@@ -919,15 +919,24 @@ fn demo_review_and_history_open_the_same_run_and_preserve_the_real_profile() {
     }
     app.press("id:inbox-open-run").unwrap();
     app.wait_for("api-gateway · Run #41").unwrap();
-    assert!(app.screen().shows("Needs approval · step 4 of 5"));
-    assert!(app.screen().shows(&format!(
-        "Issue #318 · Retry transient 503 responses from the auth service · Branch {branch}"
-    )));
     assert!(
         app.screen()
-            .matches(&format!("id:wf-inspector-panel >> text:{branch}"))
+            .matches("id:wf-run-state-pill >> text:Needs approval")
             .unwrap()
     );
+    for detail in [
+        "Issue",
+        "#318",
+        branch,
+        "Retry transient 503 responses from the auth service",
+    ] {
+        assert!(
+            app.screen()
+                .matches(&format!("id:wf-run-details >> text:{detail}"))
+                .unwrap(),
+            "{detail}"
+        );
+    }
     assert!(app.screen().shows(tests));
     assert!(app.screen().shows(effect));
     assert!(!app.screen().shows("release/2.8"));
@@ -966,7 +975,8 @@ fn demo_review_and_history_open_the_same_run_and_preserve_the_real_profile() {
     app.press("id:runs-row-41").unwrap();
     app.wait_for("api-gateway · Run #41").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
-    app.wait_for("Succeeded · 5 of 5").unwrap();
+    app.wait_for("id:wf-run-state-pill >> text:Succeeded")
+        .unwrap();
     assert!(
         app.screen()
             .shows(&format!("Opened a pull request from {branch} into main."))
@@ -984,7 +994,11 @@ fn demo_review_and_history_open_the_same_run_and_preserve_the_real_profile() {
     app.press("id:inbox-answered-row-req-71d0").unwrap();
     app.press("id:inbox-open-run").unwrap();
     app.wait_for("api-gateway · Run #41").unwrap();
-    assert!(app.screen().shows("Succeeded · 5 of 5"));
+    assert!(
+        app.screen()
+            .matches("id:wf-run-state-pill >> text:Succeeded")
+            .unwrap()
+    );
 
     app.send_host_event("toggle-demo", true.into()).unwrap();
     app.wait_for("payments").unwrap();

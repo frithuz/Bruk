@@ -567,29 +567,39 @@ fn recovery_actions_remain_in_reach_with_many_pending_gates() {
     );
 }
 
-/// The recovery banner and the audit row stay fixed above both panels of the run page's split
-/// while the divider between the diagram and the tabs moves (BRUK-915).
+/// The recovery banner stays fixed above both panels of the run page's split while the divider
+/// between the diagram and the tabs moves (BRUK-915), and the run's audit evidence stays beside
+/// them, in the sidebar (BRUK-918).
 #[test]
-fn the_recovery_banner_and_audit_row_stay_above_the_run_split_as_its_divider_moves() {
+fn the_recovery_banner_stays_above_the_run_split_and_the_audit_evidence_beside_it() {
     let temp = TempDir::new().unwrap();
     run_child(temp.path(), "gate");
     let mut app = open_interrupted(&temp.path().join("bruk.db"));
     let upper = "id:wf-run-diagram-panel";
     let lower = "id:wf-run-detail-panel";
-    let above = ["id:wf-recovery-banner", "id:audit-panel"];
+    let banner = "id:wf-recovery-banner";
+    let audit = "id:wf-inspector-panel >> id:audit-panel";
     app.wait_for("id:audit-panel >> text:/Local only/").unwrap();
     app.wait_for(upper).unwrap();
     app.wait_until_idle().unwrap();
     let layout = Layout::of(app.screen());
     let start = layout.edges(upper);
-    let fixed: Vec<Edges> = above.iter().map(|view| layout.edges(view)).collect();
-    for (view, at) in above.iter().zip(&fixed) {
-        assert!(
-            at.bottom <= start.top,
-            "{view} {at:?} should sit above the diagram's panel {start:?}"
-        );
-    }
+    let fixed = [banner, audit].map(|view| layout.edges(view));
+    let [above, beside] = &fixed;
+    assert!(
+        above.bottom <= start.top,
+        "{banner} {above:?} should sit above the diagram's panel {start:?}"
+    );
+    assert!(
+        beside.left >= start.right,
+        "{audit} {beside:?} should sit beside the diagram's panel {start:?}"
+    );
     assert!(start.bottom <= layout.edges(lower).top);
+    // Its record count, settings and delivery status, and its actions, fit the sidebar.
+    layout.assert_within_sides(audit, "id:wf-inspector-panel");
+    for part in ["run", "local", "delivery", "refresh", "export"] {
+        layout.assert_within_sides(&format!("id:audit-{part}"), audit);
+    }
 
     let stays_fixed = |app: &App, moved_by: f32| {
         let layout = Layout::of(app.screen());
@@ -598,10 +608,10 @@ fn the_recovery_banner_and_audit_row_stay_above_the_run_split_as_its_divider_mov
             (panel.height() - (start.height() + moved_by)).abs() < 0.5,
             "the diagram's panel {panel:?} should be {moved_by} points taller than {start:?}"
         );
-        for (view, at) in above.iter().zip(&fixed) {
+        for (view, at) in [banner, audit].iter().zip(&fixed) {
             assert_eq!(&layout.edges(view), at, "{view} moved with the divider");
-            assert!(layout.edges(view).bottom <= panel.top);
         }
+        assert!(layout.edges(banner).bottom <= panel.top);
     };
     app.tab_to("id:split-Run diagram divider");
     app.press_keys(&["down", "down"]).unwrap();

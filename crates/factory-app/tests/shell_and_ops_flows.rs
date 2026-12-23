@@ -1492,7 +1492,11 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     // Open the underlying run in the primary window, then return to Inbox via ⌘I.
     app.press("id:inbox-open-run").unwrap();
     app.wait_for("api-gateway · Run #41").unwrap();
-    assert!(app.screen().shows("Succeeded · 5 of 5"));
+    assert!(
+        app.screen()
+            .matches("id:wf-run-state-pill >> text:Succeeded")
+            .unwrap()
+    );
     app.press_key("mod+i").unwrap();
     app.wait_for("Blocking a run · oldest first").unwrap();
 }

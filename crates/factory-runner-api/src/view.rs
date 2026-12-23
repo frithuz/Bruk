@@ -6,7 +6,7 @@ use factory_workflows::{
     run_status::RunStatusEvent,
     workflow_run::{
         QuestionRound, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
-        StepOutputChip, StepProgressInfo, WorkflowRunViewData,
+        StepOutputChip, StepProgressInfo, WorkflowRunViewData, running_summary,
     },
 };
 
@@ -101,7 +101,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 .and_then(|n| n.to_str())
                 .unwrap_or("worktree")
                 .to_owned();
-            view.subtitle = format!("Running on {branch_name}");
+            view.subtitle = running_summary(branch_name);
             view.usage = RunUsage::default();
             view.steps = steps
                 .iter()

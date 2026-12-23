@@ -148,7 +148,9 @@ states:
             assert_eq!(checked.issued()[0].operation_id(), request);
             assert!(checked.issued()[0].uncertain());
             reopened.press("id:wf-recovery-stop").unwrap();
-            reopened.wait_for("Stopped · step 1 of 1").unwrap();
+            reopened
+                .wait_for("id:wf-run-state-pill >> text:Stopped")
+                .unwrap();
         }
         drop(reopened);
     }

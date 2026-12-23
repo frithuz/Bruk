@@ -152,7 +152,8 @@ them, for a run that ended), its issue and branch, why it's held and the approva
 From there:
 
 - **Open Run** opens it in its run view, whether it's still going, in the background, held or
-  saved.
+  saved. The run view's right sidebar shows the run's issue, branch and accounts, then the step
+  selected, then the run's [audit evidence](audit-evidence.md).
 - **Stop Run** stops one still going, or ends a held one where it stopped.
 - A held run offers **Resume** (**Retry Step** for one held at its step) and **Restart Fresh**, as
   its run view does. One held for a change to the agents' settings or a merge conflict offers

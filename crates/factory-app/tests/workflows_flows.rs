@@ -797,8 +797,16 @@ states:
             WorkKind::Issue => "agent/issue-12-run-1",
             WorkKind::PullRequest => "agent/pr-12-run-2",
         };
-        app.wait_for(&format!("{} · Running on {branch}", key.label()))
-            .unwrap();
+        let kind = match key.kind {
+            WorkKind::Issue => "Issue",
+            WorkKind::PullRequest => "Pull request",
+        };
+        for detail in [kind, "#12", branch] {
+            app.wait_for(&format!("id:wf-run-details >> text:{detail}"))
+                .unwrap();
+        }
+        // The branch's row says where it runs; nothing repeats it.
+        assert!(!app.screen().matches("id:wf-run-summary").unwrap());
         app.press("id:sidebar-inbox-btn").unwrap();
         app.wait_for(&format!(
             "app › {workflow} · {} › run #{number} · This Mac",
@@ -828,8 +836,13 @@ states:
     )
     .unwrap();
     app.press("id:runs-row-2").unwrap();
-    app.wait_for("Pull request #12 · Completed 'review' (1 step)")
+    app.wait_for("id:wf-run-details >> text:Completed 'review' (1 step)")
         .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:wf-run-details >> text:Pull request")
+            .unwrap()
+    );
 }
 
 #[test]
@@ -1102,7 +1115,11 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
 
     // Verify run header and all 5 step pipeline cards.
     assert!(app.screen().shows("Run #42"));
-    assert!(app.screen().shows("Running · step 3 of 5"));
+    assert!(
+        app.screen()
+            .matches("id:wf-run-state-pill >> text:Running")
+            .unwrap()
+    );
     assert!(app.screen().shows("1. Gather changes"));
     assert!(app.screen().shows("2. Draft changelog"));
     assert!(app.screen().shows("3. Fix until tests pass"));
@@ -1214,7 +1231,8 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
 
     // Stop the active run via the header controls.
     app.press("id:wf-header-stop").unwrap();
-    app.wait_for("Stopped · step 3 of 5").unwrap();
+    app.wait_for("id:wf-run-state-pill >> text:Stopped")
+        .unwrap();
 }
 
 /// A long input name or source, and a long output name, stay inside the Workflow Run step
@@ -1316,6 +1334,339 @@ fn long_input_and_output_names_stay_inside_the_step_inspector() {
         layout.edges(&source).right,
         layout.edges(&inside(&format!("text:{LONG_SOURCE}"))).right
     );
+}
+
+// ---- The run's details and actions in the sidebar (BRUK-918) ----------------------------------
+
+/// Whether `text` counts a run's steps, as "step 3 of 5" does.
+fn counts_steps(text: &str) -> bool {
+    text.to_lowercase().split("step ").skip(1).any(|rest| {
+        rest.trim_start_matches(|c: char| c.is_ascii_digit())
+            .starts_with(" of ")
+    })
+}
+
+/// Saves `view` as the finished run `id` of `project`'s Release workflow, on `work`.
+fn save_finished_run(
+    db: &factory_core::ProjectDatabase,
+    project: &factory_core::Project,
+    id: &str,
+    work: Option<factory_types::WorkKey>,
+    view: factory_core::WorkflowRunViewData,
+) {
+    db.save_workflow_run(&factory_core::PersistedWorkflowRun {
+        id: id.to_owned(),
+        project_id: project.id,
+        project_name: project.name.clone(),
+        workflow_id: "release".to_owned(),
+        workflow_name: "Release".to_owned(),
+        run_number: view.run_number,
+        status: view.execution_state,
+        provider: "Claude".to_owned(),
+        work_key: work,
+        branch_name: view.branch_name.clone(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 1_000,
+        summary: view.subtitle.clone(),
+        view,
+        started_at: 1_000,
+        finished_at: Some(1_001),
+    })
+    .unwrap();
+}
+
+/// The main pane keeps the run's number and status, with the run's content right below them. Its
+/// issue, branch, accounts and audit evidence are in the sidebar only, and long ones wrap inside
+/// it at its narrowest. No step counter shows in either.
+#[test]
+fn a_runs_details_and_audit_evidence_are_in_the_sidebar_and_fit_its_narrowest_width() {
+    use factory_types::{AgentProviderId, ProjectSourceId, WorkKey, WorkKind};
+    use factory_workflows::{
+        run_accounts::{AccountDispatch, RunAccount, RunAccounts},
+        run_hold::StepAgent,
+    };
+
+    const LONG_BRANCH: &str =
+        "agent/issue-916-move-every-detail-of-the-run-out-of-the-way-of-its-content-run-11";
+    const RUN_ID: &str = "run-489b3815-dfc7-4092-b117-e3607269d66e";
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    std::fs::create_dir_all(&payments).unwrap();
+    let work = WorkKey::new(ProjectSourceId::new("github"), WorkKind::Issue, 916);
+    let provider = AgentProviderId::from_static("claude");
+    let account = RunAccount {
+        id: "claude".to_owned(),
+        name: "The billing team's shared login for every production service".to_owned(),
+    };
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("payments", &payments, "main", "")
+            .unwrap();
+        let mut view = factory_core::WorkflowRunViewData::empty("payments", "Release");
+        view.run_number = 11;
+        view.execution_state = factory_core::RunExecutionState::Succeeded;
+        view.subtitle = "Completed 'Release' (1 step)".to_owned();
+        view.branch_name = LONG_BRANCH.to_owned();
+        view.accounts = Some(RunAccounts {
+            automatic: false,
+            default_provider: provider.clone(),
+            model_override: None,
+            agent_defaults: Default::default(),
+            agents: vec![StepAgent {
+                provider: provider.clone(),
+                model: None,
+            }],
+            original: [(provider.clone(), account.clone())].into(),
+            changes: Vec::new(),
+            dispatches: vec![AccountDispatch {
+                row: 0,
+                attempt: "1".to_owned(),
+                provider,
+                account,
+            }],
+        });
+        view.steps = vec![factory_core::RunStepDetail {
+            number: 1,
+            title: "Write notes".to_owned(),
+            status: factory_core::RunStepStatus::Done,
+            ..Default::default()
+        }];
+        save_finished_run(&db, &project, RUN_ID, Some(work), view);
+    }
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-11").unwrap();
+    app.press("id:runs-row-11").unwrap();
+    let sidebar = "id:wf-inspector-panel";
+    let details = |selector: &str| format!("{sidebar} >> id:wf-run-details >> {selector}");
+    let audit = |selector: &str| format!("{sidebar} >> id:audit-panel >> {selector}");
+    app.wait_for(&audit("text:No delivery history")).unwrap();
+    app.wait_until_idle().unwrap();
+
+    // The sidebar at its narrowest.
+    app.tab_to("id:split-Step inspector divider");
+    app.press_keys(&["right"; 12]).unwrap();
+    app.wait_until_idle().unwrap();
+    let layout = Layout::of(app.screen());
+    assert_points(layout.edges(sidebar).width(), 250.0, "the sidebar");
+
+    let branch = details(&text_reading(LONG_BRANCH));
+    let run_id = audit("id:audit-run");
+    for detail in [
+        &details("text:Issue"),
+        &details("text:#916"),
+        &details("text:Branch"),
+        &branch,
+        &details("id:wf-run-summary"),
+        &details("id:wf-run-accounts"),
+    ] {
+        layout.assert_within_sides(detail, "id:wf-run-details");
+    }
+    for part in [
+        &run_id,
+        &audit("id:audit-local"),
+        &audit("id:audit-delivery"),
+        &audit("id:audit-refresh"),
+        &audit("id:audit-export"),
+        &audit("id:audit-export >> text:Export Audit Evidence…"),
+    ] {
+        layout.assert_within_sides(part, "id:audit-panel");
+    }
+    for section in ["id:wf-run-details", "id:audit-panel"] {
+        layout.assert_within_sides(section, sidebar);
+    }
+    for wrapped in [&branch, &run_id] {
+        layout.assert_wraps(wrapped);
+    }
+    let accounts = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|text| text.starts_with("Configured · "))
+        .expect("the run's accounts show");
+    assert!(accounts.contains("\nUsed · Claude · The billing team"));
+
+    // The main pane has none of them, and its content starts under the number and status.
+    for moved in [
+        "id:wf-run-details",
+        "id:wf-run-accounts",
+        "id:audit-panel",
+        "text:/916/",
+    ] {
+        assert!(
+            !app.screen()
+                .matches(&format!("id:wf-run-canvas >> {moved}"))
+                .unwrap(),
+            "{moved} is in the main pane"
+        );
+    }
+    let (header, content) = (
+        layout.edges("id:wf-run-header"),
+        layout.edges(DIAGRAM_PANEL),
+    );
+    assert_points(
+        content.top - header.bottom,
+        14.0,
+        "the room under the header",
+    );
+    assert!(
+        app.screen()
+            .matches("id:wf-run-header >> id:wf-run-state-pill >> text:Succeeded")
+            .unwrap()
+    );
+    let counters: Vec<_> = app
+        .screen()
+        .texts()
+        .into_iter()
+        .filter(|text| counts_steps(text))
+        .collect();
+    assert!(counters.is_empty(), "{counters:?}");
+}
+
+/// A module that takes every trace and links to it.
+struct TraceViewer;
+
+const VIEWER: &str = "test.viewer";
+
+impl factory_module_api::Module for TraceViewer {
+    fn manifest(&self) -> factory_module_api::ModuleManifest {
+        use factory_module_api::{Capability, ModuleId, ModuleManifest, exporter::Contribution};
+        ModuleManifest::new(ModuleId::from_static(VIEWER), "Trace Viewer", "1")
+            .with_capability(Capability::network(["viewer.test"]))
+            .with_exporter(Contribution {
+                version: factory_modules::telemetry::SCHEMA_VERSION,
+                traces: true,
+                metrics: false,
+                links: true,
+            })
+    }
+
+    fn exporter(&self) -> Option<std::sync::Arc<dyn factory_module_api::exporter::Exporter>> {
+        Some(std::sync::Arc::new(Self))
+    }
+}
+
+impl factory_module_api::exporter::Exporter for TraceViewer {
+    fn destination(
+        &self,
+        _: &factory_module_api::ModuleContext,
+    ) -> Result<Option<factory_module_api::exporter::Destination>, factory_module_api::ModuleError>
+    {
+        Ok(Some(factory_module_api::exporter::Destination {
+            endpoint: "https://viewer.test/submit".into(),
+            project: "payments".into(),
+        }))
+    }
+
+    fn export(
+        &self,
+        _: &factory_module_api::ModuleContext,
+        _: &factory_module_api::exporter::Batch,
+        _: &factory_module_api::CancelToken,
+    ) -> factory_module_api::exporter::Ack {
+        factory_module_api::exporter::Ack::Delivered {}
+    }
+
+    fn link(
+        &self,
+        _: &factory_module_api::ModuleContext,
+        target: &factory_module_api::exporter::Link,
+    ) -> Option<String> {
+        Some(format!("https://viewer.test/{}", target.trace_id))
+    }
+}
+
+/// A trace viewer's action is in the sidebar, not the main pane. It waits for the run's trace to be
+/// delivered, then opens that run's, and says there's none on a run without one.
+#[test]
+fn a_runs_trace_opens_from_the_sidebar_once_delivered_and_only_for_that_run() {
+    use factory_modules::telemetry::{Grant, Operation, Outcome, SpanContext};
+
+    let _modules = use_modules(vec![std::sync::Arc::new(TraceViewer)]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let payments = temp.path().join("payments");
+    std::fs::create_dir_all(&payments).unwrap();
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("payments", &payments, "main", "")
+            .unwrap();
+        for number in [1, 2] {
+            let mut view = factory_core::WorkflowRunViewData::empty("payments", "Release");
+            view.run_number = number;
+            view.execution_state = factory_core::RunExecutionState::Succeeded;
+            view.steps = vec![factory_core::RunStepDetail::default()];
+            save_finished_run(&db, &project, &format!("run-release-{number}"), None, view);
+        }
+    }
+    let (sent, slot) = std::sync::mpsc::channel();
+    let mut app = start_window(
+        factory_app::root_with_db_path_and_path_env(db_path, Default::default()),
+        move || {
+            let _ = sent.send(factory_store::module_host_slot());
+        },
+    );
+    let slot = slot.recv_timeout(RUN_WAIT).unwrap();
+    app.wait_until("the module host is up", RUN_WAIT, |_| {
+        slot.current().is_some()
+    })
+    .unwrap();
+    let host = slot.current().unwrap();
+    host.set_module_enabled(VIEWER, true).unwrap();
+    let offer = host.exporter_offer(VIEWER).unwrap().unwrap();
+    let traces = Grant {
+        traces: true,
+        ..Grant::default()
+    };
+    host.approve_exporter(&offer, traces).unwrap();
+
+    let open = |app: &mut App, number: u32| {
+        app.press("id:sidebar-run-history-1").unwrap();
+        app.press(&format!("id:runs-row-{number}")).unwrap();
+        app.wait_for(&format!("payments · Run #{number}")).unwrap();
+    };
+    let action = format!("id:wf-run-details >> id:telemetry-open-{VIEWER}");
+    open(&mut app, 1);
+    app.wait_for(&format!("{action} >> text:No Trace Viewer trace yet"))
+        .unwrap();
+    assert!(!app.screen().enabled(&action).unwrap());
+    let layout = Layout::of(app.screen());
+    layout.assert_within_sides(&action, "id:wf-run-details");
+    layout.assert_inside(&action, "id:wf-inspector-panel");
+    assert!(
+        !app.screen()
+            .matches(&format!("id:wf-run-canvas >> id:telemetry-open-{VIEWER}"))
+            .unwrap()
+    );
+
+    let trace = host.telemetry.opaque("run", "run-release-1");
+    let mut span = host.telemetry.resume(
+        SpanContext {
+            trace_id: trace.clone(),
+            span_id: host.telemetry.opaque("workflow.root", "run-release-1")[..16].into(),
+        },
+        Operation::Run,
+        host.telemetry.now_ns(),
+    );
+    span.fields().run_id = Some(trace.clone());
+    span.finish(Outcome::Success);
+    app.wait_for_within(&format!("{action} >> text:Open in Trace Viewer"), RUN_WAIT)
+        .unwrap();
+    app.press(&action).unwrap();
+    let url = format!("https://viewer.test/{trace}");
+    app.wait_until("the run's trace opens", RUN_WAIT, |screen| {
+        screen.opened_urls().last() == Some(&url)
+    })
+    .unwrap();
+
+    open(&mut app, 2);
+    app.wait_for(&format!("{action} >> text:No Trace Viewer trace yet"))
+        .unwrap();
+    assert!(!app.screen().enabled(&action).unwrap());
 }
 
 // ---- Long text in the run view's diagram, Output tab and Diff tab (BRUK-232) ------------------
@@ -3269,7 +3620,7 @@ fn scrolls_within(app: &App, panel: &str) -> bool {
 }
 
 /// Dragging the divider between the diagram and the tabs gives the room to one panel or the other,
-/// and the chart grows with its panel. The run header's rows stay fixed above both panels,
+/// and the chart grows with its panel. The run header stays fixed above both panels,
 /// the tab bar and the Output content are in the lower panel, and the steering composer stays below
 /// the split (BRUK-915).
 #[test]
@@ -3280,8 +3631,6 @@ fn the_run_diagram_divider_drags_room_between_the_diagram_and_the_tabs() {
     assert!(app.screen().matches(RUN_DIVIDER_HANDLE).unwrap());
 
     let header = "id:wf-run-state-pill";
-    // Demo Mode leaves out the audit row; recovery_flows checks it stays above the split.
-    let accounts = "id:wf-run-accounts";
     let diagram = "id:wf-run-diagram";
     let tabs = "id:wf-run-tabs";
     let output = "id:wf-attempt-banner";
@@ -3296,19 +3645,17 @@ fn the_run_diagram_divider_drags_room_between_the_diagram_and_the_tabs() {
         upper.bottom <= lower.top,
         "diagram panel {upper:?} should sit above the detail panel {lower:?}"
     );
-    for fixed in [header, accounts] {
-        let at = layout.edges(fixed);
-        assert!(
-            at.bottom <= upper.top,
-            "{fixed} {at:?} should sit above both panels, from {upper:?}"
-        );
-    }
+    let above = layout.edges(header);
+    assert!(
+        above.bottom <= upper.top,
+        "{header} {above:?} should sit above both panels, from {upper:?}"
+    );
     let below = layout.edges(composer);
     assert!(
         below.top >= lower.bottom,
         "{composer} {below:?} should sit below the split, under {lower:?}"
     );
-    let fixed_before: Vec<Edges> = [header, accounts, composer]
+    let fixed_before: Vec<Edges> = [header, composer]
         .iter()
         .map(|selector| layout.edges(selector))
         .collect();
@@ -3337,7 +3684,7 @@ fn the_run_diagram_divider_drags_room_between_the_diagram_and_the_tabs() {
     );
     let layout = Layout::of(app.screen());
     layout.assert_inside(diagram, DIAGRAM_PANEL);
-    for (selector, before) in [header, accounts, composer].iter().zip(&fixed_before) {
+    for (selector, before) in [header, composer].iter().zip(&fixed_before) {
         assert_eq!(
             &layout.edges(selector),
             before,
@@ -3359,7 +3706,7 @@ fn the_run_diagram_divider_drags_room_between_the_diagram_and_the_tabs() {
     );
     let layout = Layout::of(app.screen());
     layout.assert_inside(tabs, DETAIL_PANEL);
-    for (selector, before) in [header, accounts, composer].iter().zip(&fixed_before) {
+    for (selector, before) in [header, composer].iter().zip(&fixed_before) {
         assert_eq!(
             &layout.edges(selector),
             before,
@@ -8990,7 +9337,8 @@ states:
     app.wait_for("id:wf-approve-gate-btn").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
     app.wait_for("Approve the release").unwrap();
-    app.wait_for("Needs approval \u{b7} step 3 of 3").unwrap();
+    app.wait_for("id:wf-run-state-pill >> text:Needs approval")
+        .unwrap();
 
     app.press("id:sidebar-dashboard-btn").unwrap();
     app.wait_for("1 request answered · 1 review · 1 unanswered")

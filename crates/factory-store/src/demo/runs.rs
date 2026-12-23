@@ -229,7 +229,7 @@ fn sample_run(
             None => format!("agent/run-{number}"),
         };
     }
-    view.subtitle = format!("{summary} · Branch {}", view.branch_name);
+    view.subtitle.clone_from(&summary);
     if let Some(key) = &view.work_key {
         summary = format!("{} · {summary}", key.label());
     }
@@ -683,7 +683,7 @@ pub(crate) fn start(number: u32, workflow: &str, work: Option<WorkKey>, title: &
         view.worktree_name = format!("run-{number}");
         view.branch_name = format!("agent/run-{number}");
         view.work_key = work;
-        view.subtitle = format!("{title} · Branch {}", view.branch_name);
+        view.subtitle = title.to_owned();
         steps(&mut view, overview, project, "This Mac");
         if let Some(item) = item {
             item.status_text = format!(

@@ -15,6 +15,8 @@ use factory_modules::{
 pub(super) const ID: &str = "bruk.langfuse";
 const CHAT: &str = "trace-fixture";
 const BUTTON: &str = "id:telemetry-open-bruk.langfuse";
+/// The action on a run, in the run view's sidebar.
+const RUN_BUTTON: &str = "id:wf-inspector-panel >> id:telemetry-open-bruk.langfuse";
 type Check = Result<(), &'static str>;
 
 struct Local(Arc<dyn Module>);
@@ -136,6 +138,8 @@ pub(super) fn verify(app: &mut Headless, host: &ModuleHost, db: &ProjectDatabase
     press(app, "id:sidebar-workflows-1")?;
     press(app, "id:wfo-row-self-host")?;
     press(app, "id:wfo-recent-run-1")?;
+    app.wait_for_within(RUN_BUTTON, LIMIT)
+        .map_err(|_| "trace action in the run's sidebar")?;
     check(app, &format!("traces/{}", host.telemetry.opaque("run", id)))?;
     press(app, "id:sidebar-chats-1")?;
     press(app, "id:chat-row-trace-fixture")?;

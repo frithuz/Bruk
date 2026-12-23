@@ -4179,7 +4179,7 @@ states:
         );
 
         apply(&mut view, RunnerEvent::MachineWaitOver);
-        assert_eq!(view.status_pill_label(), "Running \u{b7} step 1 of 1");
+        assert_eq!(view.status_pill_label(), "Running");
         assert!(
             view.footer_summary().ends_with(" \u{b7} Attempt 1 of 3"),
             "{}",
@@ -4195,7 +4195,7 @@ states:
         );
         assert_eq!(view.status_pill_label(), "Waiting 1 min");
         assert!(view.stop());
-        assert_eq!(view.status_pill_label(), "Stopped \u{b7} step 1 of 1");
+        assert_eq!(view.status_pill_label(), "Stopped");
         apply(
             &mut view,
             RunnerEvent::RunFinished {

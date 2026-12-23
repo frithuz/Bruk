@@ -1,11 +1,13 @@
 //! Live Workflow Run view: run header, the workflow's diagram with the run's path over it, Output/Diff
 //! tabs and the tabs modules add (`run.tab`), transcript tool cards, steering composer, and
-//! right-hand step inspector, with the panels modules add for the selected step
-//! (`inspector.panel`), matching `02 Main.png`.
+//! right-hand sidebar: the run's details, the step inspector with the panels modules add for the
+//! selected step (`inspector.panel`), and the run's audit evidence.
 
 use std::collections::BTreeSet;
 
-use factory_types::{DiffFileChange, GateChoice, SubagentStatus, SubagentWait, format_cost_micros};
+use factory_types::{
+    DiffFileChange, GateChoice, SubagentStatus, SubagentWait, WorkKind, format_cost_micros,
+};
 use factory_ui_common::controls::{button, input, select};
 use factory_ui_common::diff::diff_file_card;
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
@@ -13,7 +15,7 @@ use factory_ui_common::split::with_inspector;
 use factory_workflows::{
     NodePath, QuestionRound, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus,
     StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
-    workflow_run::StepSubagentRun,
+    workflow_run::{StepSubagentRun, running_summary},
 };
 use nsh_base::{SelectItem, SelectValue};
 use nsh_core::prelude::*;
@@ -47,8 +49,9 @@ struct CanvasUi {
     collapsed_settings_files: Signal<BTreeSet<String>>,
 }
 
-/// Main Workflow Run split canvas (run detail + steering composer on left, step inspector on right);
-/// the run detail splits between its diagram and its tabs, above the composer (BRUK-915).
+/// Main Workflow Run split canvas (run detail + steering composer on left, the run's details and the
+/// step inspector on right); the run detail splits between its diagram and its tabs, above the
+/// composer (BRUK-915).
 ///
 /// Each part of the canvas reads only what it shows of the run, so an event of the run draws again
 /// only the parts it changed, and what changes outside the run (a module's view landing, a check of
@@ -109,7 +112,7 @@ pub fn workflow_run_view() -> impl IntoElement {
     with_inspector(
         "Step inspector divider",
         content,
-        when(visible, step_inspector_panel),
+        when(visible, move || step_inspector_panel(run)),
         INSPECTOR_WIDTH,
         480.0,
         250.0,
@@ -146,13 +149,6 @@ fn run_canvas(
         .pt(px(18.0))
         .gap(px(14.0))
         .child(run_header(run))
-        .child(factory_ui_common::audit::panel(
-            store::audit::active_run_id,
-            move || run.with(|view| Some(view.execution_state)),
-        ))
-        .child(factory_ui_common::telemetry::actions(
-            store::telemetry::Selection::Run,
-        ))
         .child(dynamic(move || recovery.get().map(recovery_banner)))
         .child(dynamic(move || {
             held.get().map(|(banner, offers)| {
@@ -324,43 +320,21 @@ fn workflow_run_empty_state(workflow_name: &str) -> impl IntoElement + use<> {
 
 // --- Run Header & Pipeline Strip --------------------------------------------------------
 
-/// What the run's header shows: its number, its state and what its pill says of it, and its
-/// subtitle.
+/// What the run's header shows: its number, its state and what its pill says of it. The rest of
+/// what the run says of itself is in the sidebar ([`run_details_section`]).
 #[derive(Clone, Debug, PartialEq)]
 struct HeaderShown {
-    accounts: Option<String>,
     run_number: u32,
     execution_state: RunExecutionState,
     pill: String,
-    subtitle: String,
 }
 
 fn run_header(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
     let shown = computed(move || {
         run.with(|run| HeaderShown {
-            accounts: match &run.accounts {
-                Some(accounts) => accounts.history(),
-                None if run.steps.iter().any(|s| s.step_kind == "agent_task") => {
-                    Some("Account · Unknown".into())
-                }
-                None => None,
-            },
             run_number: run.run_number,
             execution_state: run.execution_state,
             pill: run.status_pill_label(),
-            subtitle: if matches!(
-                run.execution_state,
-                RunExecutionState::Pausing
-                    | RunExecutionState::Resuming
-                    | RunExecutionState::WaitingForSetup
-            ) {
-                run.footer_summary()
-            } else {
-                match &run.work_key {
-                    Some(key) => format!("{} · {}", key.label(), run.subtitle),
-                    None => run.subtitle.clone(),
-                }
-            },
         })
     });
     dynamic(move || shown.with(run_header_view))
@@ -410,55 +384,38 @@ fn run_header_view(run: &HeaderShown) -> AnyElement {
         RunExecutionState::Stopped => icons::stop_square(pill_fg).into_element(),
     };
 
-    let mut header = view()
-        .gap(px(5.0))
+    view()
+        .test_id("wf-run-header")
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    text(format!("Run #{}", run.run_number))
-                        .text_size(px(21.0))
-                        .font_weight(FontWeight::BOLD)
-                        .tabular_nums()
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    view()
-                        .test_id("wf-run-state-pill")
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.5))
-                        .px(px(10.0))
-                        .py(px(3.5))
-                        .rounded_full()
-                        .bg(pill_bg)
-                        .child(pill_icon)
-                        .child(
-                            text(run.pill.clone())
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .tabular_nums()
-                                .text_color(pill_fg),
-                        ),
-                ),
+            text(format!("Run #{}", run.run_number))
+                .text_size(px(21.0))
+                .font_weight(FontWeight::BOLD)
+                .tabular_nums()
+                .text_color(palette::text_primary()),
         )
         .child(
-            text(run.subtitle.clone())
-                .text_size(px(12.0))
-                .text_color(palette::text_muted()),
-        );
-    if let Some(accounts) = &run.accounts {
-        header = header.child(
-            text(accounts.clone())
-                .test_id("wf-run-accounts")
-                .selectable(true)
-                .text_size(px(12.0))
-                .text_color(palette::text_secondary()),
-        );
-    }
-    header.into_element()
+            view()
+                .test_id("wf-run-state-pill")
+                .flex_row()
+                .items_center()
+                .gap(px(5.5))
+                .px(px(10.0))
+                .py(px(3.5))
+                .rounded_full()
+                .bg(pill_bg)
+                .child(pill_icon)
+                .child(
+                    text(run.pill.clone())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .tabular_nums()
+                        .text_color(pill_fg),
+                ),
+        )
+        .into_element()
 }
 
 fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
@@ -2897,9 +2854,111 @@ fn steering_target_picker() -> impl IntoElement {
     .otherwise(view)
 }
 
-// --- Right Step Inspector ---------------------------------------------------------------
+// --- Right Sidebar: Run Details & Step Inspector ----------------------------------------
 
-fn step_inspector_panel() -> impl IntoElement {
+/// What the sidebar says of the run, above its actions.
+#[derive(Clone, Debug, PartialEq)]
+struct RunDetailsShown {
+    /// The issue or pull request it works on: its kind and number.
+    work: Option<(&'static str, String)>,
+    branch: String,
+    /// What it says of itself, unless that's only the branch it runs on.
+    summary: Option<String>,
+    accounts: Option<String>,
+}
+
+impl RunDetailsShown {
+    fn of(run: &WorkflowRunViewData) -> Self {
+        let summary = if matches!(
+            run.execution_state,
+            RunExecutionState::Pausing
+                | RunExecutionState::Resuming
+                | RunExecutionState::WaitingForSetup
+        ) {
+            run.footer_summary()
+        } else {
+            run.subtitle.clone()
+        };
+        Self {
+            work: run.work_key.as_ref().map(|key| {
+                let kind = match key.kind {
+                    WorkKind::Issue => "Issue",
+                    WorkKind::PullRequest => "Pull request",
+                };
+                (kind, format!("#{}", key.number))
+            }),
+            branch: run.branch_name.clone(),
+            summary: (!summary.is_empty() && summary != running_summary(&run.branch_name))
+                .then_some(summary),
+            accounts: match &run.accounts {
+                Some(accounts) => accounts.history(),
+                None if run.steps.iter().any(|s| s.step_kind == "agent_task") => {
+                    Some("Account · Unknown".into())
+                }
+                None => None,
+            },
+        }
+    }
+}
+
+/// The run's details (`wf-run-details`), whichever of its steps is selected: its issue and branch,
+/// its accounts and its trace viewers (BRUK-918).
+fn run_details_section(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
+    let shown = computed(move || run.with(RunDetailsShown::of));
+    view()
+        .test_id("wf-run-details")
+        .gap(px(10.0))
+        .pb(px(14.0))
+        .border_b_1()
+        .border_color(palette::divider_color())
+        .child(dynamic(move || shown.with(run_details_view)))
+        .child(factory_ui_common::telemetry::actions(
+            store::telemetry::Selection::Run,
+        ))
+}
+
+fn run_details_view(run: &RunDetailsShown) -> AnyElement {
+    let mut details = view().gap(px(7.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .pb(px(2.0))
+            .child(icons::workflow_branch(13.5, palette::text_muted()))
+            .child(
+                text("Run")
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_secondary()),
+            ),
+    );
+    if let Some((kind, number)) = run.work.clone() {
+        details = details.child(inspector_kv_row(kind, number, false));
+    }
+    if !run.branch.is_empty() {
+        details = details.child(inspector_kv_row("Branch", run.branch.clone(), true));
+    }
+    if let Some(summary) = &run.summary {
+        details = details.child(
+            text(summary.clone())
+                .test_id("wf-run-summary")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        );
+    }
+    if let Some(accounts) = &run.accounts {
+        details = details.child(
+            text(accounts.clone())
+                .test_id("wf-run-accounts")
+                .selectable(true)
+                .text_size(px(12.0))
+                .text_color(palette::text_secondary()),
+        );
+    }
+    details.into_element()
+}
+
+fn step_inspector_panel(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
     // The selected step's callout, kept apart so it comes after the modules' panels, which are
     // built once rather than on every event of the run.
     let callout = computed(|| {
@@ -2920,6 +2979,7 @@ fn step_inspector_panel() -> impl IntoElement {
                 view()
                     .p(px(16.0))
                     .gap(px(14.0))
+                    .child(run_details_section(run))
                     .child(dynamic(move || {
                         let run = store::active_workflow_run();
                         let selected_idx = store::workflow_run_selected_step()
@@ -2974,6 +3034,13 @@ fn step_inspector_panel() -> impl IntoElement {
                                 None => view().into_element(),
                             })
                         },
+                    ))
+                    // The run's, whichever step is selected: last, so the step's details keep their
+                    // place near the top, and apart from them, so an export being reviewed stays
+                    // open as the run goes (BRUK-918).
+                    .child(factory_ui_common::audit::panel(
+                        store::audit::active_run_id,
+                        move || run.with(|run| Some(run.execution_state)),
                     )),
             ),
         )

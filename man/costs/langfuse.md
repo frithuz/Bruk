@@ -163,11 +163,11 @@ links cannot recall references already delivered.
 ## Inspect a run or conversation
 
 Try a short workflow or two turns in one chat. Once Langfuse accepts a
-batch, choose **Open in Langfuse** on the run, in the workspace inspector
-or in the chat header. Each workflow opens a trace, including after a
-hold and resume. A chat opens a session containing its exported turns.
-Sign in to the matching project in your browser. A newly accepted batch
-can take a few seconds to appear.
+batch, choose **Open in Langfuse** in the run view's right sidebar, in the
+workspace inspector or in the chat header. Each workflow opens a trace,
+including after a hold and resume. A chat opens a session containing its
+exported turns. Sign in to the matching project in your browser. A newly
+accepted batch can take a few seconds to appear.
 
 To preview a conversation, allow **Chats** and choose **Prompt text**,
 **Reply text** or both under capture and for Langfuse. Both `chat.turn`

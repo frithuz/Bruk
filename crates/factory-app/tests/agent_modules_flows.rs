@@ -6332,7 +6332,7 @@ fn start_run(app: &mut App, id: &str) {
 
 /// Waits until the run view shows its run held as `state` ("Frozen", "Needs sign-in"), saying
 /// `message`, with its pill saying `pill` and no way to steer it.
-fn wait_held(app: &mut App, state: &str, message: &str, pill: &str) {
+fn wait_held(app: &mut App, state: &str, message: &str) {
     app.wait_for_within(message, WAIT).unwrap();
     let screen = app.screen();
     assert!(
@@ -6341,13 +6341,9 @@ fn wait_held(app: &mut App, state: &str, message: &str, pill: &str) {
             .unwrap()
     );
     assert!(
-        screen.shows(pill),
-        "expected {pill}, found {:?}",
         screen
-            .texts()
-            .iter()
-            .filter(|s| s.contains("step"))
-            .collect::<Vec<_>>()
+            .matches(&format!("id:wf-run-state-pill >> text:{state}"))
+            .unwrap()
     );
     assert!(!screen.matches("id:wf-run-steer-input").unwrap());
 }
@@ -6469,7 +6465,6 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
         &mut app,
         "Frozen",
         "Stopped before step 'Review': Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to resume, or restart fresh.",
-        "Frozen \u{b7} before step 3 of 3",
     );
     assert!(
         app.screen()
@@ -6611,7 +6606,6 @@ fn a_run_stops_before_a_step_whose_model_its_agent_stops_listing() {
         &mut app,
         "Frozen",
         "Stopped before step 'Review': Claude no longer offers the model fake-model-9. Resume once it offers the model again, or restart fresh with a model it offers.",
-        "Frozen \u{b7} before step 3 of 3",
     );
     // Nothing gives back a model the agent no longer lists.
     assert!(!app.screen().matches("id:wf-held-open-modules").unwrap());
@@ -6653,7 +6647,6 @@ fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_
         &mut app,
         "Needs sign-in",
         "Stopped before step 'Review': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume.",
-        "Needs sign-in \u{b7} before step 3 of 3",
     );
     let screen = app.screen();
     assert!(!screen.matches("id:wf-held-resume").unwrap());
@@ -6716,7 +6709,6 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
         &mut app,
         "Needs sign-in",
         "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
-        "Needs sign-in \u{b7} step 2 of 2",
     );
     let screen = app.screen();
     assert!(!screen.matches("id:wf-held-retry-step").unwrap());
@@ -6783,7 +6775,6 @@ fn a_check_that_finds_the_agent_as_the_held_banner_says_leaves_its_buttons_in_pl
         &mut app,
         "Needs sign-in",
         "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
-        "Needs sign-in \u{b7} step 2 of 2",
     );
     wait_until(&mut app, "checking Claude again", || fake.state().holding);
 
@@ -6830,7 +6821,6 @@ fn start_run_that_finds_claude_signed_out(app: &mut App) {
         app,
         "Needs sign-in",
         "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
-        "Needs sign-in \u{b7} step 2 of 2",
     );
 }
 
@@ -6941,7 +6931,6 @@ fn a_sign_out_the_check_confirms_holds_other_runs_before_their_next_step_until_s
         &mut app,
         "Needs sign-in",
         "Stopped before step 'Review': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume.",
-        "Needs sign-in \u{b7} before step 3 of 3",
     );
     assert_eq!(fake.prompt_texts(), ["Review built"]);
     assert_eq!(
@@ -7005,12 +6994,7 @@ fn a_cloud_sign_out_the_check_cant_verify_holds_the_run_until_retry_step() {
         "Step 'Review' stopped: Claude's sign-in was refused. {CLOUD_FIX}. Retry Step runs it again once that's fixed."
     );
     start_run(&mut app, "check-it");
-    wait_held(
-        &mut app,
-        "Needs sign-in",
-        &refused,
-        "Needs sign-in \u{b7} step 2 of 2",
-    );
+    wait_held(&mut app, "Needs sign-in", &refused);
     assert!(app.screen().matches("id:wf-held-retry-step").unwrap());
     assert!(!app.screen().matches("id:wf-held-open-agent").unwrap());
     assert!(matches!(
@@ -9415,7 +9399,8 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
     assert_eq!(checker.model.as_deref(), Some("fake-model-9"));
     // Helper's card opens once the run's page shows the run ended: a card opened while the run
     // was ending folded again as it ended.
-    app.wait_for_within("Succeeded · 1 of 1", WAIT).unwrap();
+    app.wait_for_within("id:wf-run-state-pill >> text:Succeeded", WAIT)
+        .unwrap();
     app.press("role:button[Subagent Helper (helper-1)]")
         .unwrap();
     app.wait_for_within(
