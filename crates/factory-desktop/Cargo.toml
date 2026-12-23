@@ -22,4 +22,8 @@ nsh-platform-macos.workspace = true
 
 [dev-dependencies]
 factory-types.workspace = true
+libc.workspace = true
+# Signs the releases the upgrade tests serve.
+nsh-updater.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

@@ -15,6 +15,8 @@ pub mod startup;
 pub use factory_types::Channel;
 mod menu;
 mod ui;
+#[cfg(target_os = "macos")]
+mod upgrade;
 
 use std::{ffi::OsString, path::PathBuf};
 
@@ -36,7 +38,7 @@ pub fn init_logging(entrypoint: &'static str) {
 /// Registers this crate's Native Shell UI set (`nsh.json` `"rust"`).
 ///
 /// Native Shell calls this before startup. Handle offline help, artifact verification,
-/// license notices, the SBOM and the private relay here, as in the development executable.
+/// license notices, the SBOM, upgrades and the private relay here, as in the development executable.
 #[native_module("software-factory/native")]
 fn native(registry: &mut Registry) {
     startup::native();

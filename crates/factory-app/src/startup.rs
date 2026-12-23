@@ -14,9 +14,14 @@ pub fn helpers(version: fn() -> String) {
     {
         process::exit(code);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(code) = crate::upgrade::run_if_asked() {
+        process::exit(code);
+    }
 }
 
-fn profile_name(args: &[OsString], channel: Channel) -> Result<Option<&str>, String> {
+/// The profile that `args` open the app with, or why they don't open it.
+pub(crate) fn profile_name(args: &[OsString], channel: Channel) -> Result<Option<&str>, String> {
     const USAGE: &str = "Use --dev-profile <name> once, with a single profile name.";
     let mut name = None;
     let mut args = args.iter();

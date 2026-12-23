@@ -53,6 +53,7 @@ nsh-core.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 futures.workspace = true
+libc.workspace = true
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSUserDefaults"] }
 
