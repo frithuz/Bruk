@@ -21,6 +21,7 @@
 
 use factory_chat::{ChatSession, ChatSessionSummary, UnreadableProvider};
 use factory_config::AgentModuleCheck;
+use factory_module_api::agent::{offered_model, pins_model_version};
 use factory_types::{AgentProviderId, ProjectId, ProviderLabel};
 use nsh_core::prelude::*;
 
@@ -65,6 +66,12 @@ pub enum FrozenChat {
     NoModule(AgentProviderId),
     /// Its agent's module no longer lists its model.
     ModelGone {
+        provider: AgentProviderId,
+        model: String,
+    },
+    /// Its agent has listed no models, so Bruk can't tell whether it offers the model version asked
+    /// for (BRUK-909). Only a workflow waits for that: a chat's session finds out as it opens.
+    ModelUnverified {
         provider: AgentProviderId,
         model: String,
     },
@@ -166,6 +173,10 @@ impl ChatLock {
             Self::Frozen(FrozenChat::ModelGone { provider, model }) => {
                 format!("{} no longer offers the model {model}", provider.label())
             }
+            Self::Frozen(FrozenChat::ModelUnverified { provider, model }) => format!(
+                "{} has listed no models, so Bruk can't verify that it offers {model}",
+                provider.label()
+            ),
             Self::Frozen(FrozenChat::UnreadableAgent { why }) => {
                 format!("Bruk can't read the agent id this chat was saved with ({why})")
             }
@@ -240,6 +251,9 @@ impl ChatLock {
             Self::Frozen(FrozenChat::ModelGone { .. }) => format!(
                 "{cause} this chat uses, so it is frozen. Start fresh to go on with a model it offers."
             ),
+            Self::Frozen(FrozenChat::ModelUnverified { .. }) => format!(
+                "{cause}. Check it on its page in Settings \u{203a} Providers to keep chatting, or start fresh."
+            ),
             Self::Frozen(FrozenChat::UnreadableAgent { .. }) => format!(
                 "{cause}, so this chat is read-only. Start fresh to go on with another agent."
             ),
@@ -299,6 +313,7 @@ impl ChatLock {
             }
             Self::Frozen(
                 FrozenChat::ModelGone { .. }
+                | FrozenChat::ModelUnverified { .. }
                 | FrozenChat::UnavailableAccount { .. }
                 | FrozenChat::UnreadableAgent { .. },
             ) => None,
@@ -324,7 +339,10 @@ impl ChatLock {
     pub(crate) fn agent_to_check_again(&self) -> Option<&AgentProviderId> {
         match self {
             Self::NeedsSignIn { provider, .. }
-            | Self::Frozen(FrozenChat::ModelGone { provider, .. }) => Some(provider),
+            | Self::Frozen(
+                FrozenChat::ModelGone { provider, .. }
+                | FrozenChat::ModelUnverified { provider, .. },
+            ) => Some(provider),
             Self::Frozen(_) => None,
         }
     }
@@ -362,6 +380,7 @@ impl Core {
             }));
         }
         self.account_lock(provider, id, model, true)
+            .filter(|lock| !matches!(lock, ChatLock::Frozen(FrozenChat::ModelUnverified { .. })))
     }
 
     pub(crate) fn chat_session_lock_in(
@@ -498,9 +517,21 @@ impl Core {
             });
         }
         let model = model.map(str::trim).filter(|model| !model.is_empty())?;
-        // Until the agent's module has listed its models, the chat's model is unknown, not gone.
         let listed = &account.available_models;
-        (!listed.is_empty() && !listed.iter().any(|offered| offered.value == model)).then(|| {
+        // Until the agent's module has listed its models, the model is unknown, not gone. Only one
+        // pinned to a version has to be known to be there.
+        if listed.is_empty() {
+            return pins_model_version(model).then(|| {
+                ChatLock::Frozen(FrozenChat::ModelUnverified {
+                    provider: provider.clone(),
+                    model: model.to_owned(),
+                })
+            });
+        }
+        let choices = listed
+            .iter()
+            .map(|offered| (offered.value.as_str(), offered.display_name.as_str()));
+        offered_model(model, choices).is_none().then(|| {
             ChatLock::Frozen(FrozenChat::ModelGone {
                 provider: provider.clone(),
                 model: model.to_owned(),

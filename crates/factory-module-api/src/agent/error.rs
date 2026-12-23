@@ -33,6 +33,11 @@ pub enum AgentError {
         #[serde(default)]
         resets_at: Option<String>,
     },
+    /// The session can't be put on the model version it was asked for
+    /// ([`pins_model_version`](super::pins_model_version)): the agent doesn't offer it, or refused
+    /// it. Nothing was sent. The host holds the run before the step.
+    #[error("the session couldn't be put on the model {model}")]
+    ModelUnavailable { model: String },
     #[error("cancelled")]
     Cancelled,
     /// The agent didn't answer in time. A session that didn't open in time is one too, whatever
@@ -68,6 +73,7 @@ impl AgentError {
             Self::AuthRequired { .. } => "auth_required",
             Self::McpServerFailed { .. } => "mcp_server_failed",
             Self::QuotaExceeded { .. } => "quota_exceeded",
+            Self::ModelUnavailable { .. } => "model_unavailable",
             Self::Cancelled => "cancelled",
             Self::Timeout { .. } => "timeout",
             Self::Unsupported { .. } => "unsupported",

@@ -64,7 +64,7 @@ Review the change. Report what's wrong, most serious first.
 | `description` | What it's for. An agent that can start it as a subagent reads this. |
 | `extends` | The agent it builds on (see below). |
 | `provider` | The agent it runs on (`claude`, `codex`, `antigravity` or another module's), unless its step or chat names one. A step with neither runs on the project's **Default provider** (Project Settings › Providers). |
-| `model` | The model it asks for, unless its step or chat names one. A step with neither asks for the project's **Model override**, when there is one. |
+| `model` | The model it asks for, unless its step or chat names one. A step with neither asks for the project's **Model override**, when there is one. An alias such as `opus` follows the provider's default version; a full Claude ID [pins one version](#pinning-a-model-version). |
 | `reasoning_effort` | Its effort, or the nearest its agent offers (see [Models and effort](../agents/README.md#models-and-effort)). |
 | `sandbox` | `read_only`, `workspace_write` or `full_access`; else the project's mode. A chat's access goes over it. |
 | `tools.allow`, `tools.deny` | The tools it may and may not use, in Claude's names and rule syntax (`Bash(git log:*)`, `mcp__linear`), meaning what they do to Claude: `Edit` covers `Write` and `NotebookEdit` too (see [Tool lists](../agents/README.md#tool-lists)). Name individual MCP tools in `tools.allow` to [review automatic changes for this agent](../agents/mcp-servers.md#allow-changes-for-one-agent). |
@@ -81,6 +81,32 @@ unset: one that would change what the base sets keeps the base's, and Validate w
 each step that uses the agent. Its own `name` stands, and its `description` unless it has none. An
 agent that extends its own id builds on the one it overrides, so a project's `reviewer` with
 `extends: reviewer` builds on Bruk's.
+
+### Pinning a model version
+
+A provider can move an alias such as `opus` to a newer version. To keep a Claude agent on one version,
+give `model` its full ID, `claude-<model>-<version>` with dashes in the version:
+
+```markdown
+---
+name: Challenger
+description: Challenges the issue before work starts.
+provider: claude
+model: claude-opus-5-5
+reasoning_effort: medium
+---
+Challenge the issue.
+```
+
+The agent runs on Opus 5.5 with its own effort, whether the account lists that version under its full
+ID or as an alias labelled `Opus 5.5`. When `opus` moves on, the agent stays on 5.5 while the account
+still offers it. This is the same for runs you start and runs from issue intake.
+
+If the account doesn't list the version or has listed no models yet, or the session can't be put on
+it, the run is [held](../workflows/held-runs.md) before anything is sent and says which version is
+unavailable. Reopening a step's conversation checks again before your reply is sent. A chat with the
+agent doesn't start on another version either. A [subagent](../agents/subagents.md#what-a-subagent-works-with)
+still falls back to its parent's model when its own isn't offered.
 
 ### Creating and editing agents in Bruk
 

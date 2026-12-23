@@ -1,0 +1,139 @@
+//! An agent pinned to one version of a model (BRUK-909), through Claude's own module and the ACP
+//! client: the session is put on that version before the agent is sent anything, or the run is held.
+use super::*;
+
+/// The version Pinned asks for.
+pub(super) const PIN: &str = "claude-opus-5-5";
+
+/// Claude's session options, with `models` as the values and names its model option offers.
+pub(super) fn options(models: &[(&str, &str)]) -> Value {
+    let agent = BuiltinAgent::Claude;
+    let select = |id: &str, category: &str, choices: &[(&str, &str)]| {
+        json!({
+            "id": id, "name": id, "type": "select", "category": category,
+            "currentValue": choices[0].0,
+            "options": choices
+                .iter()
+                .map(|(value, name)| json!({ "value": value, "name": name }))
+                .collect::<Vec<_>>(),
+        })
+    };
+    let plain = |values: &[&'static str]| values.iter().map(|v| (*v, *v)).collect::<Vec<_>>();
+    let mut options = vec![
+        select("mode", "mode", &plain(agent.modes().1)),
+        select(
+            agent.efforts().0,
+            "thought_level",
+            &plain(agent.efforts().1),
+        ),
+    ];
+    if !models.is_empty() {
+        options.push(select(agent.models().0, "model", models));
+    }
+    Value::Array(options)
+}
+
+/// Adds the project agent `id` on `model`, with high effort, to the fixture's repository.
+pub(super) fn add_agent(f: &Fixture, id: &str, model: &str) {
+    fs::write(
+        f.repo
+            .join(BRUK_CONFIG_DIR)
+            .join("agents")
+            .join(format!("{id}.md")),
+        format!(
+            "---\nname: {id}\ndescription: Works.\nmodel: {model}\nreasoning_effort: high\n---\nYou work.\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Whether `text` says which version isn't available.
+pub(super) fn names_the_version(text: &str) -> bool {
+    text.contains(PIN) || text.contains("Opus 5.5")
+}
+
+const DEFAULT: (&str, &str) = ("default", "Default (recommended)");
+const SONNET: (&str, &str) = ("sonnet", "Sonnet 5.5");
+
+/// The model and effort the session is on as its prompt arrives: the pinned version, whichever
+/// entry lists it, and for an agent that asks for `opus`, whatever that is now.
+#[test]
+fn a_session_is_put_on_the_pinned_version_with_its_effort_before_its_prompt() {
+    let current: &[_] = &[DEFAULT, SONNET, ("opus", "Opus 5.5")];
+    let moved: &[_] = &[DEFAULT, SONNET, ("opus", "Opus 5.6"), (PIN, "Opus 5.5")];
+    let mut ran = Vec::new();
+    for (model, models) in [(PIN, current), (PIN, moved), ("opus", moved)] {
+        let fake = BuiltinAgent::Claude
+            .fake()
+            .with_config_options(options(models));
+        let seen: Arc<Mutex<Vec<[Option<Value>; 2]>>> = Arc::default();
+        let fake = fake.clone().on_prompt({
+            let (fake, seen) = (fake, Arc::clone(&seen));
+            move |turn| {
+                lock(&seen).push(
+                    ["model", "effort"]
+                        .map(|option| fake.session_option(turn.session_id(), option)),
+                );
+                turn.message("Done.");
+                FakeTurnEnd::end_turn().with_usage(usage())
+            }
+        });
+        let f = fixture(BuiltinAgent::Claude, fake);
+        add_agent(&f, "chosen", model);
+        let events = run(f.request_with(ProjectSandboxMode::WorkspaceWrite, "chosen"));
+        ran.push((run_status(&events).0, lock(&seen).clone()));
+    }
+    let on = |model: &str| {
+        (
+            RunExecutionState::Succeeded,
+            vec![[Some(json!(model)), Some(json!("high"))]],
+        )
+    };
+    assert_eq!(ran, [on("opus"), on(PIN), on("opus")]);
+}
+
+/// A session that doesn't offer the pinned version, has no models to verify it against, or won't
+/// be put on it holds the run as frozen, naming the version, with nothing sent to the agent.
+#[test]
+fn a_session_that_cant_be_put_on_the_pinned_version_holds_the_run_before_its_prompt() {
+    let gone: &[_] = &[
+        DEFAULT,
+        SONNET,
+        ("opus", "Opus 5.6"),
+        ("claude-opus-5", "Opus 5"),
+    ];
+    let listed: &[_] = &[DEFAULT, SONNET, ("opus", "Opus 5.6"), (PIN, "Opus 5.5")];
+    let cases = [
+        ("not offered", gone, false),
+        ("no models", &[][..], false),
+        ("refused", listed, true),
+    ];
+    let mut ended = Vec::new();
+    for (case, models, refused) in cases {
+        let fake = BuiltinAgent::Claude
+            .fake()
+            .with_config_options(options(models));
+        if refused {
+            fake.refuse_option("model");
+        }
+        let f = fixture(BuiltinAgent::Claude, fake);
+        add_agent(&f, "pinned", PIN);
+        let events = run(f.request_with(ProjectSandboxMode::WorkspaceWrite, "pinned"));
+        let held = events.iter().find_map(|event| match event {
+            RunnerEvent::RunHeld { report } => Some(report),
+            _ => None,
+        });
+        ended.push((
+            case,
+            run_status(&events).0,
+            f.fake().received("session/prompt").len(),
+            held.is_some_and(|report| names_the_version(&report.hold.cause)),
+            held.is_some_and(|report| report.resume.is_some()),
+        ));
+    }
+    assert_eq!(
+        ended,
+        cases.map(|(case, ..)| (case, RunExecutionState::Frozen, 0, true, true)),
+        "(case, run state, prompts sent, hold names the version, run can go on)"
+    );
+}

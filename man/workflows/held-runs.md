@@ -27,9 +27,11 @@ the check it starts says so too (see
 run that loses access while it's open (running, or waiting at a gate) finishes the step it's on and
 stops before the next one. One whose agent step is about to open its session when that agent's
 module is turned off, or when Bruk's agents come up at launch without it, stops before that step
-too rather than failing it: the step shows as queued again, its transcript says why, and Resume
-runs it from the start. While Bruk starts its modules at launch, runs wait for them rather than
-stopping.
+too rather than failing it. So does one whose session can't be put on the
+[model version its agent is pinned to](../projects/definitions.md#pinning-a-model-version). The
+step shows as queued again, its transcript says why, and Resume runs it from the start. While Bruk
+starts its modules at launch, runs wait for them rather than stopping, but a step pinned to a model
+version also needs the account to have listed its models.
 
 A held run keeps its finished steps, their outputs and its worktree, saved with its record in
 `bruk.db`, so it is still there after Bruk restarts, and its work queue item stays in progress.

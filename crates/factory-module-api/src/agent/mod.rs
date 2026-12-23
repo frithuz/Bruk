@@ -18,6 +18,7 @@ mod descriptor;
 mod error;
 mod events;
 mod install;
+mod model;
 mod permission;
 mod session;
 mod tools;
@@ -37,6 +38,7 @@ pub use events::{
     ToolEvidence, ToolKind, UsageReport, UsageScope,
 };
 pub use install::{AgentStatus, DownloadPreview, InstallRequest, InstallStatus};
+pub use model::{offered_model, pins_model_version};
 pub use permission::{
     PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
 };

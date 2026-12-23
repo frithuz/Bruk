@@ -517,6 +517,59 @@ fn changed_access_cannot_reopen_a_conversation() {
     assert_eq!(f.fake().received("session/prompt").len(), 1);
 }
 
+/// A pinned agent's reply waits for its version too: once the alias has moved on and Claude no
+/// longer offers Opus 5.5, reopening the conversation holds the run, and the reply isn't sent to
+/// another model.
+#[test]
+fn a_conversation_whose_pinned_version_is_gone_holds_the_run_before_its_reply() {
+    use version_pins::{PIN, add_agent, names_the_version, options};
+
+    let agent = BuiltinAgent::Claude;
+    let fake = agent
+        .fake()
+        .starting_mcp_servers()
+        .with_config_options(options(&[("opus", "Opus 5.6"), (PIN, "Opus 5.5")]))
+        .on_prompt(interview);
+    let f = fixture(agent, fake);
+    add_agent(&f, "pinned", PIN);
+    let mut req = request(&f, &INTERVIEW.replace("agent: worker", "agent: pinned"));
+    interrupt(&mut req);
+    let prompts = f.fake().received("session/prompt");
+    assert_eq!(prompts.len(), 1);
+    let session = prompts[0]["sessionId"].as_str().unwrap();
+    assert_eq!(f.fake().session_option(session, "model"), Some(json!(PIN)));
+
+    let _ = f
+        .fake()
+        .clone()
+        .with_config_options(options(&[("opus", "Opus 5.6")]));
+    let mut answered = false;
+    let events = run_with(req, |handle, event| {
+        if let RunnerEvent::QuestionsRequested { id, .. } = event
+            && !answered
+        {
+            answered = true;
+            assert!(handle.answer_questions(id, vec!["Small".into(), "Friday".into()]));
+        } else if matches!(event, RunnerEvent::QuestionsRequested { .. }) {
+            handle.stop();
+        }
+    });
+    assert!(answered, "{events:?}");
+    let held = events.iter().find_map(|event| match event {
+        RunnerEvent::RunHeld { report } => Some(report.hold.cause.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        (
+            f.fake().received("session/prompt").len(),
+            run_status(&events).0,
+            held.as_deref().is_some_and(names_the_version),
+        ),
+        (1, RunExecutionState::Frozen, true),
+        "(prompts sent, run state, hold names the version): {held:?}"
+    );
+}
+
 #[test]
 fn changed_mcp_destinations_and_missing_required_servers_end_the_conversation() {
     for (server, child) in [
