@@ -326,7 +326,7 @@ fn export_uses_the_current_buffer_without_saving_or_applying_the_draft() {
     let field = "id:wfe-field/meta/bruk/name";
     app.type_text(field, "Private edit").unwrap();
     Layout::of(app.screen()).assert_inside("id:wfe-header-export", "id:wfe-header");
-    app.on_pick_save_path(None).unwrap();
+    app.on_save_dialog(None).unwrap();
     app.press("id:wfe-header-export").unwrap();
     app.wait_for("id:wfe-export-full").unwrap();
     Layout::of(app.screen()).assert_wraps("text:/Check for secrets/");
@@ -335,7 +335,7 @@ fn export_uses_the_current_buffer_without_saving_or_applying_the_draft() {
     assert!(!path.exists());
     assert!(app.screen().matches("id:wfe-apply").unwrap());
 
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.press("id:wfe-header-export").unwrap();
     app.press("id:wfe-export-full").unwrap();
     app.wait_for("Exported workflow JSON").unwrap();
@@ -371,7 +371,7 @@ fn broken_yaml_cannot_export_the_previous_chart() {
     let fixture = Fixture::new(ANNOTATED);
     let mut app = fixture.start();
     let path = fixture.db.with_file_name("untouched.json");
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.press("id:wfe-toggle-source").unwrap();
     app.clear("id:wfe-yaml").unwrap();
     app.type_text("id:wfe-yaml", "states: [").unwrap();
@@ -866,7 +866,7 @@ states:
     drop(app);
     let mut app = fixture.start();
     let export = fixture.db.with_file_name("ship.json");
-    app.on_pick_save_path(Some(export.clone())).unwrap();
+    app.on_save_dialog(Some(export.clone())).unwrap();
     app.press("id:wfe-header-export").unwrap();
     app.press("id:wfe-export-full").unwrap();
     app.wait_for("Exported workflow JSON").unwrap();
@@ -976,7 +976,7 @@ states:
     app.wait_for("id:wfe-events-preview/states/review/meta/bruk/on_completion/gate/team.reviewed")
         .unwrap();
     let export = fixture.db.with_file_name("events.json");
-    app.on_pick_save_path(Some(export.clone())).unwrap();
+    app.on_save_dialog(Some(export.clone())).unwrap();
     app.press("id:wfe-header-export").unwrap();
     app.press("id:wfe-export-full").unwrap();
     app.wait_for("Exported workflow JSON").unwrap();

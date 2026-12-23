@@ -10,7 +10,7 @@ use common::{App, ApplicationMenu, Layout, RUN_WAIT, init_origin_repo, start_wit
 use factory_core::ProjectDatabase;
 use factory_workflows::chart::Document;
 use nsh_core::{
-    file_dialog::{FileFilter, FileRequest},
+    file_dialog::{FileFilter, FileRequest, OpenDialogKind},
     prelude::{point, px},
 };
 use tempfile::TempDir;
@@ -108,7 +108,7 @@ fn export_import_publish_run_duplicate_and_reopen() {
     {
         let mut app = overview(&source_db);
         app.press("id:wfo-row-ship").unwrap();
-        app.on_pick_save_path(Some(json.clone())).unwrap();
+        app.on_save_dialog(Some(json.clone())).unwrap();
         app.press_key("mod+shift+e").unwrap();
         app.wait_for("Exported workflow JSON").unwrap();
         let FileRequest::SaveDialog(dialog) = app.screen().file_requests().last().unwrap() else {
@@ -127,14 +127,14 @@ fn export_import_publish_run_duplicate_and_reopen() {
         let mut app = start_with_db(db.clone());
         let file = ApplicationMenu::watch(&mut app, "File");
         app.press("id:sidebar-workflows-1").unwrap();
-        app.on_pick_paths(vec![json.clone()]).unwrap();
+        app.on_open_dialog(vec![json.clone()]).unwrap();
         file.choose(&mut app, "Import Workflow…");
         app.wait_for("id:wfo-row-ship").unwrap();
         let FileRequest::OpenDialog(dialog) = app.screen().file_requests().last().unwrap() else {
             panic!()
         };
         assert_eq!(dialog.filters, [FileFilter::new("JSON", ["json"])]);
-        assert!(!dialog.multiple && dialog.picks_files() && !dialog.picks_folders());
+        assert!(!dialog.multiple && dialog.kind == OpenDialogKind::Files);
         assert!(app.screen().texts().iter().any(|text| text.contains("Before publishing") && text.contains("composite/report")), "{:?}", app.screen().texts());
         expected["meta"]["bruk"]["draft"] = true.into();
         assert_eq!(read(&original).authored().to_string(), expected.to_string());
@@ -249,9 +249,9 @@ fn cancelling_and_failed_file_actions_leave_selection_and_sources_alone() {
     fs::write(&file, TRIAGE).unwrap();
     let mut app = overview(&db);
     app.press("id:wfo-row-triage").unwrap();
-    app.on_pick_paths(vec![]).unwrap();
+    app.on_open_dialog(vec![]).unwrap();
     app.press("id:wfo-template-import").unwrap();
-    app.on_pick_save_path(None).unwrap();
+    app.on_save_dialog(None).unwrap();
     action(&mut app, "export");
     app.wait_until_idle().unwrap();
     assert!(!app.screen().shows("Exported workflow JSON"));
@@ -266,17 +266,17 @@ fn cancelling_and_failed_file_actions_leave_selection_and_sources_alone() {
         if let Some(text) = content {
             fs::write(&bad, text).unwrap();
         }
-        app.on_pick_paths(vec![bad.clone()]).unwrap();
+        app.on_open_dialog(vec![bad.clone()]).unwrap();
         app.press("id:wfo-header-import").unwrap();
         app.wait_for("text:/Cannot import workflow/").unwrap();
         app.wait_until_idle().unwrap();
         assert!(!dir.parent().unwrap().join("outside.yaml").exists());
     }
     fs::write(&bad, read(&file).authored().to_string()).unwrap();
-    app.on_pick_paths(vec![bad]).unwrap();
+    app.on_open_dialog(vec![bad]).unwrap();
     app.press("id:wfo-header-import").unwrap();
     app.wait_for("text:/already in use/").unwrap();
-    app.on_pick_save_path(Some(temp.path().join("missing/export.json")))
+    app.on_save_dialog(Some(temp.path().join("missing/export.json")))
         .unwrap();
     action(&mut app, "export");
     app.wait_for("text:/Cannot export workflow/").unwrap();
@@ -324,7 +324,7 @@ fn importing_without_metadata_reports_missing_agents_and_keeps_the_draft() {
         }
     });
     fs::write(&input, machine.to_string()).unwrap();
-    app.on_pick_paths(vec![input]).unwrap();
+    app.on_open_dialog(vec![input]).unwrap();
     app.press("id:wfo-header-import").unwrap();
     app.wait_for("text:/Before publishing.*absent-agent/")
         .unwrap();
@@ -691,7 +691,7 @@ fn overview_uses_the_saved_revision_and_keeps_the_pending_override() {
     edit(&mut app, "/meta/bruk/name", "Local override");
     app.press("id:wfe-header-back").unwrap();
     let path = temp.path().join("saved.json");
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     action(&mut app, "export");
     app.wait_for("Exported workflow JSON").unwrap();
     let FileRequest::SaveDialog(dialog) = app.screen().file_requests().last().unwrap() else {

@@ -336,7 +336,7 @@ states:
         app.wait_for("text:/Private plan 1/").unwrap();
         app.assert_focus_after("tab", "role:button[Save a copy of plan · v1]");
         let copy = temp.path().join("copy.txt");
-        app.on_pick_save_path(Some(copy.clone())).unwrap();
+        app.on_save_dialog(Some(copy.clone())).unwrap();
         app.press_key("enter").unwrap();
         app.wait_for("Saved a verified copy.").unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"Private plan 1\n");
@@ -660,7 +660,7 @@ fn offline_export_selects_two_runs_and_verifies_after_project_removal() {
     app.press("id:artifact-export-preview").unwrap();
     app.wait_for("2 runs · 2 versions · 0 files · 0 bytes · 2 omitted")
         .unwrap();
-    app.on_pick_paths(vec![]).unwrap();
+    app.on_open_dialog(vec![]).unwrap();
     app.press("id:artifact-export-save").unwrap();
     app.wait_for("Export canceled.").unwrap();
     assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
@@ -673,7 +673,7 @@ fn offline_export_selects_two_runs_and_verifies_after_project_removal() {
     app.wait_for("text:/manifest_version/").unwrap();
     app.press("id:artifact-export-text-0").unwrap();
     app.wait_for("text:/pass/").unwrap();
-    app.on_pick_paths(vec![folder.to_owned()]).unwrap();
+    app.on_open_dialog(vec![folder.to_owned()]).unwrap();
     app.press("id:artifact-export-save").unwrap();
     app.wait_for("text:/Saved bruk-artifacts-/").unwrap();
     drop(app);

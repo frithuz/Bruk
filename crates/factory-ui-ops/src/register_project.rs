@@ -3,7 +3,7 @@
 use factory_config::display_with_tilde;
 use factory_types::ProjectId;
 use factory_ui_common::controls::{button, checkbox, input};
-use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use nsh_core::prelude::*;
 
 use factory_store as store;
 use factory_ui_kit::{long_text::TextInRow, palette};
@@ -267,17 +267,15 @@ fn clone_card() -> impl IntoElement {
 
 fn create_card() -> impl IntoElement {
     let browse_location = move || {
-        let mut dialog = OpenDialog::folders()
+        let mut dialog = file_dialog()
             .title("Select Parent Folder")
             .button_label("Use Folder");
         if let Some(dir) = store::create_browse_start_dir() {
             dialog = dialog.directory(dir);
         }
-        let answer = pick_paths(dialog);
+        let answer = dialog.open_folder();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(chosen) = paths.into_iter().next()
-            {
+            if let Ok(Some(chosen)) = answer.await {
                 store::set_create_location_input(&display_with_tilde(&chosen));
             }
         });
@@ -424,17 +422,15 @@ fn link_card() -> impl IntoElement {
     };
 
     let browse_folder = move || {
-        let mut dialog = OpenDialog::folders()
+        let mut dialog = file_dialog()
             .title("Select Repository Folder")
             .button_label("Select Repository");
         if let Some(dir) = store::default_projects_dir_path() {
             dialog = dialog.directory(dir);
         }
-        let answer = pick_paths(dialog);
+        let answer = dialog.open_folder();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(chosen) = paths.into_iter().next()
-            {
+            if let Ok(Some(chosen)) = answer.await {
                 if project_name.with_untracked(|name| name.trim().is_empty())
                     && let Some(folder_name) = chosen.file_name().and_then(|n| n.to_str())
                 {

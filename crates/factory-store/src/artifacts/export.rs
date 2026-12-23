@@ -6,7 +6,7 @@ use super::{
 use crate::secrets::handled_secrets;
 use factory_secrets::HandledSecrets;
 use factory_workflow_runtime::audit::sha256;
-use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use nsh_core::prelude::*;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -246,15 +246,14 @@ impl Preview {
         cancel: Arc<AtomicBool>,
         done: impl FnOnce(Result<String, &'static str>) + 'static,
     ) {
-        let answer = pick_paths(
-            OpenDialog::folders()
-                .title("Export workflow files")
-                .button_label("Export here"),
-        );
+        let answer = file_dialog()
+            .title("Export workflow files")
+            .button_label("Export here")
+            .open_folder();
         Owner::detached().run(|| {
             spawn(async move {
                 let folder = match answer.await {
-                    Ok(paths) => paths.unwrap_or_default().into_iter().next(),
+                    Ok(folder) => folder,
                     Err(_) => return done(Err("Cannot choose a folder.")),
                 };
                 let Some(folder) = folder else {

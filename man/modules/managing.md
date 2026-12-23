@@ -11,9 +11,10 @@ files, contact other hosts and start programs on its own. Bruk checks requests t
 services and applies the usual [agent tool rules](host-guarantees.md) when an agent asks for
 permission. Neither check restricts what the executable can do directly.
 
-1. Choose **Install Module…** and select the folder containing `module.json` or a ZIP. The ZIP
-   can hold the package at its root or in a single enclosing folder. Bruk copies and checks
-   the package in this profile. It reads the description without starting the program.
+1. Choose **Install Module…** and select a ZIP, or the `module.json` in an unpacked module's
+   folder to install that whole folder. The ZIP can hold the package at its root or in a
+   single enclosing folder. Bruk copies and checks the package in this profile. It reads the
+   description without starting the program.
 2. Check the ID, version, origin folder, contributions and requested access. Under
    **Reach the network**, **Any host** permits requests through Bruk to any host.
 3. Choose **Approve All & Turn On** to grant the full request and start the module. Wait for
@@ -38,9 +39,9 @@ Bruk-managed credentials. Some providers can share a login across profiles.
 same. An update with the same ID inherits your approval and on/off choice, even when you
 replace the files by hand. New code or a version change alone won't prompt you again.
 
-- Finish active work. Choose **Replace…** and select a folder or ZIP with the same ID. If the
-  copy or validation fails, the previous package stays in place. For a manual update, replace
-  the entire package folder and choose **Rescan**.
+- Finish active work. Choose **Replace…** and select a ZIP, or the `module.json` in a folder,
+  with the same ID. If the copy or validation fails, the previous package stays in place. For
+  a manual update, replace the entire package folder and choose **Rescan**.
 - If the update requests the same or less access, Bruk grants only what it still requests.
   If it needs more than you approved, it stays inactive. Check **New access in this update**
   for added permissions, another network host, a change to **Any host** or access to your

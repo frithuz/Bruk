@@ -42,7 +42,7 @@ use factory_ui_kit::{
     palette,
 };
 use nsh_base::{SelectEntry, SelectItem};
-use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use nsh_core::prelude::*;
 use serde_json::Value;
 
 /// A settings form keeps drafts and errors between redraws. Create it once
@@ -814,19 +814,17 @@ impl SettingsForm {
             let title = field.label.clone();
             row = row.child(
                 secondary_button("Choose\u{2026}".to_owned(), move || {
-                    let dialog = if pick_directory {
-                        OpenDialog::folders()
+                    let dialog = file_dialog().title(title.clone()).button_label("Choose");
+                    let answer = if pick_directory {
+                        dialog.open_folder()
                     } else {
-                        OpenDialog::files()
+                        dialog.open_file()
                     };
-                    let answer = pick_paths(dialog.title(title.clone()).button_label("Choose"));
                     let on_change = on_change.clone();
                     let id = id.clone();
                     Owner::detached().run(|| {
                         spawn(async move {
-                            if let Ok(Some(paths)) = answer.await
-                                && let Some(path) = paths.into_iter().next()
-                            {
+                            if let Ok(Some(path)) = answer.await {
                                 on_change(
                                     &id,
                                     SettingChange::Value(Some(Value::String(

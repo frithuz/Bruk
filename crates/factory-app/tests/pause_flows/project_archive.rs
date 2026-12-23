@@ -66,7 +66,7 @@ fn linked_and_managed_checkouts_keep_one_registration_across_quit_and_restore() 
 
         let mut app = start_with_db(path.clone());
         assert!(!app.screen().matches(SIDEBAR).unwrap());
-        app.on_pick_paths(vec![root.clone()]).unwrap();
+        app.on_open_dialog(vec![root.clone()]).unwrap();
         app.press_key("mod+o").unwrap();
         app.wait_for("Archived projects").unwrap();
         app.wait_for("text:/is archived. Choose Restore/").unwrap();

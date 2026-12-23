@@ -21,7 +21,7 @@ use factory_workflows::{
     instructions::{InstructionProblem, InstructionSource},
 };
 use nsh_base::{Combobox, ComboboxApi, SelectItem, SelectValue, editor::Editor};
-use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use nsh_core::prelude::*;
 
 use super::{read, tokens::TokenText};
 
@@ -964,15 +964,14 @@ fn included_files() -> impl IntoElement {
     let choose = secondary_button("Choose…".to_owned(), || {
         let root = model::with_agent_editor(|open| open.draft.project_root().to_path_buf());
         let Some(root) = root else { return };
-        let answer = pick_paths(
-            OpenDialog::files()
-                .directory(root)
-                .title("Include a File")
-                .button_label("Include"),
-        );
+        let answer = file_dialog()
+            .directory(root)
+            .title("Include a File")
+            .button_label("Include")
+            .open_file();
         spawn(async move {
             match answer.await {
-                Ok(Some(paths)) => paths.iter().for_each(|path| model::include_file(path)),
+                Ok(Some(path)) => model::include_file(&path),
                 Ok(None) => {}
                 Err(err) => store::set_status_message(format!("Couldn't choose a file: {err}")),
             }

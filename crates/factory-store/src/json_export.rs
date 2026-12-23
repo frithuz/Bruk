@@ -1,10 +1,7 @@
 //! Save a JSON document from a window or menu, even if it closes during the export.
 use std::{fs::File, io, path::Path};
 
-use nsh_core::{
-    file_dialog::{FileFilter, SaveDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 use crate::jobs::{flatten_worker_result, run_in_background};
 
@@ -15,13 +12,12 @@ pub fn export_json_file(
     write: impl FnOnce(&mut File) -> io::Result<()> + Send + 'static,
     report: impl FnOnce(Result<(), String>) + 'static,
 ) {
-    let answer = pick_save_path(
-        SaveDialog::new()
-            .title(title)
-            .file_name(name)
-            .filter(FileFilter::new("JSON", ["json"]))
-            .button_label("Export"),
-    );
+    let answer = file_dialog()
+        .title(title)
+        .file_name(name)
+        .filter(FileFilter::new("JSON", ["json"]))
+        .button_label("Export")
+        .save_file();
     Owner::detached().run(|| {
         spawn(async move {
             let path = match answer.await {

@@ -410,6 +410,9 @@ pub fn combobox(label: impl Into<String>) -> nsh_base::ComboboxElement {
         .input_class("flex-1 min-w-0 text-[12.5px] text-foreground")
         .trigger_button(factory_ui_kit::icons::caret_down(palette::text_muted()))
         .popup_class("rounded-lg border border-border bg-popover p-1 shadow-md")
+        // NSH widens the popup to its widest item, but never narrows it past the field. The rows
+        // wrap or cut long text themselves, so keep them to the field's width.
+        .popup_style(|s| s.w(px(0.0)))
         .list_class("max-h-[400px]")
         .item_class("rounded-md px-2 py-1.5 focus:bg-accent selected:bg-muted disabled:opacity-50")
         .group_class("pl-2 pt-1.5 pb-1 text-xs font-semibold text-muted-foreground")

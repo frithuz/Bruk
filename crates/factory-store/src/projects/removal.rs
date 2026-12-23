@@ -11,10 +11,7 @@ use crate::{
 };
 use factory_storage::{ProjectDatabase, storage::ProjectRemovalImpact};
 use factory_types::ProjectId;
-use nsh_core::{
-    file_dialog::{FileFilter, SaveDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 use std::{
     io::Write,
     path::Path,
@@ -179,16 +176,15 @@ impl ProjectRemoval {
         if !self.current() {
             return set_status_message(CHANGED);
         }
-        let answer = pick_save_path(
-            SaveDialog::new()
-                .title("Export Project Records")
-                .file_name(format!(
-                    "bruk-project-{}.json",
-                    factory_types::current_unix_millis()
-                ))
-                .filter(FileFilter::new("JSON", ["json"]))
-                .button_label("Export"),
-        );
+        let answer = file_dialog()
+            .title("Export Project Records")
+            .file_name(format!(
+                "bruk-project-{}.json",
+                factory_types::current_unix_millis()
+            ))
+            .filter(FileFilter::new("JSON", ["json"]))
+            .button_label("Export")
+            .save_file();
         spawn(async move {
             let path = match answer.await {
                 Ok(Some(path)) => path,

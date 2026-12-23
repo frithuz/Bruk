@@ -38,8 +38,8 @@ The folder is named for the module ID. The ZIP has these same three files at its
 
 1. Open [Bruk Dev](../about/bruk-dev.md) normally to start a fresh session. To keep a test
    profile across launches, give it a new name with `--dev-profile "Greeting Test"`.
-2. Under **Settings › Modules**, choose **Install Module…**. Select `acme.greeting.zip` or the
-   `acme.greeting` folder from the output directory. In a macOS file dialog, press ⇧⌘G and
+2. Under **Settings › Modules**, choose **Install Module…**. Select `acme.greeting.zip` or
+   `acme.greeting/module.json` from the output directory. In a macOS file dialog, press ⇧⌘G and
    paste the directory path.
 3. Review **Greeting**, ID `acme.greeting`, its command, pane and **Keep settings** access.
    Choose **Approve All & Turn On** if you trust the executable. It runs with your own

@@ -900,14 +900,14 @@ fn audit_export_previews_the_interrupted_run_and_does_not_advance_it() {
     app.wait_for_gone("id:audit-preview", RUN_WAIT).unwrap();
     assert!(app.screen().file_requests().is_empty());
 
-    app.on_pick_save_path(None).unwrap();
+    app.on_save_dialog(None).unwrap();
     app.press("id:audit-export").unwrap();
     app.wait_for("id:audit-save").unwrap();
     app.press("id:audit-save").unwrap();
     app.wait_for_gone("id:audit-preview", RUN_WAIT).unwrap();
     assert!(!export.exists());
 
-    app.on_pick_save_path(Some(export.clone())).unwrap();
+    app.on_save_dialog(Some(export.clone())).unwrap();
     app.press("id:audit-export").unwrap();
     app.wait_for("id:audit-save").unwrap();
     app.press("id:audit-save").unwrap();

@@ -85,7 +85,7 @@ fn packaged_themes_require_approval_and_fall_back_to_macos_on_removal() {
     let out = temp.path().join("packages");
     let package = package_example("themes", &out).unwrap();
     let mut app = modules(temp.path());
-    app.on_pick_paths(vec![package.zip]).unwrap();
+    app.on_open_dialog(vec![package.zip]).unwrap();
     app.press(INSTALL).unwrap();
     let approve = "id:prefs-module-acme-themes-approve";
     app.wait_for_within(approve, WAIT).unwrap();
@@ -135,15 +135,15 @@ fn packaged_greeting_uses_the_name_saved_in_each_profile() {
             .unwrap();
     };
     for (launch, package, name) in [
-        (release(temp.path()), &greeting.zip, "Ada"),
-        (named(), &greeting.folder, "Lin"),
-        (fresh(), &greeting.folder, "Sam"),
+        (release(temp.path()), greeting.zip.clone(), "Ada"),
+        (named(), greeting.folder.join("module.json"), "Lin"),
+        (fresh(), greeting.folder.join("module.json"), "Sam"),
     ] {
         let home = launch.profile().unwrap().home().clone();
         let installed = home.modules_dir().join("external/acme.greeting");
         let mut app = open_modules(start_with_launch(launch));
         assert!(!installed.exists());
-        app.on_pick_paths(vec![package.clone()]).unwrap();
+        app.on_open_dialog(vec![package]).unwrap();
         app.press(INSTALL).unwrap();
         app.wait_for_within(approve, WAIT).unwrap();
         let binary = installed.join("bin/greeting");
@@ -192,7 +192,7 @@ fn reviewing_a_local_package_and_declining_it_never_starts_the_executable() {
     notes(&source, "1.2.0", &["notes.example.org"]);
     let mut app = modules(home);
 
-    app.on_pick_paths(vec![]).unwrap();
+    app.on_open_dialog(vec![]).unwrap();
     app.press(INSTALL).unwrap();
     app.wait_until_idle().unwrap();
     assert!(matches!(
@@ -202,7 +202,8 @@ fn reviewing_a_local_package_and_declining_it_never_starts_the_executable() {
     assert!(!app.screen().matches(ROW).unwrap());
     assert!(!app.screen().matches(ERROR).unwrap());
 
-    app.on_pick_paths(vec![source]).unwrap();
+    app.on_open_dialog(vec![source.join("module.json")])
+        .unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
     assert!(app.screen().selected(ROW).unwrap());
@@ -286,7 +287,7 @@ fn a_zip_with_a_non_executable_entrypoint_is_rejected_before_review() {
     let archive = home.join("invalid notes.zip");
     archive_notes(&source, &archive);
     let mut app = modules(home);
-    app.on_pick_paths(vec![archive]).unwrap();
+    app.on_open_dialog(vec![archive]).unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within(ERROR, WAIT).unwrap();
     let messages = app.screen().texts().join(" ");
@@ -307,7 +308,8 @@ fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_ch
     let source = home.join("download");
     notes(&source, "1.2.0", &["notes.example.org"]);
     let mut app = modules(home);
-    app.on_pick_paths(vec![source.clone()]).unwrap();
+    app.on_open_dialog(vec![source.join("module.json")])
+        .unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
     assert!(!app.screen().matches(shortcut).unwrap());
@@ -335,7 +337,7 @@ fn failed_update_preserves_the_live_pane_and_broader_access_preserves_the_off_ch
     notes(&source, "2.0.0", &["notes.example.org", "sync.example.org"]);
     let archive = home.join("notes.zip");
     archive_notes(&source, &archive);
-    app.on_pick_paths(vec![archive]).unwrap();
+    app.on_open_dialog(vec![archive]).unwrap();
     app.press(REPLACE).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
     assert!(app.shows("2.0.0"));
@@ -492,7 +494,8 @@ fn install_window_module(home: &Path) -> App {
     fs::write(source.join("module.json"), package.to_string()).unwrap();
     Peer::Notes.install(&source).unwrap();
     let mut app = modules(home);
-    app.on_pick_paths(vec![source]).unwrap();
+    app.on_open_dialog(vec![source.join("module.json")])
+        .unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
     app.press(APPROVE).unwrap();
@@ -928,7 +931,8 @@ fn external_definitions_follow_replacement_disable_and_removal_in_every_project(
     let source = home.join("download");
     notes_definitions(&source, "1.2.0", "day");
     let mut app = modules(home);
-    app.on_pick_paths(vec![source.clone()]).unwrap();
+    app.on_open_dialog(vec![source.join("module.json")])
+        .unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
     assert!(app.shows("Agents: scribe · Composites: summarize · Workflows: day · Skills: minutes"));
@@ -940,7 +944,8 @@ fn external_definitions_follow_replacement_disable_and_removal_in_every_project(
     notes_definitions(&source, "1.3.0", "week");
     app.press_key("mod+,").unwrap();
     app.wait_for(REPLACE).unwrap();
-    app.on_pick_paths(vec![source]).unwrap();
+    app.on_open_dialog(vec![source.join("module.json")])
+        .unwrap();
     app.press(REPLACE).unwrap();
     app.wait_for_within("1.3.0", WAIT).unwrap();
     app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
@@ -1224,7 +1229,8 @@ fn a_local_provider_follows_the_live_package_in_settings_projects_and_chats() {
         .unwrap();
     let mut app = modules(home);
     scribe(&source, "1.2.0", "Scribe");
-    app.on_pick_paths(vec![source.clone()]).unwrap();
+    app.on_open_dialog(vec![source.join("module.json")])
+        .unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within(APPROVE, WAIT).unwrap();
     app.press(APPROVE).unwrap();
@@ -1262,7 +1268,8 @@ fn a_local_provider_follows_the_live_package_in_settings_projects_and_chats() {
     app.wait_for_within(ROW, WAIT).unwrap();
     app.press(ROW).unwrap();
     app.wait_for_within(REPLACE, WAIT).unwrap();
-    app.on_pick_paths(vec![source]).unwrap();
+    app.on_open_dialog(vec![source.join("module.json")])
+        .unwrap();
     app.press(REPLACE).unwrap();
     app.wait_for_within("1.3.0", WAIT).unwrap();
     app.wait_for_within("text:/^Running ·/", WAIT).unwrap();
@@ -1306,7 +1313,7 @@ fn install_vault(home: &Path) -> App {
     let out = home.join("packages");
     let package = package_example("vault", &out).unwrap();
     let mut app = modules(home);
-    app.on_pick_paths(vec![package.zip]).unwrap();
+    app.on_open_dialog(vec![package.zip]).unwrap();
     app.press(INSTALL).unwrap();
     app.wait_for_within("id:prefs-module-acme-vault-approve", WAIT)
         .unwrap();

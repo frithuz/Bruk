@@ -108,7 +108,7 @@ fn cancel_and_escape_keep_history_and_only_a_fresh_confirmation_deletes() {
     unchanged();
 
     let path = temp.path().join("history.json");
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.open_alert(REMOVE);
     app.choose_alert(EXPORT);
     app.wait_for("Exported project records. Choose Remove again to delete the project.")
@@ -168,7 +168,7 @@ fn canceling_or_failing_to_export_keeps_the_project_and_its_records() {
     let temp = TempDir::new().unwrap();
     let (mut app, db, run, file) = run_with_report(&temp);
     app.press("role:button[Register Project]").unwrap();
-    app.on_pick_save_path(None).unwrap();
+    app.on_save_dialog(None).unwrap();
     app.open_alert(REMOVE);
     app.choose_alert(EXPORT);
     app.wait_until_idle().unwrap();
@@ -177,7 +177,7 @@ fn canceling_or_failing_to_export_keeps_the_project_and_its_records() {
 
     let existing = temp.path().join("existing.json");
     fs::write(&existing, "keep this file").unwrap();
-    app.on_pick_save_path(Some(existing.clone())).unwrap();
+    app.on_save_dialog(Some(existing.clone())).unwrap();
     app.open_alert(REMOVE);
     app.choose_alert(EXPORT);
     app.wait_for("text:/Could not export project records/")

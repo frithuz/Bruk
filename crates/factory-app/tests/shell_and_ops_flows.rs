@@ -686,7 +686,7 @@ fn check_loaded_modules(app: &mut App) {
     app.wait_for("id:prefs-module-row-bruk-github").unwrap();
     app.wait_for("Requested access").unwrap();
     assert!(app.shows("api.github.com"));
-    assert!(app.shows("Install a module folder or ZIP. Rescan to find manual changes in modules/external. Manage agents in Providers."));
+    assert!(app.shows("Install a module's ZIP or the module.json in its folder. Rescan to find manual changes in modules/external. Manage agents in Providers."));
     assert!(app.screen().enabled("id:prefs-module-rescan").unwrap());
     assert!(app.screen().enabled("id:prefs-module-install").unwrap());
     assert!(!app.screen().shows("GitHub Issues & Pull Requests"));

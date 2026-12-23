@@ -897,23 +897,18 @@ pub fn export_overview_workflow(id: &str) {
 }
 
 pub fn import_overview_workflow() {
-    use nsh_core::file_dialog::{FileFilter, OpenDialog};
     let Some((project, root)) = selected_project() else {
         return;
     };
-    let answer = pick_paths(
-        OpenDialog::files()
-            .title(format!("Import workflow into {project} as a draft"))
-            .filter(FileFilter::new("JSON", ["json"]))
-            .button_label("Import"),
-    );
+    let answer = file_dialog()
+        .title(format!("Import workflow into {project} as a draft"))
+        .filter(FileFilter::new("JSON", ["json"]))
+        .button_label("Import")
+        .open_file();
     Owner::detached().run(|| {
         spawn(async move {
             let path = match answer.await {
-                Ok(Some(paths)) => match paths.into_iter().next() {
-                    Some(path) => path,
-                    None => return,
-                },
+                Ok(Some(path)) => path,
                 Ok(None) => return,
                 Err(err) => return set_status_message(format!("Cannot choose a workflow. {err}")),
             };

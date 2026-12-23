@@ -190,13 +190,13 @@ fn licenses_downloads_the_embedded_sbom_and_keeps_the_selected_notice() {
     assert!(app.screen().selected("role:radio[CycloneDX JSON]").unwrap());
     app.tab_to(download);
     let path = tmp.path().join("bruk.cdx.json");
-    app.on_pick_save_path(None).unwrap();
+    app.on_save_dialog(None).unwrap();
     app.press_key("enter").unwrap();
     app.wait_until_idle().unwrap();
     assert!(!path.exists());
     assert!(app.screen().shows("CycloneDX JSON"));
 
-    app.on_pick_save_path(Some(tmp.path().join("missing/bruk.json")))
+    app.on_save_dialog(Some(tmp.path().join("missing/bruk.json")))
         .unwrap();
     app.press(download).unwrap();
     app.wait_for("text:/Couldn’t save the SBOM/").unwrap();
@@ -207,7 +207,7 @@ fn licenses_downloads_the_embedded_sbom_and_keeps_the_selected_notice() {
         app.press(&format!("role:radio[{label}]")).unwrap();
         app.wait_for(filename).unwrap();
         let path = tmp.path().join(filename);
-        app.on_pick_save_path(Some(path.clone())).unwrap();
+        app.on_save_dialog(Some(path.clone())).unwrap();
         app.press(download).unwrap();
         app.wait_for(&format!("Saved the SBOM as {label}."))
             .unwrap();

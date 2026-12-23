@@ -7,10 +7,7 @@ use crate::{
 };
 use factory_storage::{ArtifactAttempt, ArtifactVersion, ProjectDatabase, StorageError};
 use imara_diff::{Algorithm, BasicLineDiffPrinter, Diff, InternedInput, UnifiedDiffConfig};
-use nsh_core::{
-    file_dialog::{FileFilter, SaveDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 use std::{
     io::Write,
     path::Path,
@@ -247,13 +244,12 @@ impl File {
             "bruk-file-{}.{extension}",
             factory_types::current_unix_millis()
         );
-        let answer = pick_save_path(
-            SaveDialog::new()
-                .title("Save a Copy")
-                .file_name(name)
-                .filter(FileFilter::new("Local file", [extension]))
-                .button_label("Save"),
-        );
+        let answer = file_dialog()
+            .title("Save a Copy")
+            .file_name(name)
+            .filter(FileFilter::new("Local file", [extension]))
+            .button_label("Save")
+            .save_file();
         Owner::detached().run(|| {
             spawn(async move {
                 let path = match answer.await {

@@ -18,7 +18,6 @@ use nsh_core::{
         desktop::{MenuItem, set_application_menu},
         reveal_path,
     },
-    file_dialog::OpenDialog,
     prelude::*,
 };
 
@@ -585,17 +584,15 @@ pub(crate) fn archive_selected_project() {
 }
 
 pub(crate) fn open_project_dialog() {
-    let mut dialog = OpenDialog::folders()
+    let mut dialog = file_dialog()
         .title("Open Project Folder")
         .button_label("Open Project");
     if let Some(dir) = store::default_projects_dir_path() {
         dialog = dialog.directory(dir);
     }
-    let answer = pick_paths(dialog);
+    let answer = dialog.open_folder();
     spawn(async move {
-        if let Ok(Some(paths)) = answer.await
-            && let Some(chosen) = paths.into_iter().next()
-        {
+        if let Ok(Some(chosen)) = answer.await {
             store::open_or_register_project_path(&chosen);
             main_window().focus();
         }

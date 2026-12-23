@@ -74,7 +74,7 @@ pub(super) fn verify(
     archive(&zip, peer).map_err(|_| "build fixture ZIP")?;
     app.press_key("mod+,").map_err(|_| "open settings")?;
     click(app, "id:prefs-tab-modules")?;
-    app.on_pick_paths(vec![zip]).map_err(|_| "choose ZIP")?;
+    app.on_open_dialog(vec![zip]).map_err(|_| "choose ZIP")?;
     click(app, "id:prefs-module-install")?;
     app.wait_for_within(APPROVE, LIMIT)
         .map_err(|_| "ZIP review")?;
@@ -88,7 +88,7 @@ pub(super) fn verify(
     for version in [2, 3] {
         let source = root.join(format!("download-{version}"));
         package(&source, version, peer)?;
-        app.on_pick_paths(vec![source])
+        app.on_open_dialog(vec![source.join("module.json")])
             .map_err(|_| "choose replacement")?;
         click(app, REPLACE)?;
         if version == 3 {
@@ -154,7 +154,7 @@ pub(super) fn verify(
     // Leave a module and its descendant ignoring SIGTERM for the real quit hook.
     let source = root.join("download-6");
     package(&source, 6, peer)?;
-    app.on_pick_paths(vec![source])
+    app.on_open_dialog(vec![source.join("module.json")])
         .map_err(|_| "choose hung fixture")?;
     click(app, REPLACE)?;
     running(app, 6)?;

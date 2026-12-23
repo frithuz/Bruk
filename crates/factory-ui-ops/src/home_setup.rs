@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use factory_ui_common::controls::{button, input};
-use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use nsh_core::prelude::*;
 
 use factory_store as store;
 use factory_ui_kit::{icons, palette};
@@ -205,15 +205,12 @@ fn setup_card() -> impl IntoElement {
 }
 
 fn choose_folder() {
-    let answer = pick_paths(
-        OpenDialog::folders()
-            .title("Choose Bruk Folder")
-            .button_label("Use Folder"),
-    );
+    let answer = file_dialog()
+        .title("Choose Bruk Folder")
+        .button_label("Use Folder")
+        .open_folder();
     spawn(async move {
-        if let Ok(Some(paths)) = answer.await
-            && let Some(chosen) = paths.into_iter().next()
-        {
+        if let Ok(Some(chosen)) = answer.await {
             store::set_home_setup_root_input(&factory_config::display_with_tilde(
                 &bruk_folder_for(&chosen),
             ));

@@ -445,7 +445,7 @@ pub(super) fn offline(app: &mut Headless, root: &Path, versions: &[ArtifactVersi
     }
     press(app, "id:artifact-export-contents")?;
     press(app, "id:artifact-export-preview")?;
-    app.on_pick_paths(vec![root.to_owned()])
+    app.on_open_dialog(vec![root.to_owned()])
         .map_err(|_| "offline folder")?;
     press(app, "id:artifact-export-save")?;
     app.wait_for_within("text:/Saved bruk-artifacts-/", LIMIT)

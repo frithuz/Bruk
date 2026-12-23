@@ -5,10 +5,7 @@ use std::sync::{Arc, Mutex};
 pub use factory_storage::AuditPreferences as Preferences;
 use factory_storage::{ProjectDatabase, StorageError, TwoStoreSecrets};
 use factory_types::ProjectId;
-use nsh_core::{
-    file_dialog::{FileFilter, SaveDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 use crate::{
     jobs::{run_in_background, spawn_blocking_task},
@@ -145,13 +142,12 @@ impl Preview {
         // Only a generated filename enters the native dialog. A run id
         // loaded from an older database is not necessarily safe as a path.
         let name = format!("bruk-audit-{}.json", factory_types::current_unix_millis());
-        let answer = pick_save_path(
-            SaveDialog::new()
-                .title("Export Audit Evidence")
-                .file_name(name)
-                .filter(FileFilter::new("JSON", ["json"]))
-                .button_label("Export"),
-        );
+        let answer = file_dialog()
+            .title("Export Audit Evidence")
+            .file_name(name)
+            .filter(FileFilter::new("JSON", ["json"]))
+            .button_label("Export")
+            .save_file();
         Owner::detached().run(|| {
             spawn(async move {
                 let path = match answer.await {

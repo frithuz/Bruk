@@ -3967,15 +3967,13 @@ fn attach_button() -> impl IntoElement {
         .test_id("chat-attach-btn")
         .accessibility_label("Attach files")
         .on_press(|| {
-            let answer = pick_paths(
-                nsh_core::file_dialog::OpenDialog::files()
-                    .multiple(true)
-                    .title("Attach Files")
-                    .button_label("Attach"),
-            );
+            let answer = file_dialog()
+                .title("Attach Files")
+                .button_label("Attach")
+                .open_files();
             spawn(async move {
                 match answer.await {
-                    Ok(Some(paths)) if !paths.is_empty() => store::add_chat_attachments(paths),
+                    Ok(paths) if !paths.is_empty() => store::add_chat_attachments(paths),
                     Ok(_) => {}
                     Err(err) => store::set_status_message(format!("Couldn't choose files: {err}")),
                 }

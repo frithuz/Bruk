@@ -55,7 +55,8 @@ fn install(app: &mut Headless, root: &Path, peer: &ModuleFixture) -> Check {
 
     app.press_key("mod+,").map_err(|_| "open Settings")?;
     press(app, "id:prefs-tab-modules")?;
-    app.on_pick_paths(vec![source]).map_err(|_| "pick folder")?;
+    app.on_open_dialog(vec![source.join("module.json")])
+        .map_err(|_| "pick folder")?;
     press(app, "id:prefs-module-install")?;
     let approve = "id:prefs-module-fixture-parity-approve";
     wait(app, approve)?;

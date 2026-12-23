@@ -574,11 +574,12 @@ fn a_file_is_chosen_from_inside_the_project() {
     let (mut app, repo) = start_offline(&temp);
     open_agents(&mut app);
     new_agent(&mut app, "Helper");
-    app.on_pick_paths(vec![temp.path().join("outside.md")])
+    app.on_open_dialog(vec![temp.path().join("outside.md")])
         .unwrap();
     app.press("id:agent-include-files-choose").unwrap();
     app.wait_for("text:/isn't in this project/").unwrap();
-    app.on_pick_paths(vec![repo.join("docs/style.md")]).unwrap();
+    app.on_open_dialog(vec![repo.join("docs/style.md")])
+        .unwrap();
     app.press("id:agent-include-files-choose").unwrap();
     app.wait_for("id:agent-include-files-row-docs/style.md")
         .unwrap();

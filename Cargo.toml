@@ -145,11 +145,11 @@ core-foundation = "0.10"
 keyring-core = "1.1"
 dbus-secret-service-keyring-store = { version = "1.0", features = ["crypto-rust"] }
 windows-native-keyring-store = "1.1"
-nsh-core = "0.10.1"
-nsh-base = "0.10.1"
-nsh-engine = { version = "0.10.1", default-features = false }
-nsh-testing = { version = "0.10.1", default-features = false }
-nsh-updater = "0.10.1"
+nsh-core = "0.11.0"
+nsh-base = "0.11.0"
+nsh-engine = { version = "0.11.0", default-features = false }
+nsh-testing = { version = "0.11.0", default-features = false }
+nsh-updater = "0.11.0"
 ureq = { version = "3.5", features = ["platform-verifier"] }
 block2 = "0.6"
 objc2 = "0.6"
@@ -166,7 +166,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWindow",
     "objc2-core-foundation",
 ] }
-nsh-platform-macos = { version = "0.10.1", default-features = false, features = [
+nsh-platform-macos = { version = "0.11.0", default-features = false, features = [
     "shader",
     "editor",
     "emoji-picker",
@@ -184,7 +184,11 @@ nsh-platform-macos = { version = "0.10.1", default-features = false, features = 
 # alone leaves the debug app and some tests over that limit. Lightly optimize the
 # largest contributors outside the UI, keeping their full debug info.
 [profile.dev.package]
+factory-acp.opt-level = 1
+factory-module-api.opt-level = 1
+factory-module-sdk.opt-level = 1
 factory-modules.opt-level = 1
+factory-runner.opt-level = 1
 factory-storage.opt-level = 1
 factory-store.opt-level = 1
 factory-workflows.opt-level = 1

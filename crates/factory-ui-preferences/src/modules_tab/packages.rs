@@ -389,7 +389,7 @@ pub(super) fn toolbar() -> View {
         "Updating modules…".to_owned()
     } else {
         page.package_feedback.unwrap_or_else(||
-            "Install a module folder or ZIP. Rescan to find manual changes in modules/external. Manage agents in Providers.".to_owned())
+            "Install a module's ZIP or the module.json in its folder. Rescan to find manual changes in modules/external. Manage agents in Providers.".to_owned())
     };
     let mut buttons = actions();
     if page.package_cancellable {
