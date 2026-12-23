@@ -1,12 +1,18 @@
 # PR mergeability matrix
 
 [Run the workflow](../../.agents/bruk/workflows/pr-mergeability.yaml) to get
-one **Merge** recommendation for a GitHub.com PR. **READY means ready
-to deploy.** Every deployment prerequisite applies before merge, even
-when a manual promotion or feature flag controls exposure.
+one **Merge** recommendation for a GitHub.com PR. **READY** means the
+reviewers found the change ready to deploy, even when a manual promotion
+or feature flag controls exposure.
+
+Repository rules enforce CI separately. The workflow never requests check
+results or GitHub's combined merge status. It can publish while checks are
+pending or failing. Reviewers inspect the code and test assertions for
+defects and missing coverage. A READY recommendation leaves all repository
+requirements in effect.
 
 For a current, open PR the workflow submits **one GitHub comment review**
-with the reasons, reviewed SHAs, Git conflicts, required CI, approvals and
+with the reasons, reviewed SHAs, Git conflicts, approvals and
 a six-row table of final ratings and conclusions. It publishes READY, HOLD
 and BLOCK as advisory feedback.
 It never approves, requests changes, changes code, merges or deploys.
@@ -48,16 +54,14 @@ access to the head checkout. Each produces a private JSON reply. The all-lane
 join waits for every lane. An unavailable lane contributes a missing file so
 its siblings' blockers survive the join.
 
-The next step reads GitHub again and checks the worktree. If the same open
-PR, base, head and other reviewed evidence still match, Bruk refreshes CI
-and the merge status. The four reviews stay pinned. A separate read-only
+The next step reads GitHub again and checks the worktree. The PR must still
+be open and the base, head and other reviewed evidence must match the
+snapshot. A separate read-only
 [Astra assessor](../../.agents/bruk/agents/mergeability-assessor.md) reconciles
-the latest checks with those reviews, applies BLOCK before HOLD, groups
-duplicates, preserves dissent and writes the report. The report step uses
-the same refreshed CI for the READY check and public counts. It uses jq
-to attach the original replies and reject READY for stale evidence, missing
-reviews, unresolved prerequisites or missing deployment safeguards. Any
-blocker wins. Otherwise, an outstanding hold prevents READY.
+the four reviews, groups duplicates, preserves dissent and writes the report.
+The report step uses jq to attach the original replies and reject READY for
+stale evidence, missing reviews, unresolved prerequisites or missing deployment
+safeguards. Any blocker wins. Otherwise, an outstanding hold prevents READY.
 
 The JSON uses `merge` for the single verdict and `summary` for its decisive
 reason. It includes `base`, `head`, `freshness`, `checks`, `findings` and
@@ -73,13 +77,11 @@ table shows one final rating and one short conclusion per check.
 The per-reviewer matrix, evidence, dissent and findings stay in Bruk.
 
 Immediately before submission the workflow verifies the checkout and compares
-the live PR and both SHAs with the evidence used for the assessment. If CI
-changed again, Bruk discards the draft, checks the pin again and regenerates
-the assessment and review body before sending anything. A rejected report,
-unverified read or late change allows one refresh in total. If the PR closes,
-the revision changes or verification still fails, the run fails and the
-report stays local. A push can still race the final request, so check the
-SHAs on the review.
+the live PR and both SHAs with the pinned snapshot. A rejected report,
+unverified read or late change to reviewed evidence allows one refresh in
+total before submission. If the PR closes, the revision changes or verification
+still fails, the run fails and the report stays local. A push can still race
+the final request, so check the SHAs on the review.
 
 The workflow sets `review_status` to `submitted` and records `review_url` only
 when GitHub returns a commented review on the pinned head with a review URL
@@ -88,7 +90,7 @@ PR review history before rerunning. A new run can submit another review.
 
 ## Reassess changes
 
-Start a fresh run after a push, CI change, new finding or mitigation. Keep
+Start a fresh run after a push, new finding or mitigation. Keep
 previous conclusions out of the new review. The assessor highlights changes
 between the pinned snapshot and recheck. To compare two completed reviews
 of the same PR, save their reports as `before.md` and `after.md` and run
@@ -111,14 +113,14 @@ validate the workflow, intake and agents and simulate the chart. It also
 runs the chart's shell commands in a temporary repository with a fake
 `gh`. Reviewer replies and assessor verdicts are scripted. Each unsafe
 fixture also tries an incorrect READY and expects rejection. The tests
-check the exact request and sample body, private-field exclusion, stale
-evidence and ambiguous GitHub responses. Two cases replay run 12 with
-Clippy finishing during review or immediately before submission. Both
-require a single BLOCK review with two of three required checks passing.
+check that all GitHub reads exclude CI and that a review can reach READY
+without check results. They also cover the exact request and sample body,
+private-field exclusion, stale evidence and ambiguous GitHub responses.
 
 | Fixture | Merge |
 |---|---|
 | Low-risk change | READY |
+| Transient read failure before submission | READY after one refresh |
 | One dissenting blocker | BLOCK |
 | Failed reviewer | HOLD |
 | Stale revision | HOLD locally, run fails |
@@ -131,7 +133,7 @@ require a single BLOCK review with two of three required checks passing.
   missing-input warnings for the intentionally optional reviewer files.
   The assessor applies the detailed decision rules. The consistency checks
   cannot establish whether a citation actually supports a judgment.
-- The snapshot includes up to 100 checks, reviews, comments, threads and
+- The snapshot includes up to 100 reviews, comments, threads and
   incoming references each, 20 comments per thread and 25 closing issues.
   Reviewers inspect direct mentions as claims. Links in PR text are never
   followed automatically. Partial evidence or an unverified dependency

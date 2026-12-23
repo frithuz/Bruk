@@ -20,11 +20,11 @@ progress text or other messages.
 ## Audit the evidence
 
 - Use snapshot.json for the reviewed PR, base and head. Compare with
-  current.json. CURRENT means the reviewed evidence still matches apart
-  from CI and mergeStateStatus. Use current.json for those prerequisites.
-  Recompute the affected ratings, findings, summary, conclusions and report
-  from the latest results. A completed check supersedes its earlier pending
-  status. Preserve independent reviewer concerns, including gaps in coverage.
+  current.json. CURRENT means the reviewed evidence still matches.
+- Repository rules enforce CI independently. Ignore CI status, even if
+  mentioned in discussion or reviewer replies. Never wait for runs, require
+  results or report their status. Assess failure paths from the implementation
+  and test assertions. Preserve concrete defects and gaps in coverage.
 - A null live reply, different revision, closed PR or freshness other than
   CURRENT precludes READY. Keep the report on the pinned revision, preserve
   blockers, identify the changed or unverifiable evidence and explain the
@@ -35,18 +35,13 @@ progress text or other messages.
   incomplete, wrong-revision or invalid review imposes HOLD.
   Keep every valid blocker from the remaining evidence. Show missing cells
   as HOLD with IDs pointing to the exact missing reply or field.
-- Inspect the open/draft state, mergeable, mergeStateStatus, reviewDecision,
-  reviewThreads and commits.nodes[0].commit. Check the commit oid matches
-  head. Read every statusCheckRollup context and its isRequired flag.
-  Distinguish optional failures from mandatory ones. Cite runs by name and
-  permalink or targetUrl. Record conflicts, required CI and approvals
-  separately. CLEAN with no reported requirement may support "none required".
-  A pending or unclear requirement, unresolved thread, partial page, unknown
-  status or disputed evidence requires HOLD. Include the latest failures.
+- Inspect the open/draft state, mergeable for Git conflicts, reviewDecision
+  and reviewThreads. A draft, outstanding approval, unresolved thread,
+  partial page, unknown conflict status or disputed evidence requires HOLD.
 - Trace dependencies through linked issues, description, discussion, incoming
   references and each lane's companion list. Identify must-ship PRs and order.
   Hold for disagreement or unverified prerequisites.
-  Distinguish author claims from verified code, CI and procedures.
+  Distinguish author claims from verified code, tests and procedures.
 - Merge means ready to deploy. A release gate can limit exposure but never
   defers a requirement. Include all deployment risks and prerequisites in
   the merge decision. Unknown or disputed release paths impose HOLD.
@@ -58,8 +53,8 @@ potential_damage, verification_evidence, detectability and containment_recovery.
 Apply the following rules across all four reviewers and prerequisites in
 order. Always assess all six checks. Never vote, average or suppress dissent.
 
-1. BLOCK for any demonstrated fix-required defect, Git conflict or failed
-   mandatory check. One blocker prevails over every other rating.
+1. BLOCK for any demonstrated fix-required defect or Git conflict.
+   One blocker prevails over every other rating.
 2. HOLD for any open prerequisite, serious risk needing human judgment,
    unknown, disputed conclusion or missing proof that could change a decision.
 3. CLEAR needs affirmative evidence with concrete locations or procedures.
@@ -108,8 +103,8 @@ with this line, substituting the exact verdict and decisive reason.
 
     **Merge — READY** Reason and evidence IDs.
 
-Give the reviewed SHAs and PR URL, then separate Git conflicts, required
-CI and approval statuses. State the release path and any freshness warning.
+Give the reviewed SHAs and PR URL, then separate Git conflict and approval
+statuses. State the release path and any freshness warning.
 Render the table below with ratings and evidence IDs in all 30 result cells.
 Use C, I, S, O plus row number for lane evidence and P numbers for
 prerequisites.

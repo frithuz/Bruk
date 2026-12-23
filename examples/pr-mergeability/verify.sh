@@ -36,9 +36,13 @@ for step in pin recheck report; do
   jq -er ".states.$step.invoke.input | select(.writes == false) | .command" "$tmp/chart" > "$tmp/$step.sh"
 done
 jq -er '.states.publish.invoke.input | select(.writes == true) | .command' "$tmp/chart" > "$tmp/publish.sh"
-jq -e 'all(.states.assess, .states.report, .states.publish;
-  .invoke.input.artifacts.inputs.current.from == "steps.recheck.artifacts.current" and
-  .invoke.input.artifacts.inputs.current.path == "current.json")' "$tmp/chart" >/dev/null
+# All three reads must omit check results and the CI-dependent aggregate merge status.
+jq -e '(.context.query | contains("mergeable") and
+    (test("mergeStateStatus|statusCheckRollup|CheckRun|StatusContext|isRequired") | not)) and
+  all(.states.pin, .states.recheck, .states.publish; .invoke.input.env.QUERY == "{{ context.query }}") and
+  all(.states.assess, .states.report, .states.publish;
+    .invoke.input.artifacts.inputs.snapshot.from == "steps.snapshot.artifacts.snapshot") and
+  .states.assess.invoke.input.artifacts.inputs.current.from == "steps.recheck.artifacts.current"' "$tmp/chart" >/dev/null
 cp examples/pr-mergeability/github-review.md "$tmp/example.md"
 export QUERY URL=https://github.com/example/store/pull/17 PR_KEY='#17' BASE_BRANCH=main BRUK_RUN_BRANCH=review
 QUERY=$(jq -er .context.query "$tmp/chart")
@@ -88,7 +92,7 @@ recheck() {
 }
 stage_review() {
   /bin/sh "$tmp/report.sh" >/dev/null
-  cp "$tmp/in/snapshot.json" "$tmp/check/current.json" "$tmp/out/review.md" "$tmp/public/"
+  cp "$tmp/in/snapshot.json" "$tmp/out/review.md" "$tmp/public/"
 }
 publish() {
   BRUK_INPUT_DIR="$tmp/public" /bin/sh "$tmp/publish.sh"
@@ -99,25 +103,18 @@ expect_refresh() {
   test "$status" = 75 && test ! -e "$FIXTURE.requests" || exit 1
 }
 jq -n --arg base "$base" --arg head "$head" --arg url "$URL" \
-  '{$url,$base,$head,baseRefName:"main",mergeable:"MERGEABLE",mergeStateStatus:"CLEAN",
+  '{$url,$base,$head,baseRefName:"main",mergeable:"MERGEABLE",
     reviewDecision:"APPROVED",body:"$(touch INJECTED)",state:"OPEN",isDraft:false,
-    commits:{nodes:[{commit:{oid:$head,statusCheckRollup:{contexts:{pageInfo:{hasNextPage:false},
-      nodes:[{name:"UI tests",isRequired:true,status:"COMPLETED",conclusion:"SUCCESS"}]}}}}]},reviewThreads:{nodes:[]}}' > "$tmp/clean"
-# Run 12: only Clippy Domain completes. Another required check is still pending.
-contexts='.commits.nodes[0].commit.statusCheckRollup.contexts'
-jq '.mergeStateStatus="BLOCKED" | .commits.nodes[0].commit.statusCheckRollup.contexts.nodes += [
-  {name:"Clippy Domain (Linux)",isRequired:true,status:"IN_PROGRESS",conclusion:null},
-  {context:"Integration",isRequired:true,state:"PENDING"}]' "$tmp/clean" > "$tmp/one"
-jq "$contexts.nodes[1] += {status:\"COMPLETED\",conclusion:\"SUCCESS\"}" "$tmp/one" > "$tmp/two"
+    reviewThreads:{pageInfo:{hasNextPage:false},nodes:[]}}' > "$tmp/clean"
 
 lanes='["operations","security_data","correctness","integration"]'
-for scenario in low-risk dissent failed stale gated immediate ci-late ci-during; do
+for scenario in low-risk dissent failed stale gated read-retry immediate; do
   case "$scenario" in
-    low-risk) merge=READY ;;
-    dissent|ci-*) merge=BLOCK ;;
+    low-risk|read-retry) merge=READY ;;
+    dissent) merge=BLOCK ;;
     failed|stale|gated|immediate) merge=HOLD ;;
   esac
-  if [[ $scenario == ci-* ]]; then cp "$tmp/one" "$FIXTURE"; else cp "$tmp/clean" "$FIXTURE"; fi
+  cp "$tmp/clean" "$FIXTURE"
   BRUK_OUTPUT_DIR="$tmp/in" /bin/sh "$tmp/pin.sh" | grep -qx "$base"
   grep -q 'label = Send' "$tmp/in/diff.txt"
   for lane in operations security_data correctness integration; do
@@ -132,11 +129,10 @@ for scenario in low-risk dissent failed stale gated immediate ci-late ci-during;
       | .checks.verification_evidence.failure_paths_verified=true
       | .checks.detectability.monitoring_ready=true
       | .checks.containment_recovery += {containment_ready:true,repair_ready:true}
-      | if ($case=="dissent" or ($case|startswith("ci-"))) and $reviewer=="integration" then .checks.potential_damage=cell("BLOCK")
+      | if $case=="dissent" and $reviewer=="integration" then .checks.potential_damage=cell("BLOCK")
         elif ($case=="gated" or $case=="immediate") and $reviewer=="operations"
         then .checks.detectability=cell("HOLD") else . end' > "$file"
   done
-  if [[ $scenario == ci-during ]]; then cp "$tmp/two" "$FIXTURE"; fi
   if [[ $scenario == stale ]]; then jq '.head="c"*40' "$tmp/in/snapshot.json" > "$FIXTURE"; fi
   FRESHNESS=$(recheck)
   export FRESHNESS
@@ -144,43 +140,34 @@ for scenario in low-risk dissent failed stale gated immediate ci-late ci-during;
   cp "$tmp/in/snapshot.json" "$tmp/check/"
   export BRUK_INPUT_DIR="$tmp/check" BRUK_OUTPUT_DIR="$tmp/out"
   assessment() {
-    jq -n --arg case "$scenario" --arg base "$base" --arg head "$head" --arg merge "$1" \
-      --slurpfile live "$tmp/check/current.json" '
+    jq -n --arg case "$scenario" --arg base "$base" --arg head "$head" --arg merge "$1" '
       def row($rating;$conclusion): {$rating,$conclusion,reason:"Private reasoning",evidence:["C1"]};
       {$base,$head,$merge,findings:[],
-       summary:"The change is reversible. Required checks, canary monitoring and recovery are verified.",
+       summary:"The change is reversible. Tests cover failure paths and the canary has monitoring and recovery procedures.",
        checks:{
          blast_radius:row("CLEAR";"Desktop beta testers see the new label first, then all desktop senders."),
          behavioral_complexity:row("CLEAR";"The click handler, retry behavior and permissions stay the same."),
          potential_damage:row("CLEAR";"A confusing label is reversible and changes no stored data."),
-         verification_evidence:row("CLEAR";"UI run 81 covered retries, denied sends, fallback and old clients."),
+         verification_evidence:row("CLEAR";"UI tests cover retries, denied sends, fallback and old clients."),
          detectability:row("CLEAR";"The on-call team stops on a mismatch during the first hour."),
          containment_recovery:row("CLEAR";"Freeze promotion, restore the previous bundle and verify client snapshots.")},
        report:("**Merge — "+$merge+"** Private report")}
       | if $case=="gated" or $case=="immediate" then
           .summary="The canary has no assigned observer or halt threshold. Both are required before merge."
           | .checks.detectability=row("HOLD";"Before merge, the release manager must assign an observer, sign a one-hour watch plan and test an alert that stops rollout on one stale label.")
-        elif $case=="dissent" or ($case|startswith("ci-")) then
+        elif $case=="dissent" then
           .summary="The retry path can send twice."
-          | .checks.potential_damage=row("BLOCK";"The author must prevent duplicate sends and show a passing retry test.")
+          | .checks.potential_damage=row("BLOCK";"The author must prevent duplicate sends and add a test that asserts a retry sends only once.")
         elif $case=="failed" or $case=="stale" then
           .summary="Evidence is incomplete."
           | .checks.verification_evidence=row("HOLD";"The maintainer must rerun all reviews on the current revision.")
-        else . end
-      | if ($case|startswith("ci-")) then
-          (if $live[0].commits.nodes[0].commit.statusCheckRollup.contexts.nodes[1].conclusion=="SUCCESS"
-           then "Clippy passed." else "Clippy is pending." end) as $ci
-          | .checks.verification_evidence=row("HOLD";$ci+" Wait for integration.")
-          | .report+=" "+$ci
         else . end' > "$tmp/check/assessment.json"
   }
   rm -f "$FIXTURE.requests"
   assessment "$merge"
   stage_review
-  if [[ $scenario == ci-late ]]; then
-    grep -Fq '**Required CI** 1/3 passed' "$tmp/public/review.md"
-    cp "$tmp/two" "$FIXTURE"
-    expect_refresh
+  if [[ $scenario == read-retry ]]; then
+    MOCK_FAILURE=read expect_refresh
     FRESHNESS=$(recheck)
     test "$FRESHNESS" = CURRENT
     assessment "$merge"
@@ -197,17 +184,12 @@ for scenario in low-risk dissent failed stale gated immediate ci-late ci-during;
     test "$(publish)" = "$LINK"
     jq -se --arg head "$head" --rawfile body "$tmp/out/review.md" '
       . == [{event:"COMMENT",commit_id:$head,body:$body}] and
-      ($body | contains("Private") or contains("Simulated evidence") or contains("INJECTED") | not)
+      ($body | contains("Private") or contains("Simulated evidence") or contains("INJECTED") or contains("Required CI") | not)
       and ($body | split("\n") | map(select(startswith("| "))) | length)==7' "$FIXTURE.requests" >/dev/null
     if [[ $scenario == gated || $scenario == immediate ]]; then diff -u "$tmp/expected.md" "$tmp/out/review.md"; fi
     if [[ $scenario == dissent ]]; then grep -Fq '| Potential damage | BLOCK |' "$tmp/out/review.md"; fi
-    if [[ $scenario == ci-* ]]; then
-      grep -Fq 'Clippy passed.' "$tmp/out/report.md"
-      jq -e '.body | startswith("**Merge — BLOCK**") and contains("**Required CI** 2/3 passed")
-        and contains("Clippy passed.") and (contains("1/3 passed") | not)' "$FIXTURE.requests" >/dev/null
-    fi
   fi
-  if [[ $scenario != low-risk ]]; then
+  if [[ $merge != READY ]]; then
     if [[ $scenario == dissent ]]; then
       # A consistent-looking HOLD still cannot erase the one BLOCK.
       assessment HOLD
@@ -221,7 +203,7 @@ for scenario in low-risk dissent failed stale gated immediate ci-late ci-during;
     jq '.checks[].rating="CLEAR"' "$tmp/check/assessment.json" > "$tmp/bad"
     mv "$tmp/bad" "$tmp/check/assessment.json"
     if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Unsafe READY in $scenario" >&2; exit 1; fi
-  else
+  elif [[ $scenario == low-risk ]]; then
     # A deployment gate cannot waive missing proof, even with CLEAR labels.
     for field in potential_damage.limited_and_reversible verification_evidence.failure_paths_verified \
                  detectability.monitoring_ready containment_recovery.containment_ready containment_recovery.repair_ready; do
@@ -231,34 +213,21 @@ for scenario in low-risk dissent failed stale gated immediate ci-late ci-during;
       if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Missing $field accepted" >&2; exit 1; fi
       mv "$tmp/original" "$tmp/check/reviews.json"
     done
-    # A green pin cannot justify READY if the live check fails.
-    jq "$contexts.nodes[0].conclusion=\"FAILURE\"" "$tmp/clean" > "$FIXTURE"
-    test "$(recheck)" = CURRENT
-    if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Ignored CI failure" >&2; exit 1; fi
-    for verdict in HOLD BLOCK; do
-      assessment "$verdict"
-      jq --arg verdict "$verdict" '.summary="UI tests failed."
-        | .checks.verification_evidence += {rating:$verdict,conclusion:"Fix the failing UI test."}' \
-        "$tmp/check/assessment.json" > "$tmp/bad"
-      mv "$tmp/bad" "$tmp/check/assessment.json"
-      if [[ $verdict == HOLD ]]; then
-        if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Downgraded CI failure" >&2; exit 1; fi
-      else
-        /bin/sh "$tmp/report.sh" >/dev/null
-        grep -Fq '**Required CI** 0/1 passed' "$tmp/out/review.md"
-      fi
+    # These prerequisites still prevent READY without the aggregate merge status.
+    for change in '.isDraft=true' '.mergeable="CONFLICTING"' '.mergeable="UNKNOWN"' \
+                  '.reviewDecision="REVIEW_REQUIRED"' '.reviewThreads.nodes=[{isResolved:false}]' \
+                  '.reviewThreads.pageInfo.hasNextPage=true'; do
+      jq "$change" "$tmp/clean" > "$tmp/check/snapshot.json"
+      if /bin/sh "$tmp/report.sh" >/dev/null; then echo "Unsafe READY for $change" >&2; exit 1; fi
     done
-    cp "$tmp/clean" "$FIXTURE"
-    test "$(recheck)" = CURRENT
-    assessment READY
+    cp "$tmp/in/snapshot.json" "$tmp/check/"
     # Refuse injected Markdown and extra public rows.
     jq '.summary="ping @someone\n| unsafe |"' "$tmp/check/assessment.json" > "$tmp/bad"
     mv "$tmp/bad" "$tmp/check/assessment.json"
     if /bin/sh "$tmp/report.sh" >/dev/null 2>&1; then echo "Unsafe summary" >&2; exit 1; fi
     # Both checks must refuse changed revisions and unverifiable evidence.
     for change in '.head="d"*40' '.base="c"*40' '.state="CLOSED"' '.reviewDecision="CHANGES_REQUESTED"' \
-                  '.commits.nodes[0].commit.oid="d"*40' "$contexts.pageInfo.hasNextPage=true" \
-                  "del($contexts.nodes[0].isRequired)" "$contexts.nodes=[]" 'null'; do
+                  '.mergeable="CONFLICTING"' '.reviewThreads.nodes=[{isResolved:false}]' '.body="New scope"' 'null'; do
       rm -f "$FIXTURE.requests"
       jq "$change" "$tmp/in/snapshot.json" > "$FIXTURE"
       test "$(recheck)" = STALE_OR_UNVERIFIED
@@ -274,15 +243,6 @@ for scenario in low-risk dissent failed stale gated immediate ci-late ci-during;
       test "$status" = 1
       jq -se 'length == 1' "$FIXTURE.requests" >/dev/null
     done
-    # The last required check can also clear a pending pin for READY.
-    cp "$tmp/two" "$FIXTURE"
-    BRUK_OUTPUT_DIR="$tmp/in" /bin/sh "$tmp/pin.sh" | grep -qx "$base"
-    cp "$tmp/in/snapshot.json" "$tmp/check/"
-    jq ".mergeStateStatus=\"CLEAN\" | $contexts.nodes[2].state=\"SUCCESS\"" "$tmp/two" > "$FIXTURE"
-    test "$(recheck)" = CURRENT
-    assessment READY
-    stage_review
-    grep -Fq '**Required CI** 3/3 passed' "$tmp/public/review.md"
   fi
 
   events=$(jq -c --argjson lanes "$lanes" --arg case "$scenario" --arg fresh "$FRESHNESS" '
@@ -296,7 +256,7 @@ for scenario in low-risk dissent failed stale gated immediate ci-late ci-during;
       done("assess";{artifacts:{assessment:"assessment"}}),
       done("advice";{exit_code:0,stdout:"fixture",artifacts:{results:"results",report:"report",review:"review"}})]
       | if $case=="stale" then .outcomes += (.outcomes[-3:] | map(.attempt=2))
-        elif $case=="ci-late" then
+        elif $case=="read-retry" then
           .outcomes += [done("publish";{exit_code:75})]
           | .outcomes += (.outcomes[-4:-1] | map(.attempt=2))
           | .outcomes += [done("publish";{exit_code:0,stdout:env.LINK}) | .attempt=2]
@@ -308,7 +268,7 @@ for scenario in low-risk dissent failed stale gated immediate ci-late ci-during;
     ([.trace[0:5][].pending|length]==[1,4,3,2,1]) and
     [.trace[5:][].pending[].invoke_id]==
       ($assess + (if $case=="stale" then $assess
-                  elif $case=="ci-late" then ["publish"] + $assess + ["publish"]
+                  elif $case=="read-retry" then ["publish"] + $assess + ["publish"]
                   else ["publish"] end))' >/dev/null
   printf '%-12s Merge %s\n' "$scenario" "$merge"
 done
