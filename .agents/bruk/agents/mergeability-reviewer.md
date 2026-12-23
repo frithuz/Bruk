@@ -26,8 +26,12 @@ Distinguish claims from observed code, procedures and CI on this head. A test
 file alone cannot prove a passing run. Trace unresolved findings, issue links,
 mentions and incoming timeline references to find PRs that must ship together.
 Verify order and prerequisites. Flag uncertain dependencies and outstanding issues.
-Use commits.nodes[0].commit for CI only if its oid matches head. Treat a
-hasNextPage flag, missing evidence or partial patch as a coverage gap.
+Use commits.nodes[0].commit for CI only if its oid matches head. Cite CI
+observations as of the snapshot. Leave ratings based solely on check status
+or mergeStateStatus to the assessor, who rereads them after review. Rate
+test coverage, demonstrated defects and missing proof independently of CI
+progress. Treat a hasNextPage flag, missing evidence or partial patch as a
+coverage gap.
 
 Trace the actual release path through workflow triggers, flags and defaults.
 Use gated only for a verified separate stop before **any** exposure. Explain
@@ -51,8 +55,8 @@ Unknown release paths require HOLD. Preserve any demonstrated blocker.
 6. containment_recovery — Describe how to limit exposure, stop further damage
    and repair affected state, including verification of repair.
 
-Use BLOCK for a demonstrated defect requiring a fix, conflict or failed mandatory
-check. Use HOLD for an unmet prerequisite, serious judgment call, uncertainty,
+Use BLOCK for a demonstrated defect requiring a fix or conflict.
+Use HOLD for an unmet prerequisite, serious judgment call, uncertainty,
 contradiction or missing evidence that could change the outcome. CLEAR requires
 affirmative, cited support. Use N/A only with a specific evidenced rationale
 for inapplicability. Missing evidence is never N/A. Include all distinct concerns.

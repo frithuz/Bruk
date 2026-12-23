@@ -16,7 +16,7 @@ meta:
 context:
   report: ""
   results_file: ""
-  review_status: skipped
+  review_status: pending
   review_url: ""
   retries: 0
   # Reads use the same literal query. PR text never becomes shell or GraphQL source.
@@ -262,13 +262,36 @@ states:
           live="$BRUK_OUTPUT_DIR/current.json"
           if ! gh api graphql --hostname github.com -f query="$QUERY" -f owner="${repo%/*}" \
               -f repo="${repo#*/}" -F number="${URL##*/}" --jq '.data.repository.pullRequest' > "$live" ||
-             ! jq -e 'type == "object"' "$live" >/dev/null; then
+             ! jq -se 'length == 1 and (.[0] | type == "object")' "$live" >/dev/null; then
             printf 'null\n' > "$live"
           fi
           head=$(git rev-parse --verify HEAD)
           status=$(git -c core.fsmonitor=false status --porcelain --untracked-files=all)
-          if test -z "$status" && jq -e --arg head "$head" '.head == $head and .state == "OPEN"' "$live" >/dev/null &&
-             cmp -s "$BRUK_INPUT_DIR/snapshot.json" "$live"; then
+          # Only CI and its derived merge status can be refreshed without new code reviews.
+          if test -z "$status" && jq -e --arg head "$head" --slurpfile pin "$BRUK_INPUT_DIR/snapshot.json" '
+            def reviewed: del(.commits.nodes[0].commit.statusCheckRollup, .mergeStateStatus);
+            def required:
+              [.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
+               | select(.isRequired) | .name // .context];
+            def valid_check:
+              (.isRequired | type == "boolean") and
+              (if has("name") then
+                 (.name | type == "string") and
+                 (if .conclusion == null then (.status | type == "string" and . != "COMPLETED")
+                  else (.conclusion | type == "string") and (.status == null or .status == "COMPLETED") end)
+               else (.context | type == "string") and (.state | type == "string") end);
+            def verified_ci:
+              .commits.nodes[0].commit |
+              .oid == $head and has("statusCheckRollup") and
+              (if .statusCheckRollup == null then
+                 $pin[0].commits.nodes[0].commit.statusCheckRollup == null
+               else .statusCheckRollup.contexts |
+                 .pageInfo.hasNextPage == false and (.nodes | type == "array") and
+                 all(.nodes[]; valid_check)
+               end);
+            .head == $head and .state == "OPEN" and
+            reviewed == ($pin[0] | reviewed) and (.mergeStateStatus | type == "string") and
+            verified_ci and (($pin[0] | required) - required == [])' "$live" >/dev/null; then
             printf 'CURRENT\n'
           else
             printf 'STALE_OR_UNVERIFIED\n'
@@ -299,6 +322,8 @@ states:
           Synthesize the four joined reviews. The freshness check returned
           {{ steps.recheck.stdout }}. The pinned merge base is {{ steps.snapshot.stdout }}.
           Read snapshot.json, current.json and reviews.json in BRUK_INPUT_DIR.
+          For CURRENT, reassess CI and merge status from current.json and use
+          those results in the verdict, conclusions, summary and local report.
           Return the complete assessment in one JSON reply.
         artifacts:
           inputs:
@@ -335,7 +360,8 @@ states:
           set -eu
           cd "$BRUK_INPUT_DIR"
           # Keep the original reviewer objects. Reject contradictory or stale readiness.
-          jq -e --slurpfile pr snapshot.json --slurpfile lanes reviews.json --arg fresh "$FRESHNESS" '
+          jq -e --slurpfile pr snapshot.json --slurpfile live current.json \
+            --slurpfile lanes reviews.json --arg fresh "$FRESHNESS" '
             def complete:
               .state == "OPEN" and .isDraft == false and .mergeable == "MERGEABLE" and
               .mergeStateStatus == "CLEAN" and (.reviewDecision == null or .reviewDecision == "APPROVED") and
@@ -344,6 +370,9 @@ states:
               .commits.nodes[0].commit.oid == .head and
               all(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?;
                 .isRequired == false or (.isRequired == true and (.conclusion // .state) == "SUCCESS"));
+            def failed_required_check:
+              any(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?;
+                .isRequired and ((.conclusion // .state) | . == "FAILURE" or . == "ERROR" or . == "TIMED_OUT"));
             def present: type == "string" and test("\\S");
             def verdict:
               [.checks[].rating] as $ratings |
@@ -377,10 +406,11 @@ states:
             | select(.base == $pr[0].base and .head == $pr[0].head)
             | select((.checks | keys) == $keys)
             | select(.merge == verdict and preserves)
+            | select($fresh != "CURRENT" or .merge == "BLOCK" or ($live[0] | failed_required_check | not))
             | .merge as $merge
             | select(.report | startswith("**Merge — " + $merge + "**"))
             | select(.merge != "READY" or
-                ($fresh == "CURRENT" and ($pr[0] | complete) and (.reviewers | to_entries | all(
+                ($fresh == "CURRENT" and ($live[0] | complete) and (.reviewers | to_entries | all(
                   .key == .value.reviewer and .value.base == $pr[0].base and
                   .value.head == $pr[0].head and (.value.checks | keys) == $keys and
                   (.value.release.mode == "gated" or .value.release.mode == "immediate") and
@@ -389,7 +419,7 @@ states:
             | del(.report)' assessment.json > "$BRUK_OUTPUT_DIR/results.json"
           jq -er .report assessment.json > "$BRUK_OUTPUT_DIR/report.md"
           # Only final ratings and short public text go into the GitHub body.
-          jq -er --slurpfile snapshot snapshot.json '
+          jq -er --slurpfile live current.json '
             def public:
               if type == "string" and test("\\S") and length <= 320 and
                  (test("[[:cntrl:]<>|`@\\[\\]\\\\*_~]|://") | not)
@@ -417,7 +447,8 @@ states:
             "",
             "Base `\(.base)` · Head `\(.head)`",
             "",
-            ($snapshot[0] | prerequisites),
+            (if .freshness == "CURRENT" then ($live[0] | prerequisites)
+             else "**GitHub evidence** Stale or unverified" end),
             "",
             "| Check | Result | Conclusion |",
             "|---|---|---|",
@@ -432,6 +463,7 @@ states:
         artifacts:
           inputs:
             snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
+            current: {from: steps.recheck.artifacts.current, path: current.json, media_type: application/json}
             reviews: {from: steps.recheck.artifacts.reviews, path: reviews.json, media_type: application/json}
             assessment: {from: steps.assess.artifacts.assessment, path: assessment.json, media_type: application/json}
           outputs:
@@ -456,7 +488,7 @@ states:
     always:
       - guard: {type: bruk.when, params: {expr: "trim(steps.recheck.stdout) == 'CURRENT'"}}
         target: publish
-      - target: done
+      - target: refresh
   publish:
     meta: {bruk: {name: Submit the summary as a GitHub comment review}}
     invoke:
@@ -470,6 +502,7 @@ states:
         artifacts:
           inputs:
             snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
+            current: {from: steps.recheck.artifacts.current, path: current.json, media_type: application/json}
             review: {from: steps.advice.artifacts.review, path: review.md, media_type: text/markdown}
         command: |
           set -eu
@@ -477,32 +510,41 @@ states:
           export GIT_OPTIONAL_LOCKS=0 GH_PROMPT_DISABLED=1
           repo=${URL#https://github.com/}
           repo=${repo%/pull/*}
-          pr="$BRUK_INPUT_DIR/snapshot.json"
-          head=$(jq -er --arg url "$URL" '
-            select(.url == $url and .state == "OPEN")
-            | .head | select(test("^[0-9a-f]{40}$"))' "$pr") || exit 75
+          assessed="$BRUK_INPUT_DIR/current.json"
+          head=$(jq -er --arg url "$URL" --slurpfile pin "$BRUK_INPUT_DIR/snapshot.json" '
+            select(.url == $url and .state == "OPEN" and .base == $pin[0].base and
+                   .head == $pin[0].head and .commits.nodes[0].commit.oid == .head)
+            | .head | select(test("^[0-9a-f]{40}$"))' "$assessed") || exit 75
           # Only a failure before the write may request a fresh assessment.
           status=$(git -c core.fsmonitor=false status --porcelain --untracked-files=all) || exit 75
           test -z "$status" && test "$(git rev-parse --verify HEAD)" = "$head" || exit 75
           live=$(gh api graphql --hostname github.com -f query="$QUERY" -f owner="${repo%/*}" \
             -f repo="${repo#*/}" -F number="${URL##*/}" --jq '.data.repository.pullRequest') || exit 75
-          printf '%s\n' "$live" | cmp -s - "$pr" || exit 75
+          # Any change since assessment, including CI progress, needs a new assessment and body.
+          printf '%s\n' "$live" | jq -se --slurpfile assessed "$assessed" '. == $assessed' >/dev/null || exit 75
           # Never replay a POST after an ambiguous failure. Bind to the exact reviewed commit.
           request=$(jq -en --arg head "$head" --rawfile body "$BRUK_INPUT_DIR/review.md" \
             'select($body | test("\\S")) | {event:"COMMENT",commit_id:$head,body:$body}') || exit 1
           result=$(printf '%s\n' "$request" |
             gh api --hostname github.com --method POST "repos/$repo/pulls/${URL##*/}/reviews" --input -) || exit 1
-          printf '%s\n' "$result" | jq -er --arg head "$head" --arg url "$URL" '
+          printf '%s\n' "$result" | jq -ser --arg head "$head" --arg url "$URL" '
+            select(length == 1) | .[0] |
             select(.state == "COMMENTED" and .commit_id == $head)
-            | .html_url | select(startswith($url + "#pullrequestreview-"))' || exit 1
+            | ($url + "#pullrequestreview-") as $prefix
+            | .html_url | select(startswith($prefix) and (ltrimstr($prefix) | test("^[1-9][0-9]*\\z")))' || exit 1
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && len(trim(event.output.stdout ?? '')) > 0"}}
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                event.output.exit_code == 0 &&
+                starts_with(trim(event.output.stdout ?? ''), inputs.pull_request.url + '#pullrequestreview-')
           actions:
             - {type: bruk.assign, params: {field: review_url, value: "{{ trim(event.output.stdout) }}"}}
             - {type: bruk.assign, params: {field: review_status, value: submitted}}
           target: done
         - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 75"}}
-          target: retry
+          target: refresh
         - target: publication_failed
       onError: {target: publication_failed}
   publication_failed:
@@ -514,8 +556,23 @@ states:
           GitHub review submission unconfirmed. Check the PR review history and
           gh permissions before rerunning to avoid a duplicate. The local report,
           results and review body are in the advice step.
+  refresh:
+    # Only paths that have not attempted a POST can return to recheck.
+    always:
+      - guard: {type: bruk.attempts_left, params: {field: retries, limit: 1}}
+        actions: [{type: bruk.increment, params: {field: retries}}]
+        target: recheck
+      - target: evidence_failed
+  evidence_failed:
+    invoke:
+      id: unverified_evidence
+      src: bruk.fail
+      input:
+        message: >-
+          No GitHub review submitted. The open PR, pinned revision, clean checkout
+          or GitHub evidence changed or could not be verified after a refresh.
+          See the advice step for the local report and results. Verify the PR and rerun.
   retry:
-    # Refresh once before publication so the assessor can explain changed evidence.
     always:
       - guard: {type: bruk.attempts_left, params: {field: retries, limit: 1}}
         actions: [{type: bruk.increment, params: {field: retries}}]
@@ -527,9 +584,9 @@ states:
       src: bruk.fail
       input:
         message: >-
-          Merge HOLD. The maintainer must check the evidence and
+          Merge HOLD. No GitHub review submitted. Check the evidence and
           assessment artifacts, resolve missing or contradictory results and
-          rerun for a complete report on matching revisions.
+          rerun on matching revisions. Earlier local reports remain in the advice step.
   done: {type: final}
 output:
   report: "{{ context.report }}"

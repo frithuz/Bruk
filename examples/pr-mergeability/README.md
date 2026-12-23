@@ -26,12 +26,13 @@ for the same fictional release gate.
    token private. See [shell credentials](../../man/projects/environment.md#git-and-github-in-shell-steps).
 3. In **Workflows**, reload definitions, select **PR mergeability matrix**,
    choose **Run…** and select the required **pull_request**.
-4. Follow `review_url` when `review_status` is `submitted`. A `skipped`
-   result means the PR was closed, stale or unverifiable. Check the tips
-   and evidence before starting a new run.
+4. On success, follow `review_url` to the submitted review. A successful
+   run means GitHub confirmed the comment. The merge recommendation may
+   still be HOLD or BLOCK.
 5. Open **Return the Markdown report and original JSON reviews** in run
    history for `report.md`, `results.json` and the public body `review.md`.
-   The chart returns the full Markdown in `report` and the JSON artifact
+   Saved reports remain available there if publication fails. On success
+   the chart also returns the full Markdown in `report` and the JSON artifact
    version in `results_file`.
 
 ## How the review works
@@ -47,11 +48,14 @@ access to the head checkout. Each produces a private JSON reply. The all-lane
 join waits for every lane. An unavailable lane contributes a missing file so
 its siblings' blockers survive the join.
 
-The next step reads GitHub again and checks the worktree. A separate read-only
+The next step reads GitHub again and checks the worktree. If the same open
+PR, base, head and other reviewed evidence still match, Bruk refreshes CI
+and the merge status. The four reviews stay pinned. A separate read-only
 [Astra assessor](../../.agents/bruk/agents/mergeability-assessor.md) reconciles
-the evidence, applies BLOCK before HOLD, groups duplicates, preserves dissent
-and writes the report. The report step uses jq to check consistency and
-attach the original replies. It rejects READY for stale evidence, missing
+the latest checks with those reviews, applies BLOCK before HOLD, groups
+duplicates, preserves dissent and writes the report. The report step uses
+the same refreshed CI for the READY check and public counts. It uses jq
+to attach the original replies and reject READY for stale evidence, missing
 reviews, unresolved prerequisites or missing deployment safeguards. Any
 blocker wins. Otherwise, an outstanding hold prevents READY.
 
@@ -68,15 +72,19 @@ the pinned head as `commit_id` and the fixed event `COMMENT`. The public
 table shows one final rating and one short conclusion per check.
 The per-reviewer matrix, evidence, dissent and findings stay in Bruk.
 
-Immediately before submission the workflow checks the checkout and compares
-the live PR, both SHAs and GitHub evidence with the original snapshot.
-A rejected report or late change allows one refresh and reassessment of the
-same pinned reviews. Stale results stay local and cannot return READY. A
-push can still race the final request, so check the SHAs on the review.
+Immediately before submission the workflow verifies the checkout and compares
+the live PR and both SHAs with the evidence used for the assessment. If CI
+changed again, Bruk discards the draft, checks the pin again and regenerates
+the assessment and review body before sending anything. A rejected report,
+unverified read or late change allows one refresh in total. If the PR closes,
+the revision changes or verification still fails, the run fails and the
+report stays local. A push can still race the final request, so check the
+SHAs on the review.
 
-The workflow checks the returned review state, commit and URL. If it cannot
-confirm submission, the run fails without repeating the POST. Check the PR
-review history before rerunning. A new run can submit another review.
+The workflow sets `review_status` to `submitted` and records `review_url` only
+when GitHub returns a commented review on the pinned head with a review URL
+for this PR. Otherwise the run fails without repeating the POST. Check the
+PR review history before rerunning. A new run can submit another review.
 
 ## Reassess changes
 
@@ -104,14 +112,16 @@ runs the chart's shell commands in a temporary repository with a fake
 `gh`. Reviewer replies and assessor verdicts are scripted. Each unsafe
 fixture also tries an incorrect READY and expects rejection. The tests
 check the exact request and sample body, private-field exclusion, stale
-suppression, changed evidence and ambiguous GitHub responses.
+evidence and ambiguous GitHub responses. Two cases replay run 12 with
+Clippy finishing during review or immediately before submission. Both
+require a single BLOCK review with two of three required checks passing.
 
 | Fixture | Merge |
 |---|---|
 | Low-risk change | READY |
 | One dissenting blocker | BLOCK |
 | Failed reviewer | HOLD |
-| Stale revision | HOLD |
+| Stale revision | HOLD locally, run fails |
 | Separate gate, missing monitoring | HOLD |
 | Immediate exposure, missing monitoring | HOLD |
 

@@ -19,11 +19,16 @@ progress text or other messages.
 
 ## Audit the evidence
 
-- Use snapshot.json for the reviewed base, head, PR and GitHub evidence.
-  Compare with current.json. A null live reply, any changed evidence or a
-  freshness result other than CURRENT precludes READY.
-  Preserve known blockers. Identify each change, both old and new tips
-  and the need for a fresh review. Never transfer findings to a newer SHA.
+- Use snapshot.json for the reviewed PR, base and head. Compare with
+  current.json. CURRENT means the reviewed evidence still matches apart
+  from CI and mergeStateStatus. Use current.json for those prerequisites.
+  Recompute the affected ratings, findings, summary, conclusions and report
+  from the latest results. A completed check supersedes its earlier pending
+  status. Preserve independent reviewer concerns, including gaps in coverage.
+- A null live reply, different revision, closed PR or freshness other than
+  CURRENT precludes READY. Keep the report on the pinned revision, preserve
+  blockers, identify the changed or unverifiable evidence and explain the
+  need for a fresh review. Never transfer findings to a newer SHA.
 - reviews.json has independent slots correctness, integration, security_data
   and operations. Check the reviewer ID, both SHAs, claimed and verified
   intent, companions, cited release path and all six checks. A null, failed,
