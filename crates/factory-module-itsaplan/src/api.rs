@@ -218,6 +218,8 @@ pub(crate) enum ApiError {
     /// `GET /me` says the key doesn't sign anyone in: it's wrong or revoked, or its account is
     /// deactivated.
     NotSignedIn { host: String },
+    /// The answer isn't the issue that was asked for; `message` says so for people.
+    WrongIssue { message: String },
 }
 
 impl ApiError {
@@ -228,6 +230,17 @@ impl ApiError {
                 error: HttpError::Cancelled,
                 ..
             }
+        )
+    }
+
+    /// Whether It's a Plan refused the key: it's no longer accepted, or can't do this any more.
+    pub(crate) fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 401 | 403,
+                ..
+            } | Self::NotSignedIn { .. }
         )
     }
 
@@ -247,7 +260,7 @@ impl ApiError {
                 error: HttpError::Network { message, .. },
             } => sentence(&format!("Couldn't reach It's a Plan at {host}: {message}")),
             Self::Http { error, .. } => sentence(&capitalized(&error.to_string())),
-            Self::Status { message, .. } => message.clone(),
+            Self::Status { message, .. } | Self::WrongIssue { message } => message.clone(),
             Self::RateLimited { retry_after } => format!(
                 "It's a Plan is limiting this API key's requests: try again {}.",
                 retry_after.map_or_else(|| "in a minute".to_owned(), describe_wait)

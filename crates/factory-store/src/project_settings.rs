@@ -335,19 +335,22 @@ impl Workflows {
     }
 }
 
-/// Save the choice without reclassifying previously synced work.
+/// Save the choice without reclassifying previously synced work. The next sync
+/// checks all of it once.
 pub fn save_project_completion_states(
     source_id: &ProjectSourceId,
     kind: factory_types::WorkKind,
     states: BTreeMap<String, String>,
 ) -> bool {
-    edit_project_routing("save completion states", |_, settings, _| {
+    edit_project_routing("save completion states", |_, settings, queue| {
         settings
             .sources
             .settings_mut(source_id)
             .ok_or_else(|| format!("Source '{}' is no longer configured.", source_id.as_str()))?
             .set_completion_states(kind, states)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        queue.check_all_closed_work(source_id, kind);
+        Ok(())
     })
 }
 

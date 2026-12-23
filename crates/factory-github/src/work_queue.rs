@@ -382,6 +382,86 @@ impl MergeHistory {
     }
 }
 
+/// How far the checks of one source and kind's older closed work have come.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ClosedChecks {
+    /// The number looked up last. The next sync goes on below it.
+    last: Option<u32>,
+    /// Look up all of it on the next sync, for a new choice of what counts as done.
+    all: bool,
+}
+
+/// How much older closed work a sync looks up per source and kind.
+const CLOSED_LOOKUPS_PER_SYNC: usize = 20;
+
+/// The work a queue knows from one source, for a sync to look up when the source's list leaves
+/// it out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownWork {
+    /// Looked up on every sync.
+    always: BTreeSet<WorkKey>,
+    /// Older closed work of each kind, looked up a little at a time.
+    closed: BTreeMap<WorkKind, ClosedTurns>,
+}
+
+impl KnownWork {
+    /// The numbers to look up on every sync.
+    pub fn always(&self, source: &ProjectSourceId, kind: WorkKind) -> impl Iterator<Item = u32> {
+        self.always
+            .iter()
+            .filter(move |key| key.kind == kind && &key.source_id == source)
+            .map(|key| key.number)
+    }
+
+    pub fn closed(&self, kind: WorkKind) -> ClosedTurns {
+        self.closed.get(&kind).cloned().unwrap_or_default()
+    }
+}
+
+/// Every key is looked up.
+impl From<&BTreeSet<WorkKey>> for KnownWork {
+    fn from(keys: &BTreeSet<WorkKey>) -> Self {
+        Self {
+            always: keys.clone(),
+            closed: BTreeMap::new(),
+        }
+    }
+}
+
+impl From<&KnownWork> for KnownWork {
+    fn from(known: &KnownWork) -> Self {
+        known.clone()
+    }
+}
+
+/// One sync's turn at a source and kind's older closed work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClosedTurns {
+    /// All of it, in the order it's looked up.
+    numbers: Vec<u32>,
+    /// Whether this sync looks up all of it.
+    all: bool,
+    taken: usize,
+    last: Option<u32>,
+}
+
+impl ClosedTurns {
+    pub fn numbers(&self) -> &[u32] {
+        &self.numbers
+    }
+
+    /// Whether this sync still looks up `number`, which then counts as looked up. Ask only for
+    /// work the list left out, in the order of [`Self::numbers`].
+    pub fn take(&mut self, number: u32) -> bool {
+        if !self.all && self.taken == CLOSED_LOOKUPS_PER_SYNC {
+            return false;
+        }
+        self.taken += 1;
+        self.last = Some(number);
+        true
+    }
+}
+
 /// Complete work queue state for one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectWorkQueue {
@@ -413,6 +493,10 @@ pub struct ProjectWorkQueue {
     /// visible during a sync or lookup failure, but cannot start automatically.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     verified_work: BTreeSet<WorkKey>,
+    /// How far each source and kind's checks of older closed work have come. Kept in memory
+    /// only: they may start over after a relaunch.
+    #[serde(skip)]
+    closed_checks: BTreeMap<(ProjectSourceId, WorkKind), ClosedChecks>,
     #[serde(default)]
     unmatched_details: BTreeMap<WorkKey, (String, String)>,
     #[serde(default)]
@@ -547,6 +631,7 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
         }
     }
@@ -818,6 +903,7 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
             sync_backlog: vec![
                 WorkQueueItem {
@@ -971,6 +1057,7 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
         }
     }
@@ -1077,6 +1164,7 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
         }
     }
@@ -1145,6 +1233,7 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
         }
     }
@@ -1476,13 +1565,82 @@ impl ProjectWorkQueue {
     }
 
     /// Reserve the source for a fresh check before any other worker can
-    /// finish and start work from this project.
-    pub fn begin_source_sync(&mut self, source: &ProjectSourceId) -> BTreeSet<WorkKey> {
+    /// finish and start work from this project. The older closed work it
+    /// gives moves on only once [`Self::finish_closed_checks`] is called.
+    pub fn begin_source_sync(&mut self, source: &ProjectSourceId) -> KnownWork {
         if let Some(complete) = self.merges.sources.get_mut(source) {
             *complete = false;
         }
         self.verified_work.retain(|key| &key.source_id != source);
-        self.tracked_keys(source)
+        let intakes: Vec<_> = self.intakes.iter().collect();
+        let (always, older_closed) = self.split_tracked(source, &intakes);
+        let mut closed: BTreeMap<WorkKind, ClosedTurns> = BTreeMap::new();
+        // Highest numbers first.
+        for key in older_closed.iter().rev() {
+            closed.entry(key.kind).or_default().numbers.push(key.number);
+        }
+        for (kind, turns) in &mut closed {
+            let Some(checks) = self.closed_checks.get(&(source.clone(), *kind)) else {
+                continue;
+            };
+            turns.all = checks.all;
+            if let Some(last) = checks.last {
+                let next = turns.numbers.partition_point(|number| *number >= last);
+                turns.numbers.rotate_left(next);
+            }
+        }
+        KnownWork { always, closed }
+    }
+
+    /// Note what a sync whose list succeeded looked up, so the next one goes on from there.
+    pub fn finish_closed_checks(
+        &mut self,
+        source: &ProjectSourceId,
+        kind: WorkKind,
+        turns: &ClosedTurns,
+    ) {
+        let checks = self
+            .closed_checks
+            .entry((source.clone(), kind))
+            .or_default();
+        checks.last = turns.last.or(checks.last);
+        // A choice saved while a normal sync was running still needs its own full check.
+        checks.all &= !turns.all;
+    }
+
+    /// Look up all the source's closed work of this kind on its next sync, so a new choice of
+    /// what counts as done reaches older items straight away.
+    pub fn check_all_closed_work(&mut self, source: &ProjectSourceId, kind: WorkKind) {
+        self.closed_checks
+            .entry((source.clone(), kind))
+            .or_default()
+            .all = true;
+    }
+
+    /// The source's known work: first what needs a fresh answer each time, then the older closed
+    /// work that waits its turn. Work needs a fresh answer when it isn't closed, its card is
+    /// outside Done, or one of `intakes` repeats its completion.
+    fn split_tracked(
+        &self,
+        source: &ProjectSourceId,
+        intakes: &[&ProjectIntake],
+    ) -> (BTreeSet<WorkKey>, BTreeSet<WorkKey>) {
+        let outside_done: BTreeSet<_> = self
+            .items
+            .iter()
+            .filter(|item| item.stage != WorkQueueStage::Done)
+            .map(|item| &item.work_key)
+            .collect();
+        self.tracked_keys(source).into_iter().partition(|key| {
+            let closed = self.closed_work.get(key);
+            closed.is_none()
+                || outside_done.contains(key)
+                || intakes.iter().any(|row| {
+                    row.source_id == key.source_id
+                        && row.kind == key.kind
+                        && Self::intake_eligible(closed, row)
+                })
+        })
     }
 
     /// A completed item may start only through its verified winning intake.
@@ -1561,7 +1719,8 @@ impl ProjectWorkQueue {
     }
 
     /// Read the draft and its possible predecessors from a settings snapshot
-    /// with the unsaved intake already added or edited in place.
+    /// with the unsaved intake already added or edited in place. Closed work
+    /// that no intake would take counts as last seen, without a lookup.
     pub fn preview_intake(
         &self,
         id: IntakeId,
@@ -1584,9 +1743,15 @@ impl ProjectWorkQueue {
             .chain([draft])
             .cloned()
             .collect();
-        let known = self
-            .tracked_keys(scope.source_id)
-            .into_iter()
+        // The draft counts as enabled even when it's saved turned off.
+        let enabled_draft = ProjectIntake {
+            enabled: true,
+            ..draft.clone()
+        };
+        let intakes: Vec<_> = self.intakes.iter().chain([&enabled_draft]).collect();
+        let (always, older_closed) = self.split_tracked(scope.source_id, &intakes);
+        let known = always
+            .union(&older_closed)
             .filter(|key| scope.contains(key))
             .map(|key| key.number);
         let mut complete = true;
@@ -1600,16 +1765,22 @@ impl ProjectWorkQueue {
                 Ok(page)
             },
             known,
-            |number| match lookup(WorkTarget {
-                kind: scope.kind,
-                number,
-            }) {
-                Ok(issue) => {
-                    issue.filter(|issue| issue.work_kind() == scope.kind && issue.number == number)
-                }
-                Err(error) => {
-                    lookup_error = Some(error);
-                    None
+            |number| {
+                let key = scope.key(number);
+                let answer = match self.snapshot(&key) {
+                    Some(issue) if older_closed.contains(&key) => Ok(Some(issue.clone())),
+                    _ => lookup(WorkTarget {
+                        kind: scope.kind,
+                        number,
+                    }),
+                };
+                match answer {
+                    Ok(issue) => issue
+                        .filter(|issue| issue.work_kind() == scope.kind && issue.number == number),
+                    Err(error) => {
+                        lookup_error = Some(error);
+                        None
+                    }
                 }
             },
         )?;

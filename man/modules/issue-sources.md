@@ -229,6 +229,9 @@ when you supply a timestamp.
 A run ending on open work puts the item in **Worked on**. The run outcome is independent
 of tracker completion. Active runs continue, and manually stopped items stay in Worked on.
 Bruk calls `lookup_work` for known items missing from discovery, even after a complete list.
+It checks open work on every sync, along with cards outside Done and completions an enabled
+intake can repeat. It checks other closed work up to 20 items per source and kind on each sync,
+so a change to an old closed item can take several syncs to show.
 Return the current state and any known completion time. An error or `Ok(None)` leaves the
 previous record in place.
 
