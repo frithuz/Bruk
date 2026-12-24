@@ -2308,22 +2308,12 @@ fn run_through_module(
             env.control.requeue_steering(steering.to_vec());
             return Err(RunnerError::HeldAtGate);
         }
-        // The session couldn't be put on the version its agent is pinned to. Nothing was sent, a
-        // conversation's reply included, so the run stops before the step and can go on from there.
-        if let SessionEnd::NotOpened(HostError::Agent(AgentError::ModelUnavailable { model })) =
-            &end
-        {
-            env.control.requeue_steering(steering.to_vec());
-            let hold = AgentHold::session_model(&provider.label(), &env.redactor.redact(model));
-            return Err(hold_before_session(
-                env,
-                step,
-                &bundle,
-                step_index,
-                node_path,
-                hold,
-                "model_unavailable",
-            ));
+        // Holds the run below, once what opening the session changed is noted.
+        if matches!(
+            end,
+            SessionEnd::NotOpened(HostError::Agent(AgentError::ModelUnavailable { .. }))
+        ) {
+            break end;
         }
         if reopening
             && matches!(
@@ -2396,6 +2386,24 @@ fn run_through_module(
         .and_then(|snapshot| snapshot.changes_redacted(|text| env.redactor.redact(text)))
     {
         effects.settings_change = note_settings_change(env, step, &transcript, change);
+    }
+    // The session couldn't be put on the version its agent is pinned to. Nothing was sent, a
+    // conversation's reply included, so the run stops before the step and can go on from there.
+    if !stopped
+        && let SessionEnd::NotOpened(HostError::Agent(AgentError::ModelUnavailable { model })) =
+            &end
+    {
+        env.control.requeue_steering(steering.to_vec());
+        let hold = AgentHold::session_model(&provider.label(), &env.redactor.redact(model));
+        return Err(hold_before_session(
+            env,
+            step,
+            &bundle,
+            step_index,
+            node_path,
+            hold,
+            "model_unavailable",
+        ));
     }
     // What the read-only check after the turn found and put back reaches the transcript however
     // the turn ended (BRUK-131): in a turn that finishes, as the step's failure.

@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     AcpConnection, ConfigSetting, ConfigValue, EventFilter, OpenKind, SessionOpen,
-    adapter::{find_option, offered_choice},
+    adapter::{find_option, is_on_model, offered_choice},
     connection::{EarlyMessage, Shared},
     content,
     error::{CallError, mentions},
@@ -1362,6 +1362,16 @@ impl AcpConnection {
                     "{label} wouldn't set `{}` to `{value}`: {err}",
                     setting.option_id
                 ));
+            }
+        }
+        // An agent can take the setting and still be on another model, or have moved the alias it
+        // was set to. What it reports once everything is set has to be the version itself.
+        if let Some(model) = pinned {
+            let options = lock(&core.state).options.clone();
+            if !find_option(&options, &["model"], "model")
+                .is_some_and(|option| is_on_model(option, model))
+            {
+                return Err(unavailable(model, "not_selected"));
             }
         }
         Ok(())

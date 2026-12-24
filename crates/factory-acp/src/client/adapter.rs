@@ -441,6 +441,15 @@ pub(crate) fn offered_choice<'a>(option: &'a SessionConfigOption, model: &str) -
     offered_model(model, choices.map(|c| (c.value.as_str(), c.label.as_str())))
 }
 
+/// Whether the choice `option`, the agent's model option, is on stands for `model`
+/// ([`offered_model`]).
+pub(crate) fn is_on_model(option: &SessionConfigOption, model: &str) -> bool {
+    let current = option.current_value.as_str();
+    let choice = option.choices.iter().find(|c| c.value == current);
+    let label = choice.map_or("", |c| c.label.as_str());
+    offered_model(model, [(current, label)]).is_some()
+}
+
 /// The model, the reasoning effort and the overrides the agent has options for, in that order.
 /// Settings the agent has no option for are left out.
 ///

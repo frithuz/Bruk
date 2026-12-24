@@ -214,6 +214,8 @@ struct Config {
     terminal_login: Option<TerminalLogin>,
     stderr_on_start: Vec<String>,
     refused_options: Vec<String>,
+    /// The value a session is on after `session/set_config_option` for an option, whatever was asked.
+    settled_options: Vec<(String, Value)>,
     /// Boolean options are `on`/`off` selects to a client that doesn't declare
     /// `session.configOptions.boolean`.
     booleans_only_when_declared: bool,
@@ -347,6 +349,7 @@ impl FakeAcpAgent {
                     terminal_login: None,
                     stderr_on_start: Vec::new(),
                     refused_options: Vec::new(),
+                    settled_options: Vec::new(),
                     booleans_only_when_declared: false,
                     start_mcp_servers: false,
                     leave_mcp_servers_running: false,
@@ -600,6 +603,14 @@ impl FakeAcpAgent {
         lock(&self.inner.config)
             .refused_options
             .push(option_id.into());
+    }
+
+    /// From now on, `session/set_config_option` for `option_id` succeeds but leaves the session on
+    /// `value`, as an agent that accepts a model and runs another.
+    pub fn settle_option_on(&self, option_id: impl Into<String>, value: impl Into<Value>) {
+        lock(&self.inner.config)
+            .settled_options
+            .push((option_id.into(), value.into()));
     }
 
     /// Sends a `session/update` with this `update` object for `session_id` now, from the process
@@ -1701,7 +1712,11 @@ impl Proc {
                 &format!("Invalid value for {option_id}: {value}"),
             );
         }
-        option["currentValue"] = value;
+        let settled = config
+            .settled_options
+            .iter()
+            .find(|(id, _)| id == option_id);
+        option["currentValue"] = settled.map_or(value, |(_, value)| value.clone());
         let options = session.options.clone();
         drop(world);
         self.respond(id, json!({ "configOptions": options }));

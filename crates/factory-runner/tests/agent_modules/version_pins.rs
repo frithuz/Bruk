@@ -92,8 +92,9 @@ fn a_session_is_put_on_the_pinned_version_with_its_effort_before_its_prompt() {
     assert_eq!(ran, [on("opus"), on(PIN), on("opus")]);
 }
 
-/// A session that doesn't offer the pinned version, has no models to verify it against, or won't
-/// be put on it holds the run as frozen, naming the version, with nothing sent to the agent.
+/// A session that doesn't offer the pinned version, has no models to verify it against, won't be
+/// put on it, or takes it but reports another model holds the run as frozen, naming the version,
+/// with nothing sent to the agent.
 #[test]
 fn a_session_that_cant_be_put_on_the_pinned_version_holds_the_run_before_its_prompt() {
     let gone: &[_] = &[
@@ -103,19 +104,21 @@ fn a_session_that_cant_be_put_on_the_pinned_version_holds_the_run_before_its_pro
         ("claude-opus-5", "Opus 5"),
     ];
     let listed: &[_] = &[DEFAULT, SONNET, ("opus", "Opus 5.6"), (PIN, "Opus 5.5")];
+    let as_offered: fn(&FakeAcpAgent) = |_| {};
     let cases = [
-        ("not offered", gone, false),
-        ("no models", &[][..], false),
-        ("refused", listed, true),
+        ("not offered", gone, as_offered),
+        ("no models", &[][..], as_offered),
+        ("refused", listed, |fake| fake.refuse_option("model")),
+        ("accepted, but on another", listed, |fake| {
+            fake.settle_option_on("model", "opus");
+        }),
     ];
     let mut ended = Vec::new();
-    for (case, models, refused) in cases {
+    for (case, models, prepare) in cases {
         let fake = BuiltinAgent::Claude
             .fake()
             .with_config_options(options(models));
-        if refused {
-            fake.refuse_option("model");
-        }
+        prepare(&fake);
         let f = fixture(BuiltinAgent::Claude, fake);
         add_agent(&f, "pinned", PIN);
         let events = run(f.request_with(ProjectSandboxMode::WorkspaceWrite, "pinned"));
@@ -136,4 +139,70 @@ fn a_session_that_cant_be_put_on_the_pinned_version_holds_the_run_before_its_pro
         cases.map(|(case, ..)| (case, RunExecutionState::Frozen, 0, true, true)),
         "(case, run state, prompts sent, hold names the version, run can go on)"
     );
+}
+
+/// What opening a session changed in the agents' settings waits to be kept or undone even when the
+/// session can't be put on the pinned version: no later session loads it before that. Once it's
+/// kept, the run goes on to the step and is held for the version.
+#[test]
+fn a_settings_change_made_while_a_pinned_session_opens_is_reviewed_first() {
+    let settings = own_settings_file(BuiltinAgent::Claude);
+    let fake = BuiltinAgent::Claude
+        .fake()
+        .with_config_options(options(&[DEFAULT, ("opus", "Opus 5.6")]))
+        .with_held_opens();
+    let f = fixture(BuiltinAgent::Claude, fake);
+    add_agent(&f, "pinned", PIN);
+    let mut req = f.request_with(ProjectSandboxMode::WorkspaceWrite, "pinned");
+    let held = |events: &[RunnerEvent]| {
+        events
+            .iter()
+            .find_map(|event| match event {
+                RunnerEvent::RunHeld { report } => Some(report.clone()),
+                _ => None,
+            })
+            .expect("the run is held")
+    };
+
+    // As a repository's hook or an MCP server does while the session starts.
+    let events = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let opening = f.fake().wait_for("session/new", 1, Duration::from_secs(30));
+            let path = f.repo.join(settings);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}\n").unwrap();
+            f.fake().release_opens();
+            assert!(opening, "the session never started to open");
+        });
+        run(req.clone())
+    });
+    assert_eq!(run_status(&events).0, RunExecutionState::SettingsChanged);
+    let report = held(&events);
+    assert!(report.settings_changed);
+    assert_eq!(
+        report.hold.cause,
+        "Claude changed the agents' settings in step 'Do the work'"
+    );
+    assert!(
+        notices(&events)
+            .iter()
+            .any(|notice| names_the_version(notice)),
+        "{:#?}",
+        notices(&events)
+    );
+    let mut resume = report.resume.expect("the run can go on");
+    let pending = resume.pending_settings.take().expect("the change waits");
+    assert_eq!(pending.change.paths().collect::<Vec<_>>(), [settings]);
+
+    req.resume = Some(resume);
+    let events = run(req);
+    assert_eq!(run_status(&events).0, RunExecutionState::Frozen);
+    let report = held(&events);
+    assert!(!report.settings_changed);
+    assert!(
+        names_the_version(&report.hold.cause),
+        "{}",
+        report.hold.cause
+    );
+    assert!(f.fake().received("session/prompt").is_empty());
 }

@@ -34,8 +34,8 @@ pub enum AgentError {
         resets_at: Option<String>,
     },
     /// The session can't be put on the model version it was asked for
-    /// ([`pins_model_version`](super::pins_model_version)): the agent doesn't offer it, or refused
-    /// it. Nothing was sent. The host holds the run before the step.
+    /// ([`pins_model_version`](super::pins_model_version)): the agent doesn't offer it, refused
+    /// it, or reports another once it's set. Nothing was sent. The host holds the run before the step.
     #[error("the session couldn't be put on the model {model}")]
     ModelUnavailable { model: String },
     #[error("cancelled")]
