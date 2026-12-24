@@ -841,11 +841,13 @@ impl<'a> Driver<'a> {
                 work.id.log_fields(), job.index, work.invoke_id.escape_debug());
             format!("Worker for {} terminated unexpectedly", work.src)
         })?;
+        let mut settings_cause = None;
         if let Some(mut change) = result.settings_change {
             if let Some((lane, dir)) = lane {
                 change.lane = Some(lane);
                 change.dir = Some(dir);
             }
+            settings_cause = Some(change.cause());
             self.host.pending_settings.push(change);
         }
         if matches!(result.outcome, Err(RunnerError::OperationInterrupted)) {
@@ -888,6 +890,17 @@ impl<'a> Driver<'a> {
                     End::Held
                 });
                 hold.ahead = controls::agents(self.env.request, &self.session)?;
+                // Held before the step, after its session changed the agents' settings while it
+                // opened: they are reviewed first, as `check_access` has it for every agent step.
+                if hold.step_status().is_none()
+                    && let Some(cause) = settings_cause
+                {
+                    hold.hold = AgentHold {
+                        needs_sign_in: false,
+                        cause,
+                    };
+                    hold.settings_changed = true;
+                }
                 self.held.get_or_insert(hold);
                 self.journal.undispatched(&work.id);
                 return self.save(Phase::Running);

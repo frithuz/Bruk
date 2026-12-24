@@ -147,8 +147,9 @@ pub struct RunHeldAt {
     /// (BRUK-131): what its agent did, for people to read after its name ("checked out `fix` in
     /// place of `main`"). Going on runs it again.
     pub moved: Option<String>,
-    /// Set when the run stopped before the agent step `before` because an earlier step changed the
-    /// agents' settings, hooks or rules (BRUK-154), which the run's resume keeps
+    /// Set when the run stopped before the agent step `before` because an earlier step, or its own
+    /// session as it opened, changed the agents' settings, hooks or rules (BRUK-154), which the
+    /// run's resume keeps
     /// ([`RunResume::pending_settings`]) until someone keeps the change or puts those files back.
     pub settings_changed: bool,
     /// Set when the run is held at the join of the parallel block `before` names, as its lanes'
