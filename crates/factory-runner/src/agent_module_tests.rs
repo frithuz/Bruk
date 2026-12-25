@@ -1793,6 +1793,98 @@ fn a_session_that_doesnt_open_in_time_offers_to_try_again_whatever_its_servers_a
     );
 }
 
+/// What a session that didn't open in time changed in the agents' settings is reviewed before
+/// another session opens: the run is held for it rather than offering to try again. Once it's kept,
+/// the step opens its session.
+#[test]
+fn a_session_that_changed_settings_but_didnt_open_in_time_is_reviewed_before_another_opens() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Worked."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // As a repository's hook does while the session starts.
+    let opens = Arc::new(AtomicU32::new(0));
+    let check: Arc<OpenCheck> = Arc::new(move |request: &SessionStartRequest| {
+        (opens.fetch_add(1, Ordering::SeqCst) == 0).then(|| {
+            let settings = request.working_dir.join(".claude");
+            fs::create_dir_all(&settings).unwrap();
+            fs::write(settings.join("settings.json"), "{}\n").unwrap();
+            AgentError::Timeout {
+                after_secs: Some(60),
+            }
+        })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("work", "done", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let timed_out = |event: &RunnerEvent| matches!(event, RunnerEvent::SessionOpenTimedOut { .. });
+    let events = run_with(req.clone(), |control, event| {
+        if timed_out(event) {
+            control.stop();
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
+    assert!(!events.iter().any(timed_out));
+    assert_eq!(lock(&rec.starts).len(), 1);
+    assert!(
+        notices(&events, 0).iter().any(|notice| notice.starts_with(
+            "Claude didn't open the session within 60 s, so the run stopped before this step."
+        )),
+        "{:?}",
+        notices(&events, 0)
+    );
+    let report = held(&events);
+    assert!(report.settings_changed);
+    let mut resume = report.resume.expect("it can go on");
+    assert!(resume.pending_settings.take().is_some());
+
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    assert_eq!(lock(&rec.starts).len(), 2);
+}
+
+/// A session can leave the version it's pinned to between opening and its prompt. The prompt isn't
+/// sent, so the run is held before the step, naming the version, rather than failing.
+#[test]
+fn a_prompt_refused_for_its_model_version_holds_the_run_before_the_step() {
+    const PIN: &str = "claude-opus-5-5";
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let turns = Arc::new(AtomicU32::new(0));
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        if turns.fetch_add(1, Ordering::SeqCst) == 0 {
+            let model = PIN.to_owned();
+            return Err(AgentError::ModelUnavailable { model });
+        }
+        turn.send(AgentEvent::message("Worked."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("work", "done", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req.clone(), |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    let report = held(&events);
+    assert!(report.hold.cause.contains(PIN), "{}", report.hold.cause);
+
+    req.resume = report.resume;
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+}
+
 #[test]
 fn stop_while_a_step_waits_for_a_server_stops_the_run() {
     let temp = tempfile::tempdir().unwrap();

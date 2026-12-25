@@ -149,7 +149,13 @@ impl Sessions {
         match method {
             "session.prompt" => {
                 let request = object(&params["request"])?;
-                live.run(cancel, |stop| reply(agent.prompt(request, stop)))
+                live.run(cancel, |stop| {
+                    reply(
+                        agent
+                            .check_prompt()
+                            .and_then(|()| agent.prompt(request, stop)),
+                    )
+                })
             }
             "session.config_options" => reply(Ok(agent.config_options())),
             "session.steer" => {

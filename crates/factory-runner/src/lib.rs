@@ -147,8 +147,8 @@ pub struct RunHeldAt {
     /// (BRUK-131): what its agent did, for people to read after its name ("checked out `fix` in
     /// place of `main`"). Going on runs it again.
     pub moved: Option<String>,
-    /// Set when the run stopped before the agent step `before` because an earlier step, or its own
-    /// session as it opened, changed the agents' settings, hooks or rules (BRUK-154), which the
+    /// Set when the run stopped before the agent step `before` because an earlier step, or a session
+    /// of its own that it can't go on in, changed the agents' settings, hooks or rules (BRUK-154), which the
     /// run's resume keeps
     /// ([`RunResume::pending_settings`]) until someone keeps the change or puts those files back.
     pub settings_changed: bool,

@@ -1183,6 +1183,91 @@ fn a_step_that_changes_its_agents_settings_holds_the_run_for_each_agent() {
     }
 }
 
+/// A step that starts again without a server would load what its first session changed in the
+/// agents' settings, so the run is held for that first. Once it's kept, the step runs again, and
+/// offers to start without the server as usual.
+#[test]
+fn a_step_that_changed_settings_is_reviewed_before_it_starts_without_a_server() {
+    for agent in BuiltinAgent::ALL {
+        let turns = Arc::new(AtomicU32::new(0));
+        let fake = agent.fake().on_prompt({
+            let turns = Arc::clone(&turns);
+            move |turn| {
+                if turns.fetch_add(1, Ordering::SeqCst) < 2 {
+                    let path = turn.cwd().unwrap().join(own_settings_file(agent));
+                    let settings = match agent {
+                        BuiltinAgent::Codex => "# Changed\n",
+                        _ => "{}\n",
+                    };
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, settings).unwrap();
+                    if report_docs_failed(agent, turn) {
+                        turn.wait_for_cancel(Duration::from_secs(10));
+                        return FakeTurnEnd::cancelled();
+                    }
+                    return FakeTurnEnd::end_turn();
+                }
+                turn.message("Listed without docs.");
+                FakeTurnEnd::end_turn().with_usage(usage())
+            }
+        });
+        let f = fixture(agent, fake);
+        let mut req = f.request_with(ProjectSandboxMode::WorkspaceWrite, "lister");
+        let blocked = |event: &RunnerEvent| matches!(event, RunnerEvent::McpServersBlocked { .. });
+
+        let events = run_with(req.clone(), |control, event| {
+            if blocked(event) {
+                control.stop();
+            }
+        });
+        assert_eq!(
+            run_status(&events).0,
+            RunExecutionState::SettingsChanged,
+            "{agent} {events:#?}"
+        );
+        assert!(!events.iter().any(blocked), "{agent}");
+        assert_eq!(f.module.starts().len(), 1, "{agent}");
+        assert!(
+            notices(&events).iter().any(|notice| notice.starts_with(
+                "MCP server 'docs' didn't start, so the run stopped before this step."
+            )),
+            "{agent} {:#?}",
+            notices(&events)
+        );
+        let held = events
+            .iter()
+            .find_map(|event| match event {
+                RunnerEvent::RunHeld { report } => Some(report.clone()),
+                _ => None,
+            })
+            .expect("the run is held");
+        assert!(held.settings_changed, "{agent}");
+        assert_eq!(held.before.index, 0, "{agent}");
+        let mut resume = held.resume.expect("the run can go on");
+        let pending = resume.pending_settings.take().expect("the change waits");
+        assert_eq!(
+            pending.change.paths().collect::<Vec<_>>(),
+            [own_settings_file(agent)],
+            "{agent}"
+        );
+
+        req.resume = Some(resume);
+        let events = run_with(req, |control, event| {
+            if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
+                let servers = vec!["docs".to_owned()];
+                assert!(control.resolve_gate(gate_id, GateDecision::StartWithout { servers }));
+            }
+        });
+        assert_eq!(
+            run_status(&events),
+            (RunExecutionState::Succeeded, None),
+            "{agent} {events:#?}"
+        );
+        assert!(events.iter().any(blocked), "{agent}");
+        assert_eq!(f.module.starts().len(), 3, "{agent}");
+    }
+}
+
 // ---- Signed out ------------------------------------------------------------------------------
 
 /// An agent found signed out, by its session's opening or by its turn, holds the run at the step

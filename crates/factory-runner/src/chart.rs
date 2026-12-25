@@ -890,8 +890,8 @@ impl<'a> Driver<'a> {
                     End::Held
                 });
                 hold.ahead = controls::agents(self.env.request, &self.session)?;
-                // Held before the step, after its session changed the agents' settings while it
-                // opened: they are reviewed first, as `check_access` has it for every agent step.
+                // Held before the step, after a session of its own changed the agents' settings:
+                // they are reviewed first, as `check_access` has it for every agent step.
                 if hold.step_status().is_none()
                     && let Some(cause) = settings_cause
                 {

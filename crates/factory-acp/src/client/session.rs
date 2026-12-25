@@ -264,6 +264,9 @@ pub(crate) struct SessionCore {
     /// The mode the adapter keeps the session in
     /// ([`session_mode`](super::AcpAdapter::session_mode)).
     mode: Option<String>,
+    /// The model version the session was asked for by its full ID ([`pins_model_version`]): it's
+    /// on that version, or it's sent nothing.
+    pinned: Option<String>,
     state: Mutex<State>,
     permissions: Arc<Mutex<Permissions>>,
 }
@@ -281,6 +284,34 @@ impl SessionCore {
                 diagnostic_id(self.id())
             ),
         );
+    }
+
+    /// The error of a session that can't be put on `model`, the version it's pinned to, or left it.
+    fn model_unavailable(&self, model: &str, reason: &str) -> AgentError {
+        self.log(
+            LogLevel::Warn,
+            &format!(
+                "acp.session.model_unavailable model={} err={reason}",
+                diagnostic_id(model)
+            ),
+        );
+        AgentError::ModelUnavailable {
+            model: model.to_owned(),
+        }
+    }
+
+    /// Fails unless the session is on the version it's pinned to, if it is to one, going by the
+    /// options the agent last reported.
+    fn check_model(&self, state: &State) -> Result<(), AgentError> {
+        let Some(model) = self.pinned.as_deref() else {
+            return Ok(());
+        };
+        if find_option(&state.options, &["model"], "model")
+            .is_some_and(|option| is_on_model(option, model))
+        {
+            return Ok(());
+        }
+        Err(self.model_unavailable(model, "not_selected"))
     }
 
     fn emit(&self, events: Vec<AgentEvent>) {
@@ -1114,6 +1145,10 @@ impl AcpConnection {
             mcp_servers,
             require_mcp_approval: request.require_mcp_approval,
             mode: adapter.session_mode(request),
+            pinned: request
+                .model
+                .clone()
+                .filter(|model| pins_model_version(model)),
             state: Mutex::new(State {
                 phase: Phase::Opening {
                     drop_history: kind == OpenKind::Load && !request.replay_history,
@@ -1295,29 +1330,14 @@ impl AcpConnection {
         }
         let options = lock(&core.state).options.clone();
         // A session asked for one version of a model runs on that version or not at all.
-        let pinned = request
-            .model
-            .as_deref()
-            .filter(|model| pins_model_version(model));
+        let pinned = core.pinned.as_deref();
         let model_option = find_option(&options, &["model"], "model");
-        let unavailable = |model: &str, err: &str| {
-            core.log(
-                LogLevel::Warn,
-                &format!(
-                    "acp.session.model_unavailable model={} err={err}",
-                    diagnostic_id(model)
-                ),
-            );
-            AgentError::ModelUnavailable {
-                model: model.to_owned(),
-            }
-        };
         if let Some(model) = pinned
             && model_option
                 .and_then(|option| offered_choice(option, model))
                 .is_none()
         {
-            return Err(unavailable(model, "not_offered"));
+            return Err(core.model_unavailable(model, "not_offered"));
         }
         for setting in adapter.config_settings(request, &options) {
             if mode_option.as_deref() == Some(setting.option_id.as_str()) {
@@ -1331,7 +1351,9 @@ impl AcpConnection {
                         // The agent's answer that it won't take the model.
                         AgentError::Other { .. }
                         | AgentError::Protocol { .. }
-                        | AgentError::Unsupported { .. } => unavailable(model, err.kind()),
+                        | AgentError::Unsupported { .. } => {
+                            core.model_unavailable(model, err.kind())
+                        }
                         // The rest say what else is wrong, whichever model it was asked for.
                         _ => err,
                     });
@@ -1367,15 +1389,7 @@ impl AcpConnection {
         }
         // An agent can take the setting and still be on another model, or have moved the alias it
         // was set to. What it reports once everything is set has to be the version itself.
-        if let Some(model) = pinned {
-            let options = lock(&core.state).options.clone();
-            if !find_option(&options, &["model"], "model")
-                .is_some_and(|option| is_on_model(option, model))
-            {
-                return Err(unavailable(model, "not_selected"));
-            }
-        }
-        Ok(())
+        core.check_model(&lock(&core.state))
     }
 }
 
@@ -1417,6 +1431,8 @@ impl AgentSession for AcpSession {
                     self.label()
                 )));
             }
+            // It can have left the version it's pinned to since the session opened.
+            core.check_model(&state)?;
             state.events.begin_turn();
             state.turn = Some(Turn {
                 snapshot: None,
@@ -1509,11 +1525,15 @@ impl AgentSession for AcpSession {
 
     fn steer(&self, note: &str) -> Result<(), AgentError> {
         let core = &self.core;
-        if lock(&core.state).turn.is_none() {
-            return Err(AgentError::other(format!(
-                "no {} turn is running, so there's nothing to steer",
-                self.label()
-            )));
+        {
+            let state = lock(&core.state);
+            if state.turn.is_none() {
+                return Err(AgentError::other(format!(
+                    "no {} turn is running, so there's nothing to steer",
+                    self.label()
+                )));
+            }
+            core.check_model(&state)?;
         }
         let mut params = json!({
             "sessionId": core.id(),

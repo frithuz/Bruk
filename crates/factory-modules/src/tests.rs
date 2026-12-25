@@ -3886,6 +3886,30 @@ fn two_accounts_keep_session_settings_and_access_checks_separate() {
     assert_eq!(lock(&f.agent.starts).len(), 2);
 }
 
+/// A session that isn't on its pinned version gives that error instead of sending the prompt, so
+/// the prompt can still go later. Any other error can come once the agent has it.
+#[test]
+fn only_a_prompt_refused_for_its_model_version_wasnt_sent() {
+    let model = "claude-opus-5-5".to_owned();
+    let message = "Signed out".to_owned();
+    for (error, not_sent) in [
+        (AgentError::ModelUnavailable { model }, true),
+        (AgentError::AuthRequired { message }, false),
+    ] {
+        let failing = error.clone();
+        let f = host_with(FakeAgent::new(
+            "fake",
+            AgentCapabilities::new(),
+            Arc::new(move |_: &Turn<'_>| Err(failing.clone())),
+        ));
+        let (session, _) = open(&f, request(&f, SandboxMode::FullAccess));
+        let refused = session
+            .prompt(PromptRequest::text("hello"), &CancelToken::new())
+            .unwrap_err();
+        assert_eq!(refused.not_sent, not_sent, "{error:?}");
+    }
+}
+
 /// BRUK-917: an automatic session needs a login its check confirms, whoever manages it.
 #[test]
 fn automatic_sessions_need_a_confirmed_login_whoever_manages_it() {
