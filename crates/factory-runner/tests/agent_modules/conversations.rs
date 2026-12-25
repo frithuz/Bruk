@@ -570,6 +570,86 @@ fn a_conversation_whose_pinned_version_is_gone_holds_the_run_before_its_reply() 
     );
 }
 
+/// A reply isn't lost when its session can't be set up for now, here as the agent is out of quota
+/// when Bruk asks for the pinned version. The run waits with the reply and the other lane's
+/// question, and Resume sends the reply once, in the same session.
+#[test]
+fn a_reply_waits_while_its_session_cant_be_set_up_and_is_then_sent_once() {
+    use version_pins::{PIN, options};
+    const LIMIT: &str = "You've reached your usage limit";
+
+    let agent = BuiltinAgent::Claude;
+    let fake = agent
+        .fake()
+        .starting_mcp_servers()
+        .with_config_options(options(&[("opus", "Opus 5.6"), (PIN, "Opus 5.5")]))
+        .on_prompt(|turn| {
+            let prompt = turn.prompt_text();
+            if matches!(prompt.as_str(), "alpha" | "beta") {
+                questions(turn, json!([{"question":prompt}]));
+            } else {
+                turn.message("Ready");
+            }
+            FakeTurnEnd::end_turn()
+        });
+    let f = fixture(agent, fake);
+    let mut req = parallel_request(&f);
+    req.model_override = Some(PIN.to_owned());
+    let mut waiting = BTreeMap::new();
+    let events = run_with(req.clone(), |control, event| {
+        if let RunnerEvent::QuestionsRequested { id, questions, .. } = event {
+            waiting.insert(questions[0].question.clone(), id.clone());
+            if waiting.len() == 2 {
+                f.fake().fail_option("model", -32603, LIMIT);
+                assert!(control.answer_questions(&waiting["alpha"], vec!["To alpha".into()]));
+            }
+        }
+    });
+    assert_eq!(
+        run_status(&events).0,
+        RunExecutionState::Frozen,
+        "{events:#?}"
+    );
+    let held = events.iter().find_map(|event| match event {
+        RunnerEvent::RunHeld { report } => Some(report.clone()),
+        _ => None,
+    });
+    let held = held.expect("the run is held");
+    assert!(held.hold.cause.contains(LIMIT), "{}", held.hold.cause);
+    assert_eq!(f.fake().received("session/prompt").len(), 2);
+
+    f.fake().allow_option("model");
+    req.resume = held.resume;
+    let mut asked = Vec::new();
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::QuestionsRequested { id, questions, .. } = event {
+            asked.push(questions[0].question.clone());
+            assert!(control.answer_questions(id, vec!["To beta".into()]));
+        }
+    });
+    assert_eq!(
+        run_status(&events),
+        (RunExecutionState::Succeeded, None),
+        "{events:#?}"
+    );
+    assert_eq!(asked, ["beta"]);
+    let prompts = f.fake().received("session/prompt");
+    assert_eq!(prompts.len(), 4);
+    for name in ["alpha", "beta"] {
+        let sessions = |text: &str| {
+            prompts
+                .iter()
+                .filter(|p| p["prompt"].to_string().contains(text))
+                .map(|p| p["sessionId"].clone())
+                .collect::<Vec<_>>()
+        };
+        let replied = sessions(&format!("To {name}"));
+        assert_eq!(replied.len(), 1, "{prompts:#?}");
+        assert_eq!(sessions(&format!("\"{name}\"")), replied);
+    }
+    assert_eq!(f.fake().received("session/new").len(), 2);
+}
+
 #[test]
 fn changed_mcp_destinations_and_missing_required_servers_end_the_conversation() {
     for (server, child) in [

@@ -38,6 +38,9 @@ pub struct AgentHold {
 /// What a hold for a session that couldn't be put on its model version says, before the version.
 const SESSION_MODEL_REFUSED: &str = "session couldn't be put on the model";
 
+/// What a hold for a session that couldn't be reopened says, before why.
+const SESSION_NOT_REOPENED: &str = "session couldn't be reopened";
+
 impl AgentHold {
     /// Why a step is held whose `agent` couldn't put its session on the version `model`.
     pub fn session_model(agent: &str, model: &str) -> Self {
@@ -51,6 +54,21 @@ impl AgentHold {
     /// models the account last listed may not show.
     pub fn is_session_model(summary: &str) -> bool {
         summary.contains(SESSION_MODEL_REFUSED)
+    }
+
+    /// Why a step is held whose `agent` couldn't go back to the step's session for now: `why`, as
+    /// the agent put it.
+    pub fn session_not_reopened(agent: &str, why: &str) -> Self {
+        Self {
+            needs_sign_in: false,
+            cause: format!("{agent}'s {SESSION_NOT_REOPENED}: {why}"),
+        }
+    }
+
+    /// Whether a held run's `summary` says it was held for [`AgentHold::session_not_reopened`],
+    /// which nothing Bruk checks between sessions shows.
+    pub fn is_session_not_reopened(summary: &str) -> bool {
+        summary.contains(SESSION_NOT_REOPENED)
     }
 
     /// How a run held for this is held.

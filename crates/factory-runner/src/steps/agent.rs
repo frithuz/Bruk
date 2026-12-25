@@ -2043,6 +2043,8 @@ fn run_through_module(
     let previous = input.machine.and_then(|(_, op)| op.conversation.as_ref());
     let saved = env.control.suspended.clone();
     let reopening = questions::reopening(env, input);
+    // Whether the step goes back to a session that has worked on it, rather than opening its first.
+    let returning = previous.is_some() || saved.is_some();
     let provider = bundle.provider.clone();
     let modules = &env.request.agent_modules;
     let module_of = |host: &ModuleHost| {
@@ -2334,10 +2336,7 @@ fn run_through_module(
             return Err(RunnerError::HeldAtGate);
         }
         // Holds the run below, once what opening the session changed is noted.
-        if matches!(
-            end,
-            SessionEnd::NotOpened(HostError::Agent(AgentError::ModelUnavailable { .. }))
-        ) {
+        if unopened_hold(env, &provider, returning, &end).is_some() {
             break end;
         }
         if reopening
@@ -2412,22 +2411,12 @@ fn run_through_module(
     {
         effects.settings_change = note_settings_change(env, step, &transcript, change);
     }
-    // The session couldn't be put on the version its agent is pinned to. Nothing was sent, a
-    // conversation's reply included, so the run stops before the step and can go on from there.
-    if !stopped
-        && let SessionEnd::NotOpened(HostError::Agent(AgentError::ModelUnavailable { model })) =
-            &end
-    {
+    // Nothing was sent, a conversation's reply included, so the run stops before the step and can go
+    // on from there.
+    if !stopped && let Some((hold, code)) = unopened_hold(env, &provider, returning, &end) {
         env.control.requeue_steering(steering.to_vec());
-        let hold = AgentHold::session_model(&provider.label(), &env.redactor.redact(model));
         return Err(hold_before_session(
-            env,
-            step,
-            &bundle,
-            step_index,
-            node_path,
-            hold,
-            "model_unavailable",
+            env, step, &bundle, step_index, node_path, hold, code,
         ));
     }
     // What the read-only check after the turn found and put back reaches the transcript however
@@ -2922,10 +2911,40 @@ fn time_out_step(
     }))
 }
 
+/// Why the run stops before a step whose session didn't open, with the code its log gives, when
+/// going on later can work: the session couldn't be put on the version its agent is pinned to, or the
+/// step goes back to a session (`returning`) that couldn't be reopened for now (BRUK-909).
+fn unopened_hold(
+    env: &StepEnv<'_>,
+    provider: &AgentProviderId,
+    returning: bool,
+    end: &SessionEnd,
+) -> Option<(AgentHold, &'static str)> {
+    let SessionEnd::NotOpened(HostError::Agent(err)) = end else {
+        return None;
+    };
+    let hold = match err {
+        AgentError::ModelUnavailable { model } => {
+            AgentHold::session_model(&provider.label(), &env.redactor.redact(model))
+        }
+        // None of these says the session is gone, as an agent that no longer has it does.
+        AgentError::Timeout { .. }
+        | AgentError::QuotaExceeded { .. }
+        | AgentError::ProcessFailed { .. }
+            if returning =>
+        {
+            let why = env.redactor.redact(&err.to_string());
+            AgentHold::session_not_reopened(&provider.label(), why.trim_end_matches('.'))
+        }
+        _ => return None,
+    };
+    Some((hold, err.kind()))
+}
+
 /// Stops the run before an agent step whose agent the host doesn't run as its session is about to
 /// open (BRUK-136): its module was turned off after the run looked before the step (BRUK-105),
-/// or the host Bruk was starting came up without it. Or whose session couldn't be put on the model
-/// version its agent is pinned to (BRUK-909). `hold` says why. The run is held before the step,
+/// or the host Bruk was starting came up without it. Or whose session didn't open, for a reason
+/// that can pass ([`unopened_hold`]). `hold` says why. The run is held before the step,
 /// frozen, as it would have been had it seen that then, rather than failing the step: the step,
 /// which never got a prompt, shows as queued again once the run is held, its transcript says why,
 /// and going on (Resume) runs it from the start.

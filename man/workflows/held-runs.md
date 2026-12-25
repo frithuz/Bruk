@@ -29,7 +29,9 @@ stops before the next one. One whose agent step is about to open its session whe
 module is turned off, or when Bruk's agents come up at launch without it, stops before that step
 too rather than failing it. So does one whose session can't be put on the
 [model version its agent is pinned to](../projects/definitions.md#pinning-a-model-version). The
-step shows as queued again, its transcript says why, and Resume runs it from the start. While Bruk
+step shows as queued again, its transcript says why, and Resume runs it from the start. A step that
+goes back to its session, with your answers or after a pause, is held the same way when the agent is
+out of quota, takes too long to answer or quits first, and Resume goes on in that session. While Bruk
 starts its modules at launch, runs wait for them rather than stopping, but a step pinned to a model
 version also needs the account to have listed its models.
 

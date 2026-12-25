@@ -207,6 +207,34 @@ fn a_settings_change_made_while_a_pinned_session_opens_is_reviewed_first() {
     assert!(f.fake().received("session/prompt").is_empty());
 }
 
+/// A subagent's pin takes the entry labelled as its version, as a step's does: the model each
+/// session is on as its prompt arrives.
+#[test]
+fn a_subagent_is_put_on_its_pinned_version_when_only_an_alias_lists_it() {
+    let fake = BuiltinAgent::Claude
+        .fake()
+        .with_config_options(options(&[DEFAULT, SONNET, ("opus", "Opus 5.5")]))
+        .starting_mcp_servers();
+    let seen: Arc<Mutex<Vec<[Value; 2]>>> = Arc::default();
+    let fake = fake.clone().on_prompt({
+        let (fake, seen) = (fake, Arc::clone(&seen));
+        move |turn| {
+            let model = fake.session_option(turn.session_id(), "model");
+            lock(&seen).push([json!(turn.prompt_text()), json!(model)]);
+            hand_work_to_helper(turn)
+        }
+    });
+    let f = fixture(BuiltinAgent::Claude, fake);
+    add_agent(&f, "helper", PIN);
+    let events = run(f.request_with(ProjectSandboxMode::WorkspaceWrite, "lead"));
+    let (status, error) = run_status(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(
+        json!(*lock(&seen)),
+        json!([["Do the work.", "default"], ["Count the files.", "opus"]])
+    );
+}
+
 /// A subagent pinned to a version its agent lists but won't put a session on runs on the step's
 /// model, as one whose model isn't offered does, and its transcript says so.
 #[test]

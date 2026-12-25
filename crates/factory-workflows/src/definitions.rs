@@ -31,7 +31,7 @@ use thiserror::Error;
 use factory_config::mcp::{ChatMcpAgent, ProjectMcpState, fingerprint};
 use factory_module_api::{
     ModuleId,
-    agent::{BRUK_MCP_SERVER, ToolPolicy},
+    agent::{BRUK_MCP_SERVER, ToolPolicy, offered_model},
     definitions::{DefinitionBundle, DefinitionKind, is_definition_id},
 };
 use factory_types::{
@@ -1225,17 +1225,22 @@ impl AgentModels {
         self
     }
 
-    /// Whether `provider` offers `model`, by its value or its name, as a subagent's session picks
-    /// it. `None` until the agent has listed models: until then a model is unknown, not missing.
+    /// Whether `provider` offers `model`, by its value or its name, or a pinned version by an entry
+    /// named as it, as a subagent's session picks it. `None` until the agent has listed models:
+    /// until then a model is unknown, not missing.
     pub fn offers(&self, provider: &AgentProviderId, model: &str) -> Option<bool> {
         let models = self
             .offered
             .get(provider)
             .filter(|models| !models.is_empty())?;
-        Some(models.iter().any(|offered| {
+        let named = models.iter().any(|offered| {
             offered.value.eq_ignore_ascii_case(model)
                 || offered.display_name.eq_ignore_ascii_case(model)
-        }))
+        });
+        let entries = models
+            .iter()
+            .map(|offered| (offered.value.as_str(), offered.display_name.as_str()));
+        Some(named || offered_model(model, entries).is_some())
     }
 }
 
@@ -4819,6 +4824,41 @@ states:
                 subagent: "reviewer".to_owned(),
                 model: "opus".to_owned(),
                 provider: codex,
+            }]
+        );
+    }
+
+    /// As a subagent's session picks it (BRUK-909).
+    #[test]
+    fn a_subagents_pinned_version_is_offered_under_the_entry_labelled_as_it() {
+        let temp = TempDir::new().unwrap();
+        let catalog = project_with_agents(
+            &temp,
+            &[
+                (
+                    "lead",
+                    "---\nname: Lead\nsubagents: [reviewer]\n---\nLead.\n",
+                ),
+                (
+                    "reviewer",
+                    "---\nname: Reviewer\nmodel: claude-opus-5-5\n---\nReview.\n",
+                ),
+            ],
+        );
+        let lead = catalog.resolve_agent("lead").unwrap();
+        let claude = AgentProviderId::from_static("claude");
+        let problems = |name: &str| {
+            let models =
+                AgentModels::default().with_offered(claude.clone(), &[offered("opus", name)]);
+            catalog.subagent_problems(&lead, Some(&claude), &models)
+        };
+        assert_eq!(problems("Opus 5.5"), []);
+        assert_eq!(
+            problems("Opus 5.6"),
+            [SubagentProblem::ModelNotOffered {
+                subagent: "reviewer".to_owned(),
+                model: "claude-opus-5-5".to_owned(),
+                provider: claude.clone(),
             }]
         );
     }

@@ -3347,6 +3347,18 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
         banner.message,
         "Everything this run needs is reachable again. Resume to start it, or restart it fresh."
     );
+
+    // One whose session couldn't be reopened says why, as Bruk's settings don't show it.
+    let mut run = run;
+    run.saved.summary =
+        "Frozen before step 'Plan': Claude's session couldn't be reopened: the usage limit is reached"
+            .to_owned();
+    let banner = run.banner(&s.core);
+    assert!(banner.can_resume);
+    assert_eq!(
+        banner.message,
+        "Frozen before step 'Plan': Claude's session couldn't be reopened: the usage limit is reached. Resume tries again and keeps the step's session, or restart the run fresh."
+    );
 }
 
 /// A run that timed out at a step (BRUK-116) is held as a frozen one is: its Inbox item says how

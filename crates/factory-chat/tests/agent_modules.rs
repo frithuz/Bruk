@@ -27,7 +27,7 @@ use factory_acp::{
     testing::{FakeAcpAgent, FakeTurn, FakeTurnEnd},
 };
 use factory_chat::{
-    ChatAttachment, ChatAttachmentUpload, ChatEvent, ChatMcpStatus, ChatSessionStatus,
+    ChatAttachment, ChatAttachmentUpload, ChatEvent, ChatMcpStatus, ChatSession, ChatSessionStatus,
     ChatTurnControl, ChatTurnRequest, ChatWorktreeSetup, UsageCount, spawn_chat_turn,
 };
 use factory_config::SandboxNetworkPolicy;
@@ -36,8 +36,10 @@ use factory_modules::{
     AgentModules, McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot, SubagentSettings,
     testing::{BuiltinAgent, ModuleUnderTest},
 };
+use factory_secrets::{MemoryStore, SecretResolver, SecretsMetadataSnapshot};
 use factory_types::ProjectSandboxMode;
 use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 
 const RELAY: &str = env!("CARGO_BIN_EXE_chat-mcp-relay");
@@ -1110,6 +1112,24 @@ fn a_turn_that_changes_its_agents_settings_holds_the_chat_for_each_agent() {
 /// The model version the chats below ask for (BRUK-909).
 const PIN: &str = "claude-opus-5-5";
 
+/// Runs a turn whose fake agent holds its opens, with `change` made to the repository while the
+/// session opens, as a repository's hook or an MCP server does.
+fn turn_changing_at_open(
+    f: &Fixture,
+    req: ChatTurnRequest,
+    change: impl FnOnce() + Send,
+) -> Vec<ChatEvent> {
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let opening = f.fake().wait_for("session/new", 1, Duration::from_secs(30));
+            change();
+            f.fake().release_opens();
+            assert!(opening, "the session never started to open");
+        });
+        turn(req)
+    })
+}
+
 /// What opening a session changed in the agent's settings waits to be kept or undone even when the
 /// session doesn't open, here as it can't be put on the chat's model version: no later turn loads it
 /// before that.
@@ -1122,17 +1142,10 @@ fn a_settings_change_made_while_a_session_fails_to_open_holds_the_chat() {
     );
     let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
     req.model = Some(PIN.to_owned());
-    // As a repository's hook or an MCP server does while the session starts.
-    let events = thread::scope(|scope| {
-        scope.spawn(|| {
-            let opening = f.fake().wait_for("session/new", 1, Duration::from_secs(30));
-            let path = f.repo.join(settings);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "{}\n").unwrap();
-            f.fake().release_opens();
-            assert!(opening, "the session never started to open");
-        });
-        turn(req)
+    let events = turn_changing_at_open(&f, req, || {
+        let path = f.repo.join(settings);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "{}\n").unwrap();
     });
     let (status, error) = finished(&events);
     assert_eq!(status, ChatSessionStatus::Failed);
@@ -1149,6 +1162,73 @@ fn a_settings_change_made_while_a_session_fails_to_open_holds_the_chat() {
         })
         .unwrap_or_else(|| panic!("the change isn't reviewed: {events:#?}"));
     assert_eq!(change.paths().collect::<Vec<_>>(), [settings]);
+}
+
+/// What a chat saves of a change to its agents' settings has none of the credentials Bruk knows,
+/// whether or not the session opened. Undo puts back the files that had none, and leaves the others
+/// as they are, for people to restore.
+#[test]
+fn a_chat_saves_no_credential_from_a_settings_change() {
+    const CREDENTIAL: &str = "hidden-credential";
+    let with_credential = format!("{{\"token\": \"{CREDENTIAL}\"}}\n");
+    for opens in [true, false] {
+        let agent = BuiltinAgent::Claude;
+        let f = fixture(agent, agent.fake().with_held_opens());
+        let [had, gets] = ["had.json", "gets.json"].map(|name| f.repo.join(".claude").join(name));
+        fs::create_dir_all(f.repo.join(".claude")).unwrap();
+        fs::write(&had, &with_credential).unwrap();
+        fs::write(&gets, "{}\n").unwrap();
+        let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+        // The fake doesn't offer it, so the session doesn't open.
+        req.model = (!opens).then(|| PIN.to_owned());
+        let resolver = SecretResolver::new(
+            Arc::new(MemoryStore::new()),
+            SecretsMetadataSnapshot::default(),
+        );
+        resolver
+            .handled_secrets()
+            .add("TOKEN", &SecretString::from(CREDENTIAL.to_owned()));
+        req.secret_resolver = Some(Arc::new(resolver));
+        let events = turn_changing_at_open(&f, req, || {
+            fs::write(&had, "{\"token\": null}\n").unwrap();
+            fs::write(&gets, &with_credential).unwrap();
+        });
+        let ended = if opens {
+            ChatSessionStatus::Idle
+        } else {
+            ChatSessionStatus::Failed
+        };
+        assert_eq!(finished(&events).0, ended, "{events:#?}");
+
+        let mut chat = ChatSession::new(
+            "chat-modules",
+            7,
+            "repo",
+            agent.provider_id(),
+            None,
+            None,
+            ProjectSandboxMode::WorkspaceWrite,
+            0,
+        );
+        for event in &events {
+            chat.apply_event(event, 0);
+        }
+        let saved = serde_json::to_string(&chat).unwrap();
+        assert!(!saved.contains(CREDENTIAL), "opens={opens} {saved}");
+        let chat: ChatSession = serde_json::from_str(&saved).unwrap();
+        let change = chat.settings_change.expect("the change waits");
+        assert_eq!(
+            change.paths().collect::<Vec<_>>(),
+            [".claude/gets.json", ".claude/had.json"]
+        );
+        let problems = change.undo(&f.repo).unwrap_err();
+        assert!(
+            problems.contains("`.claude/had.json` contained a credential"),
+            "{problems}"
+        );
+        assert_eq!(fs::read_to_string(&gets).unwrap(), "{}\n");
+        assert_eq!(fs::read_to_string(&had).unwrap(), "{\"token\": null}\n");
+    }
 }
 
 /// A subagent pinned to a version its agent lists but won't put a session on runs on the chat's

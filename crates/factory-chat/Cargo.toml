@@ -36,4 +36,5 @@ factory-acp.workspace = true
 # that run through them (`tests/agent_modules.rs`).
 factory-modules = { workspace = true, features = ["testing"] }
 factory-test-peer.workspace = true
+secrecy.workspace = true
 tempfile.workspace = true

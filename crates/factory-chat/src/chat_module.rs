@@ -1341,7 +1341,10 @@ fn report_settings_change(
     label: &str,
     redactor: &SecretRedactor,
 ) {
-    let Some(change) = before.and_then(AgentSettingsSnapshot::changes) else {
+    // The chat saves the change until someone settles it, so it can't have a credential in it.
+    let Some(change) =
+        before.and_then(|before| before.changes_redacted(|text| redactor.redact(text)))
+    else {
         return;
     };
     if !change.truncated.is_empty() {

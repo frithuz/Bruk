@@ -624,6 +624,72 @@ fn a_saved_turn_resumes_without_a_second_prompt_and_a_completed_turn_stays_compl
     }
 }
 
+/// A saved turn whose session can't be reopened for now isn't an uncertain one, as nothing was sent.
+/// The run waits, and Resume goes on with the turn.
+#[test]
+fn a_saved_turn_waits_while_its_session_cant_be_reopened() {
+    for error in [
+        AgentError::Timeout {
+            after_secs: Some(60),
+        },
+        AgentError::QuotaExceeded {
+            message: "You've reached your usage limit.".to_owned(),
+            resets_at: None,
+        },
+        AgentError::ProcessFailed {
+            message: "The agent exited early.".to_owned(),
+            exit_code: Some(1),
+        },
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let control = RunControlHandle::new();
+        let pause = control.clone();
+        let script: Arc<Script> = Arc::new(move |_| {
+            pause.pause();
+            Ok(PromptOutcome::new(StopReason::Suspended))
+        });
+        let opens = AtomicU32::new(0);
+        let kind = error.kind();
+        let check: Arc<OpenCheck> = Arc::new(move |_: &SessionStartRequest| {
+            (opens.fetch_add(1, Ordering::SeqCst) == 1).then(|| error.clone())
+        });
+        let caps = caps().with_session_load(true);
+        let (host, recorded) = fake_host_opening(temp.path(), caps, script, Some(check));
+        let mut req = module_request(
+            &repo,
+            vec![agent_step("one", "done", None, "First", &[])],
+            temp.path().join("rt"),
+            modules(&host),
+        );
+        let mut states = vec![];
+        let mut events = run_with_control(req.clone(), control, |_, _| {});
+        states.push(run_finished(&events).0);
+        for _ in 0..2 {
+            let journal = crate::chart::standalone_journal(&req).unwrap();
+            req.resume = Some(crate::chart::resume_info(journal.checkpoint().host()));
+            events = run_with(req.clone(), |_, _| {});
+            states.push(run_finished(&events).0);
+        }
+        assert_eq!(
+            states,
+            [
+                RunExecutionState::Paused,
+                RunExecutionState::Frozen,
+                RunExecutionState::Succeeded
+            ],
+            "{kind}"
+        );
+        assert_eq!(recorded.prompt_texts().len(), 1, "{kind}");
+        let starts = lock(&recorded.starts);
+        assert_eq!(starts.len(), 3, "{kind}");
+        for start in &starts[1..] {
+            assert_eq!(start.resume_session_id.as_deref(), Some("fake-session"));
+        }
+    }
+}
+
 #[test]
 fn a_step_reported_only_in_tokens_counts_them_and_no_cost() {
     let temp = tempfile::tempdir().unwrap();

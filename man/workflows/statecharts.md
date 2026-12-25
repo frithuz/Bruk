@@ -145,6 +145,9 @@ The first successful turn with no questions publishes the result. **Stop Run** c
 questions. If Bruk can't reopen the original session with the same access, the run ends.
 Changing the sandbox, removing a required MCP server or changing the environment variable
 that selects a server can prevent a session from reopening. Start a new workflow run to try again.
+If the agent is out of quota, takes too long to answer or quits before it gets your answers, the
+run is [held](held-runs.md) instead and keeps them, along with any other open questions. Choose
+**Resume** to send them.
 
 Use a separate `bruk.gate` to require approval. In this example the reviewer checks each plan
 before you see it. Answering questions never approves a plan.
