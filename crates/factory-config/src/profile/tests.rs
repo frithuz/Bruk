@@ -228,6 +228,21 @@ fn links_cannot_alias_a_home_lock_database_sidecar_or_managed_folder() {
     );
 }
 
+/// An open handle shows what a lookup finds as the file is deleted, without racing it.
+#[cfg(unix)]
+#[test]
+fn a_file_deleted_as_it_is_looked_up_is_gone_not_linked() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("bruk.db-shm");
+    let file = File::create(&path).unwrap();
+    assert!(!is_deleted(&file.metadata().unwrap()));
+    fs::hard_link(&path, temp.path().join("other")).unwrap();
+    assert!(!is_deleted(&file.metadata().unwrap()));
+    fs::remove_file(temp.path().join("other")).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(is_deleted(&file.metadata().unwrap()));
+}
+
 #[test]
 fn exactly_one_simultaneous_start_wins_and_the_lease_survives_reset() {
     let temp = tempdir().unwrap();

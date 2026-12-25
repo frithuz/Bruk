@@ -396,7 +396,7 @@ impl Folder {
     }
 
     fn file(&self, path: &Path) -> Result<Option<Metadata>, HomeError> {
-        let metadata = self.metadata(path)?;
+        let metadata = self.metadata(path)?.filter(|meta| !is_deleted(meta));
         if let Some(meta) = &metadata {
             #[cfg(unix)]
             let linked = meta.nlink() != 1;
@@ -533,6 +533,20 @@ impl Folder {
         }
         Ok(self.home.database_path().to_owned())
     }
+}
+
+/// Whether a file was deleted while it was looked up: macOS can still find it then, with no links
+/// left. SQLite deletes its sidecars whenever the last connection to a database closes, on another
+/// thread or in another process.
+fn is_deleted(meta: &Metadata) -> bool {
+    #[cfg(unix)]
+    let deleted = meta.nlink() == 0;
+    #[cfg(not(unix))]
+    let deleted = {
+        let _ = meta;
+        false
+    };
+    deleted
 }
 
 fn private_file() -> OpenOptions {
