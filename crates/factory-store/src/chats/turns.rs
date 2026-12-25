@@ -444,8 +444,10 @@ impl Chats {
     }
 
     /// Sends the chat's last message again (Start without it), with its attachments as they
-    /// were, without recording it a second time. Fails, recording nothing, while the chat is
-    /// replying, archived, frozen, needs signing in or is being pruned.
+    /// were, without recording it a second time. A chat with a reply to go on with
+    /// ([`ChatSession::paused_turn`]) goes on with it instead ([`start_chat_turn`]). Fails,
+    /// recording nothing, while the chat is replying, archived, frozen, needs signing in or is
+    /// being pruned.
     pub(crate) fn retry_last_chat_turn(
         &mut self,
         core: &Core,
@@ -626,14 +628,21 @@ pub(crate) fn running_chat_turn(chat_id: &str) -> Option<ChatTurnControl> {
         .and_then(|reg| reg.active.get(chat_id).cloned())
 }
 
+/// Starts the turn `request` describes in chat `chat_id`: the chat goes on with the reply a pause cut
+/// short when it still has one, and sends the message otherwise.
 pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
-    start_turn(chat_id, request, None, Vec::new());
+    start_turn(chat_id, request, Vec::new());
 }
 
+/// Goes on with `turn`, which a pause cut short in chat `id`, then sends `messages`. The chat keeps
+/// `turn` until it's over, so that however it's tried again, its message isn't sent twice.
 pub(crate) fn resume_chat_turn(id: String, turn: PausedChatTurn, messages: Vec<String>) {
     let mut prepared = None;
     update_app_state(|s| {
         let now = current_unix_seconds();
+        if let Some(chat) = s.chats.chat_sessions.get_mut(&id) {
+            chat.paused_turn = Some(turn);
+        }
         match s
             .chats
             .retry_last_chat_turn(s.core, s.settings, s.workflows, s.secrets, &id, now)
@@ -648,16 +657,11 @@ pub(crate) fn resume_chat_turn(id: String, turn: PausedChatTurn, messages: Vec<S
         }
     });
     if let Some(request) = prepared {
-        start_turn(id, request, Some(turn), messages);
+        start_turn(id, request, messages);
     }
 }
 
-fn start_turn(
-    chat_id: String,
-    request: ChatTurnRequest,
-    saved: Option<PausedChatTurn>,
-    mut pending: Vec<String>,
-) {
+fn start_turn(chat_id: String, request: ChatTurnRequest, mut pending: Vec<String>) {
     // Pasted files the turn copies into the chat, which nothing needs once it has ended.
     let pasted_dir = pasted_attachments_dir();
     let pasted: Vec<std::path::PathBuf> = request
@@ -671,10 +675,10 @@ fn start_turn(
         })
         .collect();
     // The turn is in this Bruk's work in flight until its end has been applied.
-    let name = chats().with_untracked(|chats| {
+    let (name, paused) = chats().with_untracked(|chats| {
         chats.chat_sessions.get(&chat_id).map_or_else(
-            || format!("chat {chat_id}"),
-            |chat| format!("chat '{}'", chat.title),
+            || (format!("chat {chat_id}"), None),
+            |chat| (format!("chat '{}'", chat.title), chat.paused_turn.clone()),
         )
     });
     let work = Arc::new(TurnWork::start(name.clone()));
@@ -711,7 +715,7 @@ fn start_turn(
         }
     });
     let turn_account = request.account.clone();
-    let (control, rx) = spawn_chat_turn_from(request, saved);
+    let (control, rx) = spawn_chat_turn_from(request, paused);
     if let Ok(mut reg) = chat_registry().lock() {
         reg.active.insert(chat_id.clone(), control.clone());
         reg.work.insert(chat_id.clone(), Arc::clone(&work));

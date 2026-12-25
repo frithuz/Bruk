@@ -91,7 +91,10 @@ audited (input or output past 256K characters keeps its start and end). Transcri
 [Pause All Work](../workflows/held-runs.md#pausing-work) in the Inbox or menu bar
 also covers chats. A reply may keep going until the agent reaches a safe stopping
 point. Wait for Bruk to confirm it is safe to quit. **Resume All Work** lets saved
-turns continue and releases messages still waiting to be sent.
+turns continue and releases messages still waiting to be sent. If a saved turn can't
+continue, because its session doesn't open in time, its sign-in is refused or an MCP
+server fails, **Try Again** or **Start Without It** picks the reply up where it stopped.
+Your message isn't sent twice. Sending a new message instead gives up on that reply.
 
 While it replies, the composer takes more messages: an agent that can be steered (Claude and Codex)
 gets them in the running turn, and otherwise they're sent together as the next message once the

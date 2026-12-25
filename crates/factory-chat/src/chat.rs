@@ -605,6 +605,11 @@ pub struct ChatSession {
     /// back yet (BRUK-154): the chat's next turn waits until someone does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_change: Option<AgentSettingsChange>,
+    /// The reply a pause cut short, from when the chat goes on with it until it's over. Its agent
+    /// has the message already, so after a failure the chat goes on with the reply again rather
+    /// than send that message a second time. The next message takes its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_turn: Option<PausedChatTurn>,
     /// Questions the running turn waits on (a host to reach, a command to run outside the
     /// sandbox), oldest first. Never saved: a question doesn't outlive its turn.
     #[serde(skip)]
@@ -696,6 +701,7 @@ impl ChatSession {
             archived_at: None,
             mcp_left_out: Vec::new(),
             settings_change: None,
+            paused_turn: None,
             permission_prompts: Vec::new(),
             unreadable_provider: None,
             created_at: now,
@@ -927,6 +933,7 @@ impl ChatSession {
             sent_at: now,
             attachments,
         });
+        self.paused_turn = None;
         self.updated_at = now;
     }
 
@@ -1233,6 +1240,10 @@ impl ChatSession {
                 self.turn_start = 0;
                 // Nothing waits on a question once its turn is over.
                 self.permission_prompts.clear();
+                // Only a failed turn is tried again.
+                if *status != ChatSessionStatus::Failed {
+                    self.paused_turn = None;
+                }
                 let settled = if *status == ChatSessionStatus::Idle {
                     ChatToolStatus::Succeeded
                 } else {
@@ -1713,7 +1724,7 @@ pub struct ChatWorktreeSetup {
 
 /// A prompt that never started, or a turn whose provider durably
 /// suspended it. Only the former may be sent as a new prompt.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PausedChatTurn {
     Unsent,
     Suspended {
