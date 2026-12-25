@@ -15,7 +15,7 @@ pub use github::{
     parse_github_repo_slug, resolve_gh_binary,
 };
 pub use work_queue::{
-    IntakeDiff, IntakeExample, IntakePreview, NextIssueCheck, ProjectWorkQueue,
-    ProjectWorkflowSummary, QueueRunOutcome, UnmatchedIssue, WorkQueueError, WorkQueueItem,
-    WorkQueueStage, WorkQueueViewMode,
+    ClosedTurns, IntakeDiff, IntakeExample, IntakePreview, KnownWork, NextIssueCheck,
+    ProjectWorkQueue, ProjectWorkflowSummary, QueueRunOutcome, UnmatchedIssue, WorkQueueError,
+    WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
 };

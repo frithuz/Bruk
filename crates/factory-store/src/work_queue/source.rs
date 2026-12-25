@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use factory_github::{AGENT_WORKING_LABEL, work_queue::IntakeDiff};
+use factory_github::{AGENT_WORKING_LABEL, ClosedTurns, KnownWork, work_queue::IntakeDiff};
 use factory_module_api::{
     CancelToken,
     issues::{Issue, IssueFilterClause, IssueList, WorkTarget},
@@ -329,7 +329,7 @@ struct SyncJob {
     module: Option<String>,
     project: factory_module_api::issues::IssueProject,
     listings: Vec<Listing>,
-    known: BTreeSet<WorkKey>,
+    known: KnownWork,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -517,6 +517,8 @@ fn prepare_sync(key: SyncKey, kind: SyncKind) -> Option<SyncJob> {
 struct VerifiedListing {
     listing: IntakeListing,
     errors: Vec<String>,
+    /// The older closed work it looked up.
+    closed: ClosedTurns,
 }
 
 type ListingResult = (Listing, Result<VerifiedListing, String>);
@@ -524,32 +526,41 @@ type ListingResult = (Listing, Result<VerifiedListing, String>);
 impl Listing {
     fn read(
         &self,
-        known: &BTreeSet<WorkKey>,
+        known: impl Into<KnownWork>,
         fetch: impl FnMut(&[IssueFilterClause]) -> Result<IssueList, String>,
         mut lookup: impl FnMut(WorkTarget) -> Result<Option<Issue>, String>,
     ) -> Result<VerifiedListing, String> {
-        let numbers = known
-            .iter()
-            .filter(|key| key.kind == self.kind && key.source_id == self.rows[0].source_id)
-            .map(|key| key.number);
+        let known = known.into();
+        let always: BTreeSet<_> = known.always(&self.rows[0].source_id, self.kind).collect();
+        let mut closed = known.closed(self.kind);
+        let numbers: Vec<_> = always.iter().chain(closed.numbers()).copied().collect();
         let mut errors = Vec::new();
-        let listing = IntakeListing::read_with_known(&self.rows, fetch, numbers, |number| {
-            let target = WorkTarget {
-                kind: self.kind,
-                number,
-            };
-            match lookup(target) {
-                Ok(item) => item,
-                Err(error) => {
-                    errors.push(format!(
-                        "Could not verify {} #{number} — {error}",
-                        self.kind.as_str()
-                    ));
-                    None
+        let listing =
+            IntakeListing::read_with_known(&self.rows, fetch, numbers.into_iter(), |number| {
+                // Only work the list left out gets here, so listed work takes no turn.
+                if !always.contains(&number) && !closed.take(number) {
+                    return None;
                 }
-            }
-        })?;
-        Ok(VerifiedListing { listing, errors })
+                let target = WorkTarget {
+                    kind: self.kind,
+                    number,
+                };
+                match lookup(target) {
+                    Ok(item) => item,
+                    Err(error) => {
+                        errors.push(format!(
+                            "Could not verify {} #{number} — {error}",
+                            self.kind.as_str()
+                        ));
+                        None
+                    }
+                }
+            })?;
+        Ok(VerifiedListing {
+            listing,
+            errors,
+            closed,
+        })
     }
 }
 
@@ -598,7 +609,7 @@ fn apply_listings<'a>(
                                 verified.listing.list.complete = false;
                             }
                             errors.extend(verified.errors);
-                            lists.push((listing.kind, verified.listing));
+                            lists.push((listing.kind, verified.listing, verified.closed));
                         }
                         Err(message) => errors.push(message),
                     }
@@ -607,7 +618,8 @@ fn apply_listings<'a>(
             if !lists.is_empty() {
                 let queue = queue();
                 apply_project_settings_to_queue(settings, queue);
-                for (kind, list) in lists {
+                for (kind, list, closed) in lists {
+                    queue.finish_closed_checks(source_id, kind, &closed);
                     let diff = queue.apply_intake_listing_with_runs(
                         source_id,
                         kind,
@@ -969,6 +981,7 @@ mod tests {
     use crate::tests::state_for;
     use factory_storage::ProjectDatabase;
     use nsh_core::element::Runtime;
+    use std::collections::BTreeMap;
     use tempfile::TempDir;
 
     #[test]
@@ -1502,5 +1515,441 @@ mod tests {
         assert!(prepare_project_sync("web").is_empty());
         assert!(prepare_sync(key.clone(), SyncKind::Check).is_none());
         assert!(prepare_sync(key, SyncKind::TestAndSync).is_none());
+    }
+
+    /// A tracker whose list leaves out work the queue already knows, as a completion window does.
+    struct ClosedHistory {
+        settings: factory_config::ProjectSettings,
+        queue: factory_github::ProjectWorkQueue,
+        repo: ProjectSourceId,
+        /// Every issue as the tracker has it now, listed or not.
+        tracker: BTreeMap<u32, Issue>,
+    }
+
+    impl ClosedHistory {
+        /// The queue after a sync that listed every one of `issues`.
+        fn new(
+            intakes: impl FnOnce(&ProjectSourceId) -> Vec<ProjectIntake>,
+            issues: impl IntoIterator<Item = Issue>,
+        ) -> Self {
+            let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+            let repo = settings.sources.first().unwrap().id.clone();
+            for row in intakes(&repo) {
+                settings.intakes.add(row).unwrap();
+            }
+            let mut history = Self {
+                settings,
+                queue: factory_github::ProjectWorkQueue::empty("web"),
+                repo,
+                tracker: issues
+                    .into_iter()
+                    .map(|issue| (issue.number, issue))
+                    .collect(),
+            };
+            history.list_everything();
+            history
+        }
+
+        fn key(&self, number: u32) -> WorkKey {
+            WorkKey::new(self.repo.clone(), WorkKind::Issue, number)
+        }
+
+        fn list_everything(&mut self) {
+            let all: Vec<_> = self.tracker.keys().copied().collect();
+            let (lookups, _) = self.sync(&all, true);
+            assert!(lookups.is_empty(), "listed work needs no lookup");
+        }
+
+        /// One sync whose list holds only `listed`: the numbers it looked up, in order, and what
+        /// it changed.
+        fn sync(&mut self, listed: &[u32], complete: bool) -> (Vec<u32>, IntakeDiff) {
+            let page = listed.iter().map(|n| self.tracker[n].clone()).collect();
+            let (lookups, outcome) =
+                self.sync_page(Ok(IssueList::new("web", page).with_complete(complete)));
+            assert!(outcome.result.is_ok());
+            let (_, diff) = outcome.diffs.into_iter().next().unwrap();
+            (lookups, diff)
+        }
+
+        fn sync_page(&mut self, page: Result<IssueList, String>) -> (Vec<u32>, SyncOutcome) {
+            let known = self.queue.begin_source_sync(&self.repo);
+            let listing = Listing::for_source(&self.settings.intakes, &self.repo)
+                .into_iter()
+                .find(|listing| listing.kind == WorkKind::Issue)
+                .unwrap();
+            let mut lookups = Vec::new();
+            let result = listing.read(
+                &known,
+                |_| page.clone(),
+                |target| {
+                    assert_eq!(target.kind, WorkKind::Issue);
+                    lookups.push(target.number);
+                    Ok(self.tracker.get(&target.number).cloned())
+                },
+            );
+            let outcome = apply_listings(
+                Ok(vec![(listing, result)]),
+                &mut self.settings,
+                &self.repo,
+                "Tracker",
+                &BTreeSet::new(),
+                || &mut self.queue,
+            )
+            .unwrap();
+            (lookups, outcome)
+        }
+    }
+
+    fn all_issues(repo: &ProjectSourceId) -> Vec<ProjectIntake> {
+        let mut row = ProjectIntake::new("All", repo.clone(), WorkKind::Issue);
+        row.workflow_name = Some("Fix".into());
+        vec![row]
+    }
+
+    fn open_issue(number: u32) -> Issue {
+        Issue::new(number, format!("Issue {number}"), "").with_author_trusted(true)
+    }
+
+    fn closed_issue(number: u32) -> Issue {
+        open_issue(number).with_completed_at("2024-01-01T00:00:00Z")
+    }
+
+    /// `from` down to `to`, the order older closed work is checked in.
+    fn down(from: u32, to: u32) -> Vec<u32> {
+        (to..=from).rev().collect()
+    }
+
+    fn sorted(mut numbers: Vec<u32>) -> Vec<u32> {
+        numbers.sort_unstable();
+        numbers
+    }
+
+    #[test]
+    fn older_closed_work_is_looked_up_twenty_at_a_time_and_then_from_the_top_again() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut history = ClosedHistory::new(all_issues, (1..=500).map(closed_issue));
+        for sync in 0..26 {
+            // Complete and partial lists take turns: both follow the same rule.
+            let (lookups, _) = history.sync(&[], sync % 2 == 0);
+            let top = 500 - 20 * (sync % 25);
+            assert_eq!(lookups, down(top, top - 19), "sync {}", sync + 1);
+        }
+    }
+
+    #[test]
+    fn listed_items_failed_lists_and_previews_leave_the_rotation_where_it_was() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut history = ClosedHistory::new(all_issues, (1..=50).map(closed_issue));
+        // The ten the list returned are fresh already and take none of the twenty turns.
+        assert_eq!(history.sync(&down(50, 41), true).0, down(40, 21));
+
+        let (lookups, outcome) = history.sync_page(Err("offline".into()));
+        assert!(lookups.is_empty() && outcome.result.is_err());
+        let mut calls = Vec::new();
+        let preview = history
+            .queue
+            .preview_intake(
+                history.settings.intakes.iter().next().unwrap().id,
+                |_| Ok(IssueList::new("web", vec![])),
+                |target| {
+                    calls.push(target.number);
+                    Ok(history.tracker.get(&target.number).cloned())
+                },
+            )
+            .unwrap();
+        assert_eq!((calls, preview.matching), (vec![], 50));
+
+        assert_eq!(history.sync(&[], true).0, down(20, 1));
+        assert_eq!(history.sync(&[], true).0, down(50, 31));
+    }
+
+    #[test]
+    fn open_work_and_cards_outside_done_are_looked_up_on_every_sync() {
+        use factory_github::{QueueRunOutcome, WorkQueueStage};
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        // #1 and #2 close during and after a run. #131 waits in Unmatched.
+        let mut history = ClosedHistory::new(
+            all_issues,
+            (1..=2)
+                .map(open_issue)
+                .chain((3..=62).map(closed_issue))
+                .chain((101..=130).map(open_issue))
+                .chain([open_issue(131).with_author_trusted(false)]),
+        );
+        let (running, stopped) = (history.key(1), history.key(2));
+        history.queue.start_issue(&running).unwrap();
+        let run = history.queue.start_issue(&stopped).unwrap();
+        assert!(
+            history
+                .queue
+                .finish_item_run(&stopped, run, QueueRunOutcome::Stopped)
+        );
+        for number in 1..=2 {
+            history.tracker.insert(number, closed_issue(number));
+        }
+        history.list_everything();
+        let always: BTreeSet<u32> = (1..=2).chain(101..=131).collect();
+        for (sync, top) in [62, 42, 22, 62].into_iter().enumerate() {
+            let stage = |key| history.queue.work_item(key).unwrap().stage;
+            assert_eq!(stage(&running), WorkQueueStage::InProgress);
+            assert_eq!(stage(&stopped), WorkQueueStage::WorkedOn);
+            let (lookups, _) = history.sync(&[], sync % 2 == 0);
+            let (checked, rotated): (Vec<_>, Vec<_>) =
+                lookups.into_iter().partition(|n| always.contains(n));
+            assert_eq!(sorted(checked), Vec::from_iter(always.clone()));
+            assert_eq!(rotated, down(top, top - 19), "sync {}", sync + 1);
+        }
+    }
+
+    #[test]
+    fn reopened_work_returns_to_intake_when_listed_or_when_its_turn_comes() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut history = ClosedHistory::new(all_issues, (1..=41).map(closed_issue));
+        // The list shows that #5 is open again, but leaves out #10.
+        for number in [5, 10] {
+            history.tracker.insert(number, open_issue(number));
+        }
+        let (listed, missing) = (history.key(5), history.key(10));
+        let (lookups, diff) = history.sync(&[5], true);
+        assert_eq!(lookups, down(41, 22));
+        assert_eq!(diff.newly_queued, std::slice::from_ref(&listed));
+        assert!(
+            history
+                .queue
+                .work_item(&missing)
+                .unwrap()
+                .completed_in_tracker()
+        );
+
+        let (lookups, diff) = history.sync(&[5], true);
+        assert_eq!(lookups, [down(21, 6), down(4, 1)].concat());
+        assert_eq!(diff.newly_queued, std::slice::from_ref(&missing));
+        for key in [&listed, &missing] {
+            let item = history.queue.work_item(key).unwrap();
+            assert!(history.queue.automatic_start_allowed(item));
+        }
+        // Open again, it's checked on every sync.
+        assert!(history.sync(&[5], true).0.contains(&10));
+    }
+
+    #[test]
+    fn completions_an_enabled_intake_repeats_are_looked_up_on_every_sync() {
+        use factory_github::{QueueRunOutcome, WorkQueueStage};
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        // 2026-01-01, between the older completions and the recent ones.
+        const SINCE_MS: i64 = 1_767_225_600_000;
+        let recent = |n| open_issue(n).with_completed_at("2026-06-01T00:00:00Z");
+        let mut history = ClosedHistory::new(
+            |repo| {
+                let mut rows = all_issues(repo);
+                rows[0].accept_done = true;
+                rows[0].accept_done_since_ms = Some(SINCE_MS);
+                // Neither of these repeats this source's issues.
+                for (name, kind, enabled) in [
+                    ("Off", WorkKind::Issue, false),
+                    ("Pulls", WorkKind::PullRequest, true),
+                ] {
+                    let mut row = ProjectIntake::new(name, repo.clone(), kind);
+                    row.enabled = enabled;
+                    row.accept_done = true;
+                    row.include_already_completed = true;
+                    rows.push(row);
+                }
+                rows
+            },
+            (1..=25).map(recent).chain((26..=65).map(closed_issue)),
+        );
+        let repeats: BTreeSet<_> = (1..=25).map(|n| history.key(n)).collect();
+        for top in [65, 45] {
+            // Each finished run puts its card back in Done, where only a fresh check repeats it.
+            for key in &repeats {
+                let run = history.queue.start_issue(key).unwrap();
+                assert!(
+                    history
+                        .queue
+                        .finish_item_run(key, run, QueueRunOutcome::Succeeded)
+                );
+                let item = history.queue.work_item(key).unwrap();
+                assert_eq!(item.stage, WorkQueueStage::Done);
+            }
+            let (lookups, diff) = history.sync(&[], true);
+            let (accepted, rotated): (Vec<_>, Vec<_>) = lookups.into_iter().partition(|n| *n <= 25);
+            assert_eq!(sorted(accepted), Vec::from_iter(1..=25));
+            assert_eq!(rotated, down(top, top - 19));
+            assert_eq!(BTreeSet::from_iter(diff.newly_queued), repeats);
+        }
+    }
+
+    #[test]
+    fn closed_work_awaiting_its_turn_stays_put_unverified_and_cannot_start() {
+        use crate::work_queue::take_matching_work;
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut history = ClosedHistory::new(all_issues, (1..=30).map(closed_issue));
+        history.settings.auto_start_matching_work = true;
+        let before = history.queue.clone();
+        let (lookups, diff) = history.sync(&[], true);
+        assert_eq!(lookups, down(30, 11));
+        assert!(diff.dropped.is_empty() && diff.queued.is_empty());
+        assert!(diff.retained.iter().all(|(number, _)| *number > 10));
+        assert_eq!(diff.total_open, 0);
+        assert_eq!(history.queue.items.len(), before.items.len());
+        for number in 1..=10 {
+            let key = history.key(number);
+            assert_eq!(history.queue.work_item(&key), before.work_item(&key));
+            assert_eq!(history.queue.snapshot(&key), before.snapshot(&key));
+            assert!(history.queue.known_issue(&key).is_none(), "still closed");
+            assert!(history.queue.start_issue(&key).is_err());
+        }
+        let saved = serde_json::to_value(&history.queue).unwrap();
+        let verified: BTreeSet<WorkKey> =
+            serde_json::from_value(saved["verified_work"].clone()).unwrap();
+        assert_eq!(verified, (11..=30).map(|n| history.key(n)).collect());
+
+        // An intake that now takes older completions still waits for each to be checked.
+        let previous = history.settings.intakes.clone();
+        let id = previous.iter().next().unwrap().id;
+        history
+            .settings
+            .intakes
+            .edit(id, |row| {
+                row.accept_done = true;
+                row.include_already_completed = true;
+            })
+            .unwrap();
+        history
+            .queue
+            .reconcile_intakes(&previous, &history.settings.intakes);
+        assert!(
+            take_matching_work(
+                &mut history.queue,
+                &history.settings,
+                &Default::default(),
+                None
+            )
+            .is_empty()
+        );
+        let (lookups, diff) = history.sync(&[], true);
+        assert_eq!(sorted(lookups), Vec::from_iter(1..=30));
+        assert_eq!(diff.newly_queued.len(), 30);
+    }
+
+    #[test]
+    fn a_saved_done_choice_checks_all_closed_work_of_that_kind_once() {
+        use factory_module_api::issues::{PullRequest, TrackerState};
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let project = db
+            .register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        let mut settings = factory_config::ProjectSettings::empty("web", "", "main");
+        let repo = settings.sources.first().unwrap().id.clone();
+        let kinds = [WorkKind::Issue, WorkKind::PullRequest];
+        let closed = |kind, number| {
+            let issue = closed_issue(number)
+                .with_tracker_state(TrackerState::new("closed", "Closed", true));
+            match kind {
+                WorkKind::Issue => issue,
+                WorkKind::PullRequest => issue.with_pull_request(PullRequest::new(
+                    "fix",
+                    "main",
+                    "abc",
+                    false,
+                    "refs/pull/1/head",
+                )),
+            }
+        };
+        let mut queue = factory_github::ProjectWorkQueue::empty("web");
+        for kind in kinds {
+            settings
+                .intakes
+                .add(ProjectIntake::new(kind.as_str(), repo.clone(), kind))
+                .unwrap();
+            queue.intakes = settings.intakes.clone();
+            let issues = (1..=60).map(|number| closed(kind, number)).collect();
+            queue.apply_issue_list(&repo, kind, "GitHub", &IssueList::new("web", issues));
+        }
+        assert_eq!(queue.items.len(), 120);
+        db.save_project_settings_and_queue(project.id, &settings, &queue)
+            .unwrap();
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        update_app_state(|state| state.set(state_for(&path)));
+
+        // One sync of both kinds, whose lists return nothing: what each kind looked up.
+        let sync = |online: bool| {
+            let key = SyncKey::new("web", &repo);
+            let SyncJob {
+                listings, known, ..
+            } = prepare_sync(key.clone(), SyncKind::Sync).unwrap();
+            let mut lookups = BTreeMap::from(kinds.map(|kind| (kind, Vec::new())));
+            let results = listings
+                .into_iter()
+                .map(|listing| {
+                    let result = listing.read(
+                        &known,
+                        |_| {
+                            if online {
+                                Ok(IssueList::new("web", vec![]))
+                            } else {
+                                Err("offline".into())
+                            }
+                        },
+                        |target| {
+                            lookups.get_mut(&target.kind).unwrap().push(target.number);
+                            Ok(Some(closed(target.kind, target.number)))
+                        },
+                    );
+                    (listing, result)
+                })
+                .collect();
+            queues().update(|queues| {
+                queues.syncing.remove(&key);
+                project_settings().update(|state| {
+                    let outcome = apply_listings(
+                        Ok(results),
+                        state.project_settings.get_mut("web").unwrap(),
+                        &repo,
+                        "GitHub",
+                        &BTreeSet::new(),
+                        || queues.work_queues.get_mut("web").unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(outcome.result.is_ok(), online);
+                })
+            });
+            kinds.map(|kind| lookups.remove(&kind).unwrap())
+        };
+        let done_cards = |kind| {
+            queues().with_untracked(|queues| {
+                let items = &queues.work_queues["web"].items;
+                items.iter().filter(|i| i.work_key.kind == kind).count()
+            })
+        };
+        assert_eq!(sync(true), [down(60, 41), down(60, 41)]);
+
+        // Closed no longer counts as done, so every older issue's card has to go.
+        assert!(crate::save_project_completion_states(
+            &repo,
+            WorkKind::Issue,
+            BTreeMap::from([("released".into(), "Released".into())]),
+        ));
+        assert_eq!(sync(false), [Vec::<u32>::new(), Vec::new()]);
+        assert_eq!(done_cards(WorkKind::Issue), 60);
+        let [issues, pulls] = sync(true);
+        assert_eq!(sorted(issues), Vec::from_iter(1..=60));
+        assert_eq!(pulls, down(40, 21), "the other kind's choice is unchanged");
+        assert_eq!(done_cards(WorkKind::Issue), 0);
+        assert_eq!(done_cards(WorkKind::PullRequest), 60);
+
+        let [issues, pulls] = sync(true);
+        assert_eq!(issues.len(), 20, "only the next sync checks them all");
+        assert_eq!(pulls, down(20, 1));
     }
 }

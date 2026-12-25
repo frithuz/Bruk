@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use factory_module_api::{
-    CancelToken, ModuleError,
+    CancelToken,
     issues::{ISSUE_NUMBER_LIMIT, Issue, IssueFilterClause},
     services::LogLevel,
 };
@@ -209,18 +209,15 @@ impl Reading {
 
 impl Sync<'_> {
     /// Read the current issue directly, even if its column or age excludes it from intake.
-    pub(crate) fn lookup(&self, number: u32) -> Result<Issue, ModuleError> {
+    pub(crate) fn lookup(&self, number: u32) -> Result<Issue, ApiError> {
         let route = Route::issue(self.project, &self.setup.key, u64::from(number));
-        let answer = self
-            .client
-            .call(&route, self.cancel)
-            .map_err(ApiError::into_module_error)?;
+        let answer = self.client.call(&route, self.cancel)?;
         let item = answer.get("issue").unwrap_or(&answer);
-        let invalid = || {
-            ModuleError::other(format!(
+        let invalid = || ApiError::WrongIssue {
+            message: format!(
                 "It's a Plan didn't return a matching issue and column for {}-{number} in {}.",
                 self.setup.key, self.project
-            ))
+            ),
         };
         let mut listed = Listed::parse(item, self.setup, None).ok_or_else(invalid)?;
         if listed.number != u64::from(number)
@@ -244,10 +241,11 @@ impl Sync<'_> {
     }
 
     /// Lists the issues, reading details into `cache` only for issues it hasn't got or that
-    /// changed since. When It's a Plan limits the key's requests part-way through for longer than
-    /// the module waits, what was read so far comes back as an incomplete list, and the details
-    /// read stay in `cache` for the next sync to go on from; with nothing read yet, the limit is
-    /// the error.
+    /// changed since. Only a complete list without filters drops the details of issues it leaves
+    /// out: a filtered one says nothing of the rest. When It's a Plan limits the key's requests
+    /// part-way through for longer than the module waits, what was read so far comes back as an
+    /// incomplete list, and the details read stay in `cache` for the next sync to go on from;
+    /// with nothing read yet, the limit is the error.
     pub(crate) fn run(&self, cache: &mut DetailsCache) -> Result<Synced, ApiError> {
         let plan = filters::plan(self.clauses, self.setup, self.me);
         let mut reading = Reading {
@@ -348,7 +346,7 @@ impl Sync<'_> {
                     issues.len()
                 ),
             );
-        } else if reading.complete {
+        } else if reading.complete && self.clauses.is_empty() {
             let listed: HashSet<u64> = open
                 .iter()
                 .chain(&completed)

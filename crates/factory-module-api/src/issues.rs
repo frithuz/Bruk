@@ -61,8 +61,10 @@
 //! so the Work Queue can show work finished there. Bruk shows such an issue in its Done column and
 //! nothing more: it never queues, routes or starts it, offers it as work, or counts it as open.
 //! The intake filters still apply to it, and one that doesn't pass is left out. How far back a
-//! source goes is up to it. When a list omits a known item Bruk checks it with
-//! [`IssueSourceProvider::lookup_work`]. A missing or failed lookup preserves the last known state.
+//! source goes is up to it. When a list omits known items Bruk checks them with
+//! [`IssueSourceProvider::lookup_work`]: open work on every sync, and older closed work a few items
+//! at a time, so a change to an old closed item can take several syncs to show. A missing or failed
+//! lookup preserves the last known state.
 //!
 //! # Trusted authors
 //!

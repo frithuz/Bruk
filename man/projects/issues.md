@@ -232,10 +232,16 @@ applies the choice as it verifies each item on the next sync. For example, choos
 **Merged** for pull requests to leave closed, unmerged requests out of the queue. You can
 also count an open state such as **In Review** as Done.
 
-When a list omits work Bruk knows about, Bruk checks each missing item individually, even
-outside the source's date range. If a check fails or the source can't find the item, it stays
-where it was and that sync won't start it. Bruk checks again on the next sync. A confirmed
-reopening sends the item back through intake, subject to [Stop](#stopping-and-resuming-work).
+When a list omits work Bruk knows about, Bruk checks missing items individually, even
+outside the source's date range. It checks open work, cards outside Done and completed work an
+enabled intake can repeat on every sync. It checks other closed work up to 20 items per source
+and kind on each sync, so a change to an old closed item, such as reopening it, can take
+several syncs to show. After you save a new choice under **What counts as done**, the next sync
+checks all closed items for that tracker and kind once.
+
+If a check fails, the source can't find the item or its turn hasn't come, the item stays where it
+was and that sync won't start it. A confirmed reopening sends the item back through intake,
+subject to [Stop](#stopping-and-resuming-work).
 
 ### When open work runs again
 
@@ -293,8 +299,9 @@ into the Work Queue. Each kind has its own intakes. Both use the same connection
   both, depending on what you sync. Give it write access for comments, labels and status changes.
 - **Days of completed work** controls how far back Bruk looks for closed issues and closed or
   merged pull requests to show in [Done](#worked-on-and-done). The default is 7 days and the
-  maximum is 90. Set it to 0 to skip discovery of completed work. Bruk still checks for closure of items it
-  already knows about.
+  maximum is 90. Set it to 0 to skip discovery of completed work. Bruk still checks open items it
+  already knows about on every sync, and older closed ones
+  [a few at a time](#worked-on-and-done).
 
 Bruk lists open work oldest first, up to 1,000 results per kind. Recent closures have a separate
 limit of 1,000 per kind. Bruk trusts authors GitHub identifies as the repository owner, a member
@@ -329,7 +336,8 @@ Pick the **Project** whose issues you want in the Work Queue. You can set **Serv
   nowhere else.
 - **Show completed issues for** controls how far back Bruk looks for completed issues in
   It's a Plan. The default is 7 days and the maximum is 90. Set it to 0 to skip discovery
-  of completed issues. Bruk still checks issues it knows about.
+  of completed issues. Bruk still checks open issues it knows about on every sync, and older
+  closed ones [a few at a time](#worked-on-and-done).
 
 Choose **Test Connection** in the module settings to check whose account the key uses.
 
@@ -349,8 +357,8 @@ project picked, it says to pick one.
 
 Bruk lists up to 1,000 issues from backlog, unstarted and started columns, oldest first.
 It also lists recent completions within **Show completed issues for**. It skips canceled
-columns when looking for new work. If an issue already in the queue is canceled, Bruk
-checks it individually. Completed and canceled columns both count as
+columns when looking for new work. If an open issue already in the queue is canceled, Bruk
+finds out by checking it individually on the next sync. Completed and canceled columns both count as
 [Done](#worked-on-and-done) by default.
 
 Bruk uses the tracker key (for example, `MKT-12`) in the queue, **Run…**, agent prompts,

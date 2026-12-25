@@ -54,6 +54,41 @@ type DetailsCaches = HashMap<(String, String), DetailsCache>;
 /// so saving one change after another asks It's a Plan once.
 const LISTING_REUSE_SECS: i64 = 30;
 
+/// How long lookups go on using the project and trusted members read last, so a run of them reads
+/// each issue and nothing else.
+const ACCESS_REUSE_SECS: i64 = 30;
+
+/// What reading a project gave, for the lookups that follow.
+type KeptAccesses = HashMap<AccessKey, KeptAccess>;
+
+/// Everything that decides what reading a project gives: lookups share it only when all of it is
+/// the same.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AccessKey {
+    /// The server's address.
+    server: String,
+    /// What the API key held, as a fingerprint.
+    fingerprint: u64,
+    /// The project's `ref` or key, as set for the project.
+    project: String,
+    trust: Trust,
+}
+
+/// A project the key may work in, and whom it trusts.
+#[derive(Debug, Clone)]
+struct KeptAccess {
+    /// When reading it began, by the source's clock.
+    read_at: i64,
+    access: ProjectAccess,
+    trusted: Trusted,
+}
+
+impl KeptAccess {
+    fn is_fresh(&self, now: i64) -> bool {
+        (0..ACCESS_REUSE_SECS).contains(&(now - self.read_at))
+    }
+}
+
 /// What each server and key gave for the Project pop-up, by the server's address and the key's
 /// reference in Bruk's secrets.
 type Listings = HashMap<(String, String), Listing>;
@@ -92,6 +127,8 @@ pub struct ItsAPlanIssues {
     details: Mutex<DetailsCaches>,
     /// The projects each server and key gave for the Project pop-up, in memory only.
     listings: Mutex<Listings>,
+    /// The projects read last, for lookups, in memory only.
+    accesses: Mutex<KeptAccesses>,
     /// Fingerprints the keys the projects were read with, with a seed of its own.
     fingerprints: RandomState,
 }
@@ -109,6 +146,7 @@ impl ItsAPlanIssues {
             clock,
             details: Mutex::default(),
             listings: Mutex::default(),
+            accesses: Mutex::default(),
             fingerprints: RandomState::new(),
         }
     }
@@ -118,7 +156,7 @@ impl ItsAPlanIssues {
     /// says whether the server is It's a Plan and accepts the key, and also notes whether the key
     /// can create the working label and, while the project trusts members of some roles only,
     /// checks that it can read the project's members. Every error says where the server and key
-    /// came from.
+    /// came from. It always asks It's a Plan, so what was kept for lookups is dropped first.
     fn open(
         &self,
         ctx: &ModuleContext,
@@ -127,6 +165,9 @@ impl ItsAPlanIssues {
         cancel: &CancelToken,
     ) -> Result<Opened, ModuleError> {
         let resolved = config::resolve(ctx, project)?;
+        let access_key = self.access_key(&resolved, project);
+        self.accesses().remove(&access_key);
+        let read_at = (self.clock)();
         let client = Client::new(ctx, &resolved.server, &resolved.key, self.pause.as_ref())
             .for_project(&resolved.project);
         let sources = resolved.sources();
@@ -166,7 +207,7 @@ impl ItsAPlanIssues {
         }
         // Filtering trusted authors by role reads the project's members, which a sync would be
         // refused: say so now rather than at the list.
-        let trust = Trust::from_settings(&project.settings);
+        let trust = &access_key.trust;
         if testing && trust.needs_roles() && !access.can_read_members {
             return Err(fail(ModuleError::invalid_input(trust::members_forbidden(
                 &access.project,
@@ -202,20 +243,81 @@ impl ItsAPlanIssues {
             resolved,
             access,
             account,
-            trust,
+            access_key,
+            read_at,
+            trusted: None,
             notes,
             sources,
         })
     }
 
-    /// A list and a direct lookup use the same project and author trust rules.
+    /// The project as a list or lookup read it less than [`ACCESS_REUSE_SECS`] ago with the same
+    /// server, key, project and trust settings, for a lookup to use again.
+    fn reopen(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+    ) -> Result<Option<Opened>, ModuleError> {
+        let resolved = config::resolve(ctx, project)?;
+        let access_key = self.access_key(&resolved, project);
+        let now = (self.clock)();
+        let kept = self.accesses().get(&access_key).cloned();
+        Ok(kept.filter(|kept| kept.is_fresh(now)).map(|kept| Opened {
+            sources: resolved.sources(),
+            resolved,
+            access: kept.access,
+            account: None,
+            access_key,
+            read_at: kept.read_at,
+            trusted: Some(kept.trusted),
+            notes: Vec::new(),
+        }))
+    }
+
+    fn access_key(&self, resolved: &Resolved, project: &IssueProject) -> AccessKey {
+        AccessKey {
+            server: resolved.server.base().to_owned(),
+            fingerprint: self.fingerprints.hash_one(resolved.key.expose().trim()),
+            project: resolved.project.clone(),
+            trust: Trust::from_settings(&project.settings),
+        }
+    }
+
+    /// Who `opened`'s project trusts. What's read now is kept with the project for lookups.
+    fn trusted(
+        &self,
+        client: &Client,
+        opened: &Opened,
+        cancel: &CancelToken,
+    ) -> Result<Trusted, ApiError> {
+        if let Some(trusted) = &opened.trusted {
+            return Ok(trusted.clone());
+        }
+        let trust = opened.access_key.trust.clone();
+        let trusted = Trusted::read(trust, client, &opened.access.project, cancel)?;
+        let now = (self.clock)();
+        let mut accesses = self.accesses();
+        accesses.retain(|_, kept| kept.is_fresh(now));
+        accesses.insert(
+            opened.access_key.clone(),
+            KeptAccess {
+                read_at: opened.read_at,
+                access: opened.access.clone(),
+                trusted: trusted.clone(),
+            },
+        );
+        Ok(trusted)
+    }
+
+    /// A list and a direct lookup use the same project and author trust rules. When It's a Plan
+    /// refuses the key, what was kept for lookups is dropped.
     fn with_sync<T>(
         &self,
         ctx: &ModuleContext,
         opened: &Opened,
         filters: &[IssueFilterClause],
         cancel: &CancelToken,
-        read: impl FnOnce(&Sync<'_>) -> Result<T, ModuleError>,
+        read: impl FnOnce(&Sync<'_>) -> Result<T, ApiError>,
     ) -> Result<T, ModuleError> {
         let resolved = &opened.resolved;
         let project = opened.access.project.as_str();
@@ -231,8 +333,7 @@ impl ItsAPlanIssues {
         } else {
             None
         };
-        let trusted =
-            Trusted::read(opened.trust.clone(), &client, project, cancel).map_err(fail)?;
+        let trusted = self.trusted(&client, opened, cancel).map_err(fail)?;
 
         read(&Sync {
             client: &client,
@@ -245,7 +346,12 @@ impl ItsAPlanIssues {
             now: (self.clock)(),
             cancel,
         })
-        .map_err(|err| explained(err, &opened.sources))
+        .map_err(|err| {
+            if err.is_refused() {
+                self.accesses().remove(&opened.access_key);
+            }
+            fail(err)
+        })
     }
 
     /// Lists the project `opened` read: its open issues and those completed in the window that
@@ -266,7 +372,7 @@ impl ItsAPlanIssues {
             let mut cache = self.caches().remove(&key).unwrap_or_default();
             let synced = sync.run(&mut cache);
             self.caches().insert(key, cache);
-            let synced = synced.map_err(ApiError::into_module_error)?;
+            let synced = synced?;
             Ok(IssueList::new(sync.project, synced.issues)
                 .with_server_filtered(true)
                 .with_complete(synced.complete))
@@ -295,6 +401,10 @@ impl ItsAPlanIssues {
 
     fn caches(&self) -> MutexGuard<'_, DetailsCaches> {
         self.details.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn accesses(&self) -> MutexGuard<'_, KeptAccesses> {
+        self.accesses.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn listings(&self) -> MutexGuard<'_, Listings> {
@@ -535,14 +645,19 @@ impl Default for ItsAPlanIssues {
     }
 }
 
-/// A project a sync can list, as [`ItsAPlanIssues::open`] read it.
+/// A project a sync can list, as [`ItsAPlanIssues::open`] read it or
+/// [`ItsAPlanIssues::reopen`] found it kept.
 struct Opened {
     resolved: Resolved,
     access: ProjectAccess,
     /// Who the key acts as, when Test & Sync asked.
     account: Option<Account>,
-    /// Whose issues the project trusts, as its page chose.
-    trust: Trust,
+    /// What the project was read with, whose issues it trusts among it.
+    access_key: AccessKey,
+    /// When reading it began, by the source's clock.
+    read_at: i64,
+    /// Who the project trusts, when that was kept with it.
+    trusted: Option<Trusted>,
     /// What the key can't do that limits what Bruk can do, one sentence each.
     notes: Vec<String>,
     /// Where the server and key came from ([`Resolved::sources`]).
@@ -753,7 +868,10 @@ impl IssueSourceProvider for ItsAPlanIssues {
         if target.kind != WorkKind::Issue {
             return Err(ModuleError::unsupported("looking up pull requests"));
         }
-        let opened = self.open(ctx, project, false, cancel)?;
+        let opened = match self.reopen(ctx, project)? {
+            Some(opened) => opened,
+            None => self.open(ctx, project, false, cancel)?,
+        };
         // A 404 can be ambiguous. Only a successful read establishes the current state.
         self.with_sync(ctx, &opened, &[], cancel, |sync| sync.lookup(target.number))
             .map(Some)
