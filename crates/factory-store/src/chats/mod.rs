@@ -483,7 +483,8 @@ impl Chats {
     }
 
     /// Whether the chat's notice at `index` offers Try Again: the error of the chat's latest turn,
-    /// whose agent didn't open the session in time, with nothing after it and no reply running.
+    /// whose agent didn't open the session in time, with nothing after it but what the chat notes
+    /// (a message that waited for the reply, which its agent never got), and no reply running.
     pub(crate) fn chat_try_again_offer(&self, chat_id: &str, index: usize) -> bool {
         let Some(chat) = self.chat_sessions.get(chat_id) else {
             return false;
@@ -491,7 +492,6 @@ impl Chats {
         !chat.is_running()
             && !chat.is_archived()
             && chat.status == ChatSessionStatus::Failed
-            && index + 1 == chat.entries.len()
             && matches!(
                 chat.entries.get(index),
                 Some(ChatEntry::Notice {
@@ -499,6 +499,15 @@ impl Chats {
                     ..
                 })
             )
+            && chat.entries[index + 1..].iter().all(|entry| {
+                matches!(
+                    entry,
+                    ChatEntry::Notice {
+                        tone: ChatNoticeTone::Info,
+                        ..
+                    }
+                )
+            })
     }
 }
 
@@ -696,7 +705,7 @@ fn leave_out_mcp_servers(chat_id: &str, index: usize, with_others: bool) {
 }
 
 /// Sends the chat's last message again after its agent didn't open the session in time (the Try
-/// Again of the notice at `index`).
+/// Again of the notice at `index`), or goes on with the reply a pause cut short.
 pub fn try_chat_turn_again(chat_id: &str, index: usize) {
     if crate::pause::refuse_start() {
         return;
@@ -722,8 +731,8 @@ pub fn try_chat_turn_again(chat_id: &str, index: usize) {
 }
 
 /// Try Again on the banner of a chat whose agent a step or chat found signed out, which the
-/// agent's check couldn't settle (BRUK-157): lets the agent be tried again, and sends the chat's
-/// last message again when its last turn failed.
+/// agent's check couldn't settle (BRUK-157): lets the agent be tried again, and when the chat's last
+/// turn failed, sends its last message again or goes on with the reply a pause cut short.
 pub fn try_chat_again(chat_id: &str) {
     if crate::pause::refuse_start() {
         return;

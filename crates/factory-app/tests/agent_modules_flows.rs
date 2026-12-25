@@ -127,6 +127,8 @@ struct FakeState {
     session_servers: Vec<Vec<String>>,
     /// How many more opens time out, whatever the MCP servers are doing.
     open_timeouts: u32,
+    /// The session of each paused turn it was asked to carry on with, in order.
+    continued: Vec<String>,
     /// Each chat session that opened, in order.
     sessions: Vec<OpenedSession>,
     /// What each prompt sent, in order.
@@ -948,6 +950,16 @@ impl AgentSession for FakeChatSession {
     }
 
     fn resume_turn(&self, _: &CancelToken, _: &CancelToken) -> Result<PromptOutcome, AgentError> {
+        {
+            let mut state = self.fake.state();
+            state.continued.push(self.id.clone());
+            if state.passing_auth_errors > 0 {
+                state.passing_auth_errors -= 1;
+                return Err(AgentError::AuthRequired {
+                    message: "Authentication required".to_owned(),
+                });
+            }
+        }
         self.callbacks
             .on_event(AgentEvent::message("Continued the saved turn"));
         Ok(done())
@@ -10676,6 +10688,171 @@ fn new_chat_agent_tiles_show_the_name_and_badge_a_module_gives_its_agent_once_it
     // VoiceOver reads the tile by the same name.
     assert!(app.screen().matches("label:Scout").unwrap());
     assert!(!app.screen().matches("label:Acme-scout").unwrap());
+}
+
+/// Pauses all work halfway through a chat's reply to "Start here", with "And then this" waiting to
+/// go after it, quits Bruk, and resumes it once `break_it` has seen to it that the reply can't carry
+/// on. Returns once the chat says so, and that its agent never got the message that waited.
+fn resume_a_paused_reply_that_fails(
+    fake: &Fake,
+    path: &Path,
+    repo: &Path,
+    break_it: impl FnOnce(&Fake, &Path),
+) -> App {
+    fake.script(|turn| {
+        if turn.text != "Start here" {
+            turn.reply("Answered");
+            return done();
+        }
+        turn.reply("Halfway there");
+        turn.hold();
+        PromptOutcome::new(StopReason::Suspended)
+    });
+    init_repo(repo);
+    {
+        let mut app = start_with_claude(path.to_owned());
+        open_chats_for(&mut app, "chat", repo);
+        app.type_text("id:chat-composer-input", "Start here")
+            .unwrap();
+        app.press("id:chat-send-btn").unwrap();
+        wait_until(&mut app, "the reply", || fake.state().turn_held);
+        app.type_text("id:chat-composer-input", "And then this")
+            .unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("mod+i").unwrap();
+        app.press("id:inbox-pause-all").unwrap();
+        app.wait_for("Pausing…").unwrap();
+        fake.state().release_turn = true;
+        app.wait_for_within("Paused · progress saved. Safe to quit Bruk.", WAIT)
+            .unwrap();
+    }
+    break_it(fake, repo);
+    let mut app = start_with_db(path.to_owned());
+    app.press_key("mod+i").unwrap();
+    app.wait_for("Resume All Work").unwrap();
+    app.press("id:inbox-pause-all").unwrap();
+    wait_for_failed_chat(&mut app, path);
+    open_saved_chat(&mut app, &only_chat_id(path), "Start here");
+    app.wait_for_within(
+        "Claude didn't get what you sent while it replied: “And then this”",
+        WAIT,
+    )
+    .unwrap();
+    app
+}
+
+/// Waits until the only chat saved at `path` has failed.
+fn wait_for_failed_chat(app: &mut App, path: &Path) {
+    wait_until(app, "the chat failing", || {
+        factory_store::flush_chat_saves();
+        ProjectDatabase::open(path)
+            .unwrap()
+            .list_chat_sessions()
+            .unwrap()
+            .iter()
+            .any(|chat| chat.status == factory_core::ChatSessionStatus::Failed)
+    });
+}
+
+/// Resumes a paused reply that `break_it` keeps from carrying on, then presses `again`, after a
+/// restart if `restart`. The reply must carry on from where it was: the agent has its message already
+/// and may have done half of what it asks, so it's never sent a second time.
+fn check_paused_reply_tried_again(
+    fake: &Fake,
+    break_it: impl FnOnce(&Fake, &Path),
+    again: &str,
+    restart: bool,
+) {
+    let _modules = with_fake(fake);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let repo = temp.path().join("chat");
+    let mut app = resume_a_paused_reply_that_fails(fake, &path, &repo, break_it);
+    if restart {
+        drop(app);
+        app = start_with_db(path.clone());
+        open_saved_chat(&mut app, &only_chat_id(&path), "Start here");
+    }
+    app.wait_for_within(again, WAIT).unwrap();
+    app.press(again).unwrap();
+    app.wait_for_within("Continued the saved turn", WAIT)
+        .unwrap_or_else(|err| panic!("the agent was sent {:?}\n{err}", fake.prompt_texts()));
+    assert_eq!(fake.prompt_texts(), ["Start here"]);
+    {
+        let state = fake.state();
+        let paused = &state.sessions[0].id;
+        assert!(state.continued.iter().all(|id| id == paused));
+    }
+
+    // That reply is over: the next message is one like any other.
+    send_and_wait(&mut app, fake, "What next?", 2);
+    assert_eq!(fake.prompt_texts(), ["Start here", "What next?"]);
+}
+
+#[test]
+fn a_paused_reply_whose_session_didnt_open_carries_on_with_try_again() {
+    for restart in [false, true] {
+        check_paused_reply_tried_again(
+            &Fake::ready(),
+            |fake, _| fake.state().open_timeouts = 1,
+            "id:chat-try-again",
+            restart,
+        );
+    }
+}
+
+#[test]
+fn a_paused_reply_a_server_stopped_carries_on_without_it() {
+    check_paused_reply_tried_again(
+        &Fake::ready(),
+        |_, repo| {
+            std::fs::create_dir_all(repo.join(".agents")).unwrap();
+            std::fs::write(
+                repo.join(".agents/mcp_config.json"),
+                r#"{"mcpServers":{"broken":{"command":"nope"}}}"#,
+            )
+            .unwrap();
+        },
+        "id:chat-mcp-start-without",
+        false,
+    );
+}
+
+#[test]
+fn a_paused_reply_whose_sign_in_was_refused_carries_on_with_try_again() {
+    let fake = Fake::ready();
+    fake.state().cloud_sign_in = true;
+    check_paused_reply_tried_again(
+        &fake,
+        |fake, _| fake.state().passing_auth_errors = 1,
+        "id:chat-locked-try-again",
+        false,
+    );
+}
+
+/// Sending something else gives up on a paused reply that couldn't carry on: trying that message
+/// again sends it, rather than going back to the reply.
+#[test]
+fn a_new_message_takes_the_place_of_a_paused_reply_that_failed() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("factory.db");
+    let repo = temp.path().join("chat");
+    let mut app = resume_a_paused_reply_that_fails(&fake, &path, &repo, |fake, _| {
+        fake.state().open_timeouts = 2;
+    });
+    app.wait_for_within("id:chat-try-again", WAIT).unwrap();
+    app.type_text("id:chat-composer-input", "Do this instead")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    wait_until(&mut app, "the second timeout", || {
+        fake.state().open_timeouts == 0
+    });
+    wait_for_failed_chat(&mut app, &path);
+    press_for(&mut app, "id:chat-try-again", "Answered");
+    assert_eq!(fake.prompt_texts(), ["Start here", "Do this instead"]);
+    assert!(fake.state().continued.is_empty());
 }
 
 #[test]
