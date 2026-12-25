@@ -206,6 +206,11 @@ children alike:
 
 A child session never gets Bruk's own tools, so there's one level of subagents only.
 
+The host calls `check_prompt` just before each prompt. Fail there for what the session finds in the
+way before the agent gets anything, such as a login that changed since it opened, and a reply waiting
+to be sent is kept. An error from `prompt` itself, other than `ModelUnavailable`, can mean that the
+agent has the prompt, so Bruk never sends that reply again.
+
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent to
 stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
 everything it started. Besides Stop, the host cancels a turn that sends no event other than a
@@ -222,9 +227,9 @@ Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` offers th
 agent is signed in (see [Signing in](signing-in.md#sign-in-errors)), or before the step when its
 session can't be reopened for it, `QuotaExceeded` says when to
 try again, `ModelUnavailable` holds the run before the step when the session can't be put on the full
-version ID it was asked for (`pins_model_version`; find its entry with `offered_model`, and send
-nothing on another model; an error that isn't about the model, such as a timeout, stays what it
-is), `QuotaExceeded`, `Timeout` and `ProcessFailed` hold it too when the step was going back to a
+version ID it was asked for, or has left it by the next prompt (`pins_model_version`; find its
+entry with `offered_model`, and send nothing on another model; an error that isn't about the
+model, such as a timeout, stays what it is), `QuotaExceeded`, `Timeout` and `ProcessFailed` hold it too when the step was going back to a
 session it had, so give them only when the session may still be there, and `McpServerFailed` with
 `blocks_session` offers to start again without that server. A session that didn't open in time is a plain `Timeout`, whatever its MCP servers were doing, and Bruk
 offers to try again, never to start without a server: open the session without waiting for the

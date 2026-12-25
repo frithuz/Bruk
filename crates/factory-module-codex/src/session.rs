@@ -34,16 +34,6 @@ impl CodexSession {
             home,
         }
     }
-
-    fn check_account(&self) -> Result<(), AgentError> {
-        if let Some(path) = &self.home {
-            factory_acp::sign_in::codex::check_identity(
-                path,
-                self.inner.connection().pushed_auth_status().as_ref(),
-            )?;
-        }
-        Ok(())
-    }
 }
 
 impl AgentSession for CodexSession {
@@ -55,12 +45,22 @@ impl AgentSession for CodexSession {
         self.inner.config_options()
     }
 
+    fn check_prompt(&self) -> Result<(), AgentError> {
+        if let Some(path) = &self.home {
+            factory_acp::sign_in::codex::check_identity(
+                path,
+                self.inner.connection().pushed_auth_status().as_ref(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn prompt(
         &self,
         request: PromptRequest,
         cancel: &CancelToken,
     ) -> Result<PromptOutcome, AgentError> {
-        self.check_account()?;
+        self.check_prompt()?;
         self.failures.start_turn();
         let outcome = self.inner.prompt(request, cancel);
         let error = self.failures.end_turn();
@@ -74,7 +74,7 @@ impl AgentSession for CodexSession {
     }
 
     fn steer(&self, note: &str) -> Result<(), AgentError> {
-        self.check_account()?;
+        self.check_prompt()?;
         self.inner.steer(note)
     }
 

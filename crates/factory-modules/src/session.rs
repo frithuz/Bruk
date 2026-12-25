@@ -742,8 +742,9 @@ pub struct TurnError {
     /// host found changed after the failed turn, and put back, as
     /// [`TurnOutcome::read_only_check`] says for a turn that ends (BRUK-131).
     pub read_only_check: Option<Box<ReadOnlyCheck>>,
-    /// Bruk refused the turn before the agent got any of it, as its account can't be used now.
-    /// What it was to send can still be sent, which an agent's own sign-in error doesn't say.
+    /// The turn was refused before the agent got any of it: its account can't be used now, or its
+    /// session isn't on the model version it's pinned to. What it was to send can still be sent,
+    /// which an agent's own sign-in error doesn't say.
     pub not_sent: bool,
 }
 
@@ -1989,7 +1990,17 @@ impl HostSession {
                 break;
             }
             let access = inner.access_check.as_ref().map_or(Ok(()), AccessCheck::run);
-            if let Err(error) = access.and_then(|()| inner.agent.check_dispatch()) {
+            let ready = access
+                .and_then(|()| inner.agent.check_dispatch())
+                .and_then(|()| {
+                    guard("checking a session before its prompt", || {
+                        inner.session.check_prompt()
+                    })
+                    .map_err(AgentError::from)
+                    .and_then(|result| result)
+                    .map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)))
+                });
+            if let Err(error) = ready {
                 return Err(TurnError {
                     // A follow-up after a refusal comes once the agent has had the prompt.
                     not_sent: outcome.recovery_prompts == 0,
@@ -2113,10 +2124,15 @@ impl HostSession {
                     attempt.fields().incomplete = true;
                     attempt.finish(status);
                     return Err(TurnError {
+                        // The one error a session gives instead of sending the prompt.
+                        not_sent: outcome.recovery_prompts == 0
+                            && matches!(
+                                error,
+                                HostError::Agent(AgentError::ModelUnavailable { .. })
+                            ),
                         error,
                         usage: add_prompt_usage(outcome.usage, reported_usage).map(Box::new),
                         read_only_check: self.check_read_only().map(Box::new),
-                        not_sent: false,
                     });
                 }
             };

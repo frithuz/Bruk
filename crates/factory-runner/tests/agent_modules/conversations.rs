@@ -771,6 +771,89 @@ fn a_reply_refused_just_before_its_sent_waits_and_is_then_sent_once() {
     );
 }
 
+/// The file an agent's module locks to check that its login is still the account's.
+fn identity_lock(dir: &Path) -> PathBuf {
+    fn find(dir: &Path) -> Option<PathBuf> {
+        fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            if path.ends_with(".bruk-identity.lock") {
+                return Some(path);
+            }
+            entry.file_type().ok()?.is_dir().then(|| find(&path))?
+        })
+    }
+    find(dir).unwrap_or_else(|| panic!("no login was checked in {}", dir.display()))
+}
+
+/// An agent's module checks the login once more just before it sends a prompt. When that fails, the
+/// session has reopened but the agent has nothing yet, so the run waits with the reply, and Resume
+/// sends it once.
+#[test]
+fn a_reply_whose_login_cant_be_verified_as_its_sent_waits_and_is_then_sent_once() {
+    for agent in [BuiltinAgent::Claude, BuiltinAgent::Codex] {
+        let f = fixture(
+            agent,
+            agent.fake().starting_mcp_servers().on_prompt(interview),
+        );
+        let mut req = request(&f, INTERVIEW);
+        interrupt(&mut req);
+        let login = identity_lock(&f.repo.parent().unwrap().join("modules"));
+
+        // The login stops being readable while the session reopens.
+        f.fake().hold_opens();
+        let events = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let reopening = f
+                    .fake()
+                    .wait_for("session/resume", 1, Duration::from_secs(30));
+                fs::remove_file(&login).unwrap();
+                fs::create_dir(&login).unwrap();
+                f.fake().release_opens();
+                assert!(reopening, "the session didn't start to reopen");
+            });
+            run_with(req.clone(), |handle, event| {
+                if let RunnerEvent::QuestionsRequested { id, .. } = event {
+                    assert!(handle.answer_questions(id, vec!["Small".into(), "Friday".into()]));
+                }
+            })
+        });
+        assert_eq!(
+            run_status(&events).0,
+            RunExecutionState::NeedsSignIn,
+            "{agent} {events:#?}"
+        );
+        let held = held_report(&events);
+        assert!(
+            held.hold.cause.contains("couldn't verify the selected"),
+            "{agent} {}",
+            held.hold.cause
+        );
+        assert_eq!(f.fake().received("session/prompt").len(), 1, "{agent}");
+
+        fs::remove_dir(&login).unwrap();
+        req.resume = held.resume;
+        let events = run_with(req, |handle, event| {
+            if let RunnerEvent::QuestionsRequested { id, .. } = event {
+                assert!(handle.answer_questions(id, vec!["Eastern".into()]));
+            }
+        });
+        assert_eq!(
+            run_status(&events),
+            (RunExecutionState::Succeeded, None),
+            "{agent} {events:#?}"
+        );
+        let prompts = f.fake().received("session/prompt");
+        assert_eq!(prompts.len(), 3, "{agent}");
+        assert!(prompts[1]["prompt"].to_string().contains("Friday"));
+        assert!(
+            prompts
+                .iter()
+                .all(|p| p["sessionId"] == prompts[0]["sessionId"]),
+            "{agent}"
+        );
+    }
+}
+
 /// An agent that says it's signed out once it has the reply may have worked on it, so the reply is
 /// never sent again: the run ends rather than waiting.
 #[test]

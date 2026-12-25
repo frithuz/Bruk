@@ -172,7 +172,9 @@ server (Start Without It), or, when there are several, without one of them (Star
 button for each) or all of them (Start Without All of Them), or stop the run (Stop Run); the step's
 subagents leave out the servers it was started again without too. A session that timed out while
 opening (`AgentError::Timeout`), whatever its MCP servers were doing, waits for the user to try
-again (Try Again). A step whose turn the host cancelled for going quiet shows
+again (Try Again). If the session changed the agents' settings first, the run is held for that
+review instead, and the step offers these only if the same happens once it goes on.
+A step whose turn the host cancelled for going quiet shows
 as timed out and holds its run at that step, to run it again in a new session (Retry Step) or stop.
 A step whose session or turn fails with `AgentError::AuthRequired` shows as needing sign-in and
 holds its run at that step the same way, and Bruk checks the agent again at once; so does a step

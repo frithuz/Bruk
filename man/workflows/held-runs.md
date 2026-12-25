@@ -291,7 +291,10 @@ can't be reached, the run shows as Frozen or Needs sign-in and offers what gives
 Restart Fresh isn't offered, since a new run in the same checkout would load the change too. A step
 that timed out, found its agent signed out or moved its checkout after it changed the agents'
 settings holds the run at that step as usual, and Retry Step holds it again for the change before
-it runs the step again. A run whose last agent step changed the settings finishes as usual: no
+it runs the step again. A step that changed them and has to start again, as its session didn't open
+in time or an MCP server it needs didn't start, is held for the change too. Once you keep or undo
+it, the step runs again, and offers **Try Again** or **Start Without It** if the same happens.
+A run whose last agent step changed the settings finishes as usual: no
 later step of it loads them, and that step's transcript names the files. So does a run that fails
 or is stopped after a step changed them.
 

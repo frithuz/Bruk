@@ -2241,6 +2241,7 @@ fn run_through_module(
         questions::Questions::from_saved(saved.as_ref().map_or(&[], |s| s.questions.as_slice()));
     let mut access = String::new();
     let mut waits = 0;
+    let mut review_first = false;
     let end = loop {
         if env.control.is_paused() && !env.control.is_stopped() {
             return Err(RunnerError::HeldAtGate);
@@ -2374,6 +2375,16 @@ fn run_through_module(
         if transcript.mcp_blocking.is_empty() && open_timeout.is_none() {
             break end;
         }
+        // Another session would load what this one changed in the agents' settings. The run is held
+        // below for that to be reviewed, and the step starts again once it goes on.
+        review_first = (open_timeout.is_some() || !transcript.blocking_servers().is_empty())
+            && settings_before
+                .as_ref()
+                .and_then(AgentSettingsSnapshot::changes)
+                .is_some_and(|change| change.requires_review());
+        if review_first {
+            break end;
+        }
         // The step's secrets don't wait in memory for the user either.
         drop(resolved.take());
         let again = match open_timeout {
@@ -2413,9 +2424,11 @@ fn run_through_module(
     {
         effects.settings_change = note_settings_change(env, step, &transcript, change);
     }
-    // Nothing was sent, a conversation's reply included, so the run stops before the step and can go
-    // on from there.
-    if !stopped && let Some((hold, code)) = unsent_hold(env, &bundle, returning, &end) {
+    // Nothing was sent, a conversation's reply included, or the step has to start again anyway, so
+    // the run stops before the step and can go on from there.
+    let hold = unsent_hold(env, &bundle, returning, &end)
+        .or_else(|| review_first.then(|| start_again_hold(&transcript, &end)));
+    if !stopped && let Some((hold, code)) = hold {
         env.control.requeue_steering(steering.to_vec());
         return Err(hold_before_session(
             env, step, &bundle, step_index, node_path, hold, code,
@@ -2973,12 +2986,49 @@ fn unsent_hold(
     Some((hold, err.kind()))
 }
 
+/// Why a step has to start again whose session changed the agents' settings and didn't open in time
+/// or lacks MCP servers the step needs, with the code its log gives. The run is held for the change
+/// first, and the step offers Try Again or Start Without It if the same happens once it goes on.
+fn start_again_hold(
+    transcript: &StepTranscript<'_>,
+    end: &SessionEnd,
+) -> (AgentHold, &'static str) {
+    let servers = transcript.blocking_servers();
+    let (cause, code) = match end {
+        SessionEnd::NotOpened(HostError::Agent(AgentError::Timeout { after_secs }))
+            if servers.is_empty() =>
+        {
+            let label = transcript.provider.label();
+            (open_timed_out_message(&label, *after_secs), "open_timeout")
+        }
+        _ => {
+            let names = servers
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let noun = if servers.len() == 1 {
+                "server"
+            } else {
+                "servers"
+            };
+            (format!("MCP {noun} {names} didn't start"), "mcp_blocked")
+        }
+    };
+    let hold = AgentHold {
+        needs_sign_in: false,
+        cause,
+    };
+    (hold, code)
+}
+
 /// Stops the run before an agent step whose agent the host doesn't run as its session is about to
 /// open (BRUK-136): its module was turned off after the run looked before the step (BRUK-105),
 /// or the host Bruk was starting came up without it. Or whose agent got nothing, for a reason that
-/// can pass ([`unsent_hold`]). `hold` says why. The run is held before the step,
+/// can pass ([`unsent_hold`]), or that starts again once a settings change is reviewed
+/// ([`start_again_hold`]). `hold` says why. The run is held before the step,
 /// frozen, as it would have been had it seen that then, rather than failing the step: the step,
-/// which never got a prompt, shows as queued again once the run is held, its transcript says why,
+/// which has no result, shows as queued again once the run is held, its transcript says why,
 /// and going on (Resume) runs it from the start.
 fn hold_before_session(
     env: &StepEnv<'_>,

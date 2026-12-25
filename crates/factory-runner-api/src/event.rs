@@ -47,9 +47,9 @@ pub struct RunHoldReport {
     /// Set when the step `before`, read-only, moved its checkout in a way Bruk doesn't undo
     /// (BRUK-131): what its agent did, for people to read after its name.
     pub moved: Option<String>,
-    /// Set when the run stopped before the agent step `before` because an earlier step, or its own
-    /// session as it opened, changed the agents' settings, hooks or rules (BRUK-154): `resume` has
-    /// the change.
+    /// Set when the run stopped before the agent step `before` because an earlier step, or a
+    /// session of its own that it can't go on in, changed the agents' settings, hooks or rules
+    /// (BRUK-154): `resume` has the change.
     pub settings_changed: bool,
     /// Set when the run is held at the join of the parallel block `before` names, as its lanes'
     /// changes conflict (BRUK-176): the files and the lanes.

@@ -505,6 +505,14 @@ pub trait AgentSession: Send + Sync {
         Vec::new()
     }
 
+    /// Whether the session can take a prompt now, asked just before each one. Fail here for what
+    /// the session finds in the way before the agent gets anything, such as a login that changed
+    /// since it opened: the host then knows that nothing was sent, so the prompt can still go
+    /// later, which an error from [`AgentSession::prompt`] doesn't say.
+    fn check_prompt(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
     /// Runs one turn and blocks until it ends, sending what happens through the session's
     /// callbacks. When `cancel` fires, stop the turn and return [`StopReason::Cancelled`] (or
     /// [`AgentError::Cancelled`]). A turn that fails still counts what it used: send it as an

@@ -1579,6 +1579,82 @@ fn only_a_refused_pin_is_an_unavailable_model() {
     );
 }
 
+/// An agent can move a session to another model once it's open. One pinned to a version is sent
+/// nothing while it's on another: not a prompt, nor a note for its running turn.
+#[test]
+fn a_session_that_leaves_its_pinned_version_is_sent_nothing() {
+    const PIN: &str = "claude-opus-5-5";
+    let options = |current: &str| {
+        json!([
+            { "id": "mode", "name": "Mode", "type": "select", "category": "mode",
+              "currentValue": "read-only",
+              "options": [{ "value": "read-only", "name": "Read-only" }] },
+            { "id": "model", "name": "Model", "type": "select", "category": "model",
+              "currentValue": current,
+              "options": [{ "value": "opus", "name": "Opus 5.6" }, { "value": PIN, "name": "Opus 5.5" }] },
+        ])
+    };
+    let agent = FakeAcpAgent::new()
+        .with_config_options(options("opus"))
+        .on_prompt(|turn| {
+            turn.message("Working");
+            turn.wait_for_steering(WAIT);
+            FakeTurnEnd::end_turn()
+        });
+    let connection = connect(&agent);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = open(
+        &connection,
+        &request(SandboxMode::ReadOnly).with_model(PIN),
+        &callbacks,
+    );
+    let move_to = |model: &str| {
+        agent.send_update(
+            session.session_id(),
+            json!({ "sessionUpdate": "config_option_update", "configOptions": options(model) }),
+        );
+        let moved = || {
+            let events = callbacks.events();
+            let options = events.iter().rev().find_map(|event| match event {
+                AgentEvent::ConfigOptionsUpdated { options } => Some(options),
+                _ => None,
+            });
+            options.is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option.id == "model" && option.current_value == model)
+            })
+        };
+        assert!(callbacks.wait_until(moved, WAIT), "the move to {model}");
+    };
+
+    move_to("opus");
+    let refused = session
+        .prompt(PromptRequest::text("count"), &CancelToken::new())
+        .unwrap_err();
+    assert!(
+        matches!(&refused, AgentError::ModelUnavailable { model } if model == PIN),
+        "{refused:?}"
+    );
+    assert!(agent.received("session/prompt").is_empty());
+
+    move_to(PIN);
+    let turn = turn_in_background(&session, "count", &CancelToken::new());
+    assert!(
+        callbacks.wait_until(|| callbacks.message_text() == "Working", WAIT),
+        "the reply"
+    );
+    move_to("opus");
+    let refused = session.steer("Faster").unwrap_err();
+    assert_eq!(refused.kind(), "model_unavailable");
+    assert!(agent.received("_session/steering").is_empty());
+
+    move_to(PIN);
+    session.steer("Faster").unwrap();
+    turn.join().unwrap().unwrap();
+    assert_eq!(agent.received("session/prompt").len(), 1);
+}
+
 #[test]
 fn an_agent_that_leaves_its_mode_is_put_back_before_the_next_turn() {
     let agent = FakeAcpAgent::new().on_prompt(|turn| {
