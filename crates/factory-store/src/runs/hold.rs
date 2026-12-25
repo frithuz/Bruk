@@ -372,6 +372,11 @@ impl HeldRun {
                         "{}. Resume tries step '{before}' again, or restart it fresh with a model its agent offers.",
                         self.saved.summary
                     )
+                } else if AgentHold::is_session_not_reopened(&self.saved.summary) {
+                    format!(
+                        "{}. Resume tries again and keeps the step's session, or restart the run fresh.",
+                        self.saved.summary
+                    )
                 } else if started {
                     format!(
                         "Everything this run needs is reachable again. Resume to go on from step '{before}', or restart it fresh."

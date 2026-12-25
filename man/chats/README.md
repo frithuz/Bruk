@@ -160,7 +160,9 @@ Changes beyond the limit stay out of the diff and Undo.
 When anything there changed, the reply ends naming the files, and a banner takes the composer's
 place, showing how each file changed, until you choose: **Keep** goes on with the change, and
 **Undo** puts the files and their permissions back as they were before that reply. Undo reports any
-file too large for Bruk to have kept a copy of (over 4 MB). Until you choose, the chat waits to
+file too large for Bruk to have kept a copy of (over 4 MB). If the original path or contents included
+a recognized credential, Bruk keeps no copy of the file, so restore it manually and choose **Keep**.
+Recognized credentials are left out of the diff too. Until you choose, the chat waits to
 send another message or retry the last one. It lists any messages you sent while the reply ran.
 The banner is still there after Bruk restarts.
 

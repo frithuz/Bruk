@@ -621,6 +621,13 @@ impl FakeAcpAgent {
             .push((option_id.into(), None));
     }
 
+    /// From now on, `session/set_config_option` for `option_id` works again.
+    pub fn allow_option(&self, option_id: &str) {
+        lock(&self.inner.config)
+            .failing_options
+            .retain(|(failing, _)| failing != option_id);
+    }
+
     /// From now on, `session/set_config_option` for `option_id` succeeds but leaves the session on
     /// `value`, as an agent that accepts a model and runs another.
     pub fn settle_option_on(&self, option_id: impl Into<String>, value: impl Into<Value>) {

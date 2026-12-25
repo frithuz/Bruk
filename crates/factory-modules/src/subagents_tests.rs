@@ -1023,6 +1023,33 @@ fn a_child_runs_on_the_model_its_subagent_asks_for_only_when_the_parents_agent_o
     assert_eq!(default.pick(Some("Big")), pick(Some("big-model"), None));
 }
 
+/// A pinned version is offered under an entry labelled as it, as it is for a step (BRUK-909). The
+/// child's session asks for the version itself, which it is checked against as it opens: by then
+/// the entry can have moved on.
+#[test]
+fn a_childs_pinned_version_is_offered_under_the_entry_labelled_as_it() {
+    use factory_module_api::settings::SelectChoice;
+    let pick = |label: &str| {
+        let listed = vec![SelectChoice::new("opus", label)];
+        ChildModels::new(Some("sonnet".to_owned()), listed).pick(Some("claude-opus-5-5"))
+    };
+    let pin = Some("claude-opus-5-5".to_owned());
+    assert_eq!(
+        pick("Opus 5.5"),
+        ModelPick {
+            model: pin.clone(),
+            not_offered: None,
+        }
+    );
+    assert_eq!(
+        pick("Opus 5.6"),
+        ModelPick {
+            model: Some("sonnet".to_owned()),
+            not_offered: pin,
+        }
+    );
+}
+
 /// A child falls back to the parent's model only when that is another one, so a parent pinned to a
 /// version that isn't available never gets its children onto a different one.
 #[test]

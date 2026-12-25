@@ -66,7 +66,7 @@ use factory_module_api::{
     CancelToken,
     agent::{
         AgentError, AgentEvent, PromptRequest, SessionConfigOption, StopReason, ToolCall,
-        UsageReport,
+        UsageReport, offered_model,
     },
     settings::SelectChoice,
 };
@@ -179,7 +179,9 @@ impl ChildModels {
 
     /// The model of a child whose subagent asks for `wanted`: that one, by its value or its
     /// label, when the parent's agent offers it, and otherwise the parent's. Asking for none (or
-    /// `inherit`) gives the parent's.
+    /// `inherit`) gives the parent's. A pinned version is offered under any entry labelled as it
+    /// ([`offered_model`]), but the child's session asks for the version, which it's checked
+    /// against as it opens: the entry can have moved on since the agent listed it.
     pub fn pick(&self, wanted: Option<&str>) -> ModelPick {
         let wanted = wanted
             .map(str::trim)
@@ -197,14 +199,18 @@ impl ChildModels {
             Some(self.listed.as_slice())
         };
         let found = choices.and_then(|choices| {
-            choices.iter().find(|choice| {
+            let named = choices.iter().find(|choice| {
                 choice.value.eq_ignore_ascii_case(wanted)
                     || choice.label.eq_ignore_ascii_case(wanted)
-            })
+            });
+            let entries = choices.iter().map(|c| (c.value.as_str(), c.label.as_str()));
+            named
+                .map(|choice| choice.value.as_str())
+                .or_else(|| offered_model(wanted, entries).map(|_| wanted))
         });
         match found {
-            Some(choice) => ModelPick {
-                model: Some(choice.value.clone()),
+            Some(model) => ModelPick {
+                model: Some(model.to_owned()),
                 not_offered: None,
             },
             None => ModelPick {

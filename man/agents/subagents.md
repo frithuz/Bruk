@@ -62,9 +62,9 @@ transcript or the chat says that subagents aren't available.
   Bruk holds it to them as it holds a step's agent, whichever agent it runs on.
   In a read-only chat, [automatic MCP changes](mcp-servers.md#allow-changes-for-one-agent)
   apply only to the agent you selected. Subagents still need approval for each change.
-- **Its model** when the agent offers it, by value or name: one of the models the agent's last
-  check listed, the list Validate checks it against, whatever the step's or chat's session offers
-  (see [Models and effort](README.md#models-and-effort)). One that asks for none, or for
+- **Its model** when the agent offers it, by value or name, or for a full Claude ID, by an alias
+  labelled as that version: one of the models the agent's last check listed, the list Validate
+  checks it against, whatever the step's or chat's session offers (see [Models and effort](README.md#models-and-effort)). One that asks for none, or for
   `inherit`, runs on the step's or chat's model; so does one whose model the agent doesn't offer,
   or whose session can't be put on the
   [model version](../projects/definitions.md#pinning-a-model-version) it names, and the step's
