@@ -42,9 +42,15 @@ check_sources() {
 }
 
 check_sources "Stage or set aside these unstaged Rust changes before applying fixes."
-"${clippy[@]}" "${packages[@]}"
 cargo fmt "${packages[@]}"
-check_sources "Clippy or rustfmt changed files. Review the diff, stage the fixes and retry the commit."
 
-# --fix can downgrade denied lints to warnings. Check the reviewed sources as CI does.
-cargo clippy --all-targets --frozen "${packages[@]}" -- -D warnings
+# Check first, as `pnpm lint` and CI do, and fix only what fails. Cargo tracks Clippy's
+# arguments and --fix adds its own, so a fix pass rechecks every workspace crate the staged
+# ones depend on, and the next check does it again. A commit that passes skips both.
+status=0
+cargo clippy --all-targets --locked "${packages[@]}" -- -D warnings || status=$?
+if [[ $status -ne 0 ]] && "${clippy[@]}" "${packages[@]}"; then
+  cargo fmt "${packages[@]}"
+fi
+check_sources "Clippy or rustfmt changed files. Review the diff, stage the fixes and retry the commit."
+exit "$status"

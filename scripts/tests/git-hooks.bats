@@ -56,10 +56,19 @@ SH
 @test "the system Bash handles multiple crates and newlines in source paths" {
   touch $'crates/one/src/line\nbreak.rs' crates/two/Cargo.toml
   git add crates
-  /bin/bash scripts/lint-fix.sh --staged
-  grep -qx '2 clippy --fix --locked --allow-dirty --all-targets -p one -p two' calls
+  export CHECK_EXIT=101
+  run /bin/bash scripts/lint-fix.sh --staged
+  [ "$status" -eq 101 ]
   grep -qx '2 fmt -p one -p two' calls
-  grep -qx '2 clippy --all-targets --frozen -p one -p two -- -D warnings' calls
+  grep -qx '2 clippy --all-targets --locked -p one -p two -- -D warnings' calls
+  grep -qx '2 clippy --fix --locked --allow-dirty --all-targets -p one -p two' calls
+}
+
+@test "a commit that passes runs Clippy once, without a fix pass" {
+  touch crates/one/src/lib.rs
+  git add crates/one
+  pnpm lint:fix --staged
+  [ "$(cat calls)" = $'2 fmt -p one\n2 clippy --all-targets --locked -p one -- -D warnings' ]
 }
 
 @test "manual lint:fix runs on the whole workspace" {
@@ -73,19 +82,19 @@ SH
   touch "crates/one/src/with spaces.rs"
   git add crates/one
   touch crates/two/src/unrelated.rs
-  export FIX=1
+  export FIX=1 CHECK_EXIT=101
   run pnpm lint:fix --staged
   [ "$status" -ne 0 ]
   [[ "$output" == *"Review the diff"* ]]
   [ "$(git show :crates/one/src/lib.rs)" = original ]
   [ "$(cat crates/one/src/lib.rs)" = fixed ]
-  [ "$(wc -l < calls)" -eq 2 ]
-  grep -qx '2 clippy --fix --locked --allow-dirty --all-targets -p one' calls
-  grep -qx '2 fmt -p one' calls
+  [ "$(grep -cx '2 clippy --fix --locked --allow-dirty --all-targets -p one' calls)" -eq 1 ]
+  [ "$(tail -1 calls)" = '2 fmt -p one' ]
 
   git add crates/one
+  export CHECK_EXIT=0
   pnpm lint:fix --staged
-  [ "$(tail -1 calls)" = '2 clippy --all-targets --frozen -p one -- -D warnings' ]
+  [ "$(tail -1 calls)" = '2 clippy --all-targets --locked -p one -- -D warnings' ]
 }
 
 @test "the hook protects partially staged files before running either tool" {
@@ -99,14 +108,13 @@ SH
   [ ! -e calls ]
 }
 
-@test "a Clippy failure stops the hook before formatting" {
+@test "a failed fix pass blocks the commit" {
   touch crates/one/Cargo.toml
   git add crates/one
-  export CLIPPY_EXIT=1
+  export CHECK_EXIT=101 CLIPPY_EXIT=1
   run pnpm lint:fix --staged
   [ "$status" -ne 0 ]
-  [ "$(wc -l < calls)" -eq 1 ]
-  grep -q 'clippy' calls
+  [ "$(tail -1 calls)" = '2 clippy --fix --locked --allow-dirty --all-targets -p one' ]
 }
 
 @test "pre-commit rejects warnings left after a successful Clippy fix pass" {
@@ -118,5 +126,6 @@ SH
   export CHECK_EXIT=101
   run git hook run pre-commit
   [ "$status" -ne 0 ]
-  [ "$(tail -1 calls)" = '2 clippy --all-targets --frozen -p one -- -D warnings' ]
+  grep -qx '2 clippy --fix --locked --allow-dirty --all-targets -p one' calls
+  [ -z "$(git ls-files --modified)" ]
 }
