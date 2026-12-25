@@ -251,7 +251,7 @@ struct World {
     session_mcp: HashMap<String, Vec<FakeMcpServer>>,
     /// Every MCP server any process started, in order.
     mcp_started: Vec<FakeMcpServer>,
-    /// `session/new` waits for [`FakeAcpAgent::release_opens`] before it's answered.
+    /// Opening or reopening a session waits for [`FakeAcpAgent::release_opens`] before it's answered.
     opens_held: bool,
     /// [`FakeAcpAgent::release_auth`] lets [`AuthBehavior::PrintsUrl`] sign in.
     auth_released: bool,
@@ -519,14 +519,19 @@ impl FakeAcpAgent {
 
     /// `session/new` isn't answered until [`FakeAcpAgent::release_opens`] (or for 30 seconds), as
     /// an agent slow to open a session, so a test can look at what the client does meanwhile.
+    /// Neither is a session reopened.
     #[must_use]
     pub fn with_held_opens(self) -> Self {
-        lock(&self.inner.world).opens_held = true;
+        self.hold_opens();
         self
     }
 
-    /// Answers the `session/new` requests [`FakeAcpAgent::with_held_opens`] holds, and later ones
-    /// without waiting.
+    /// From now on, holds opens as [`FakeAcpAgent::with_held_opens`] does.
+    pub fn hold_opens(&self) {
+        lock(&self.inner.world).opens_held = true;
+    }
+
+    /// Answers the opens [`FakeAcpAgent::with_held_opens`] holds, and later ones without waiting.
     pub fn release_opens(&self) {
         lock(&self.inner.world).opens_held = false;
         self.inner.changed.notify_all();
@@ -1525,16 +1530,7 @@ impl Proc {
             .unwrap_or_default()
     }
 
-    fn new_session(&self, config: &Config, id: &Value, params: &Value) {
-        if config.require_auth && !self.world().authenticated {
-            return self.fail(id, -32000, "Authentication required");
-        }
-        for line in &config.stderr_on_open {
-            self.err.text(line);
-        }
-        if config.hang_opens {
-            return;
-        }
+    fn wait_while_opens_are_held(&self) {
         let deadline = Instant::now() + PATIENCE;
         let mut world = self.world();
         while world.opens_held
@@ -1547,7 +1543,19 @@ impl Proc {
                 .wait_timeout(world, left)
                 .map_or_else(|poisoned| poisoned.into_inner().0, |(world, _)| world);
         }
-        drop(world);
+    }
+
+    fn new_session(&self, config: &Config, id: &Value, params: &Value) {
+        if config.require_auth && !self.world().authenticated {
+            return self.fail(id, -32000, "Authentication required");
+        }
+        for line in &config.stderr_on_open {
+            self.err.text(line);
+        }
+        if config.hang_opens {
+            return;
+        }
+        self.wait_while_opens_are_held();
         if let Some((code, message, data)) = &config.open_error {
             return self.fail_with(id, *code, message, data.clone());
         }
@@ -1639,6 +1647,7 @@ impl Proc {
     }
 
     fn reopen(&self, config: &Config, method: &str, id: &Value, params: &Value) {
+        self.wait_while_opens_are_held();
         let session_id = params["sessionId"].as_str().unwrap_or_default().to_owned();
         let record = {
             let mut world = self.world();

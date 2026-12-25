@@ -127,6 +127,8 @@ struct FakeState {
     session_servers: Vec<Vec<String>>,
     /// How many more opens time out, whatever the MCP servers are doing.
     open_timeouts: u32,
+    /// How many more opens find Claude signed out.
+    open_sign_outs: u32,
     /// The session of each paused turn it was asked to carry on with, in order.
     continued: Vec<String>,
     /// Each chat session that opened, in order.
@@ -825,7 +827,7 @@ impl AgentProvider for FakeAgent {
 
     /// A session that answers each prompt as the test's script says, unless it's given the MCP
     /// server `broken`, which keeps it from starting, as Antigravity does, or the test has opens
-    /// time out (`open_timeouts`).
+    /// time out (`open_timeouts`) or find Claude signed out (`open_sign_outs`).
     fn open_session(
         &self,
         ctx: &ModuleContext,
@@ -852,6 +854,12 @@ impl AgentProvider for FakeAgent {
             state.open_timeouts -= 1;
             return Err(AgentError::Timeout {
                 after_secs: Some(60),
+            });
+        }
+        if state.open_sign_outs > 0 {
+            state.open_sign_outs -= 1;
+            return Err(AgentError::AuthRequired {
+                message: "Authentication required".to_owned(),
             });
         }
         let new_sessions = state

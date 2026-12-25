@@ -219,7 +219,8 @@ call's end included, rather than holding it back.
 
 Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` offers the fix,
 `AuthRequired` holds the step's run at the step, or locks the chat as needing sign-in, until the
-agent is signed in (see [Signing in](signing-in.md#sign-in-errors)), `QuotaExceeded` says when to
+agent is signed in (see [Signing in](signing-in.md#sign-in-errors)), or before the step when its
+session can't be reopened for it, `QuotaExceeded` says when to
 try again, `ModelUnavailable` holds the run before the step when the session can't be put on the full
 version ID it was asked for (`pins_model_version`; find its entry with `offered_model`, and send
 nothing on another model; an error that isn't about the model, such as a timeout, stays what it

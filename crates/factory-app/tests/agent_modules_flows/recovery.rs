@@ -333,6 +333,76 @@ fn workflow_questions_survive_restart_and_answers_do_not_approve_review() {
     }
 }
 
+/// An answer isn't lost when Claude turns out to be signed out as its session reopens. The run
+/// waits with it, Claude counts as signed out and is checked again at once, and Resume sends the
+/// answer once, in the same session.
+#[test]
+fn an_answer_waits_until_the_agent_is_signed_in_and_is_then_sent_once() {
+    use factory_core::RunExecutionState as State;
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    fake.script(|turn| {
+        if turn.text == "Interview" {
+            let reply = turn.bruk().call(
+                "ask_questions",
+                json!({"questions":[{"question":"When?", "options":["Today"]}]}),
+            );
+            assert!(reply.contains("recorded"), "{reply}");
+        } else {
+            turn.reply("Ready");
+        }
+        done()
+    });
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    let repo = temp.path().join("checkout");
+    write_interview(&repo);
+    let mut app = start_with_claude(path.clone());
+    wait_until(&mut app, "checking Claude", || {
+        saved_check(&path) == Some(ready_as("me@example.com"))
+    });
+    link_project(&mut app, "checkout", &repo);
+    start_run(&mut app, "interview");
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for_within("id:inbox-send-answers", WAIT).unwrap();
+
+    // Signed out in another app while the question waits.
+    {
+        let mut state = fake.state();
+        state.login_gone = true;
+        state.open_sign_outs = 1;
+    }
+    app.press("id:inbox-suggestion-0-0").unwrap();
+    app.press("id:inbox-send-answers").unwrap();
+    wait_for_run_saved(&mut app, 1, State::NeedsSignIn);
+    open_held_run_from_inbox(&mut app, 1);
+    wait_held(
+        &mut app,
+        "Needs sign-in",
+        "Stopped before step 'ask': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume.",
+    );
+    assert!(!app.screen().matches("id:wf-held-resume").unwrap());
+    assert_eq!(fake.prompt_texts(), ["Interview"]);
+
+    app.press_now("id:wf-held-open-agent").unwrap();
+    sign_in_with_key(&mut app, &fake);
+    app.press_window_close("preferences").unwrap();
+    app.wait_for_within(
+        "Everything this run needs is reachable again. Resume to go on from step 'ask', or restart it fresh.",
+        WAIT,
+    )
+    .unwrap();
+    app.press_now("id:wf-held-resume").unwrap();
+    wait_for_run_saved(&mut app, 1, State::Succeeded);
+    let prompts = fake.prompt_texts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("Today"), "{prompts:?}");
+    assert_eq!(
+        fake.state().sessions[1].resumed.as_deref(),
+        Some("fake-session-1")
+    );
+}
+
 #[test]
 fn workflow_questions_acknowledged_before_a_pause_survive_turn_continuation() {
     resume_first_turn(false);
@@ -341,6 +411,28 @@ fn workflow_questions_acknowledged_before_a_pause_survive_turn_continuation() {
 #[test]
 fn a_suspended_first_turn_cannot_reopen_under_a_different_sandbox() {
     resume_first_turn(true);
+}
+
+/// Gives the project at `repo` the workflow `interview`, one Claude step that can ask questions.
+fn write_interview(repo: &Path) {
+    let workflows = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(
+        workflows.join("interview.yaml"),
+        r#"id: interview
+meta: {bruk: {name: Interview}}
+initial: ask
+states:
+  ask:
+    invoke:
+      id: interviewer
+      src: bruk.agent
+      input: {provider: claude, prompt: Interview, conversation: true}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    )
+    .unwrap();
 }
 
 fn resume_first_turn(change_sandbox: bool) {
@@ -365,24 +457,7 @@ fn resume_first_turn(change_sandbox: bool) {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("bruk.db");
     let repo = temp.path().join("checkout");
-    let workflows = repo.join(".agents/bruk/workflows");
-    fs::create_dir_all(&workflows).unwrap();
-    fs::write(
-        workflows.join("interview.yaml"),
-        r#"id: interview
-meta: {bruk: {name: Interview}}
-initial: ask
-states:
-  ask:
-    invoke:
-      id: interviewer
-      src: bruk.agent
-      input: {provider: claude, prompt: Interview, conversation: true}
-      onDone: {target: done}
-  done: {type: final}
-"#,
-    )
-    .unwrap();
+    write_interview(&repo);
     {
         let mut app = start_with_claude(path.clone());
         wait_until(&mut app, "checking Claude", || {

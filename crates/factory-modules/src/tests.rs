@@ -2860,6 +2860,7 @@ fn sessions_pass_the_environment_by_token_and_closing_stops_their_processes() {
             error: HostError::SessionClosed,
             usage: None,
             read_only_check: None,
+            not_sent: false,
         })
     ));
 }
@@ -3867,11 +3868,10 @@ fn two_accounts_keep_session_settings_and_access_checks_separate() {
     assert_eq!(models, ["personal", "work"]);
     let cancel = CancelToken::new();
     allowed.store(false, Ordering::SeqCst);
-    assert!(
-        work_session
-            .prompt(PromptRequest::text("blocked"), &cancel)
-            .is_err()
-    );
+    let refused = work_session
+        .prompt(PromptRequest::text("blocked"), &cancel)
+        .unwrap_err();
+    assert!(refused.not_sent, "{refused:?}");
     personal
         .prompt(PromptRequest::text("allowed"), &cancel)
         .unwrap();
