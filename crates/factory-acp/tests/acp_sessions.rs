@@ -1526,6 +1526,59 @@ fn settings_the_agent_refuses_become_warnings() {
     ));
 }
 
+/// Only the agent's own refusal of a pinned version says that the version isn't available. Whatever
+/// else goes wrong while it is set comes back as what it is, so the host offers the fix for that.
+#[test]
+fn only_a_refused_pin_is_an_unavailable_model() {
+    const PIN: &str = "claude-opus-5-5";
+    let open_error = |fail: &dyn Fn(&FakeAcpAgent)| {
+        let agent = FakeAcpAgent::new().with_config_options(json!([
+            { "id": "mode", "name": "Mode", "type": "select", "category": "mode",
+              "currentValue": "read-only",
+              "options": [{ "value": "read-only", "name": "Read-only" }] },
+            { "id": "model", "name": "Model", "type": "select", "category": "model",
+              "currentValue": "opus",
+              "options": [{ "value": "opus", "name": "Opus 5.6" }, { "value": PIN, "name": "Opus 5.5" }] },
+        ]));
+        fail(&agent);
+        let connection = connect_with_timeout(&agent, Duration::from_millis(500));
+        let error = connection
+            .open_session(
+                &request(SandboxMode::ReadOnly)
+                    .with_model(PIN)
+                    .with_mcp_server(stdio_server("docs")),
+                Arc::new(RecordingSessionCallbacks::new()),
+                SessionOptions::new(),
+                &CancelToken::new(),
+            )
+            .err();
+        assert!(agent.received("session/prompt").is_empty());
+        error.map(|error| error.kind())
+    };
+    for (code, message, kind) in [
+        (
+            -32603,
+            "The model can't be changed now",
+            "model_unavailable",
+        ),
+        (-32602, "Invalid value for model", "model_unavailable"),
+        (-32601, "Method not found", "model_unavailable"),
+        (-32603, "You've reached your usage limit", "quota_exceeded"),
+        (-32603, "MCP server docs closed", "mcp_server_failed"),
+        (-32000, "Authentication required", "auth_required"),
+    ] {
+        assert_eq!(
+            open_error(&|agent| agent.fail_option("model", code, message)),
+            Some(kind),
+            "{code} {message}"
+        );
+    }
+    assert_eq!(
+        open_error(&|agent| agent.hang_option("model")),
+        Some("timeout")
+    );
+}
+
 #[test]
 fn an_agent_that_leaves_its_mode_is_put_back_before_the_next_turn() {
     let agent = FakeAcpAgent::new().on_prompt(|turn| {

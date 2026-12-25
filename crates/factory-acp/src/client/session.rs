@@ -1328,11 +1328,12 @@ impl AcpConnection {
                     && model_option.is_some_and(|option| option.id == setting.option_id)
                 {
                     return Err(match err {
-                        // These say what else is wrong, whichever model it was asked for.
-                        AgentError::AuthRequired { .. }
-                        | AgentError::Cancelled
-                        | AgentError::ProcessFailed { .. } => err,
-                        _ => unavailable(model, err.kind()),
+                        // The agent's answer that it won't take the model.
+                        AgentError::Other { .. }
+                        | AgentError::Protocol { .. }
+                        | AgentError::Unsupported { .. } => unavailable(model, err.kind()),
+                        // The rest say what else is wrong, whichever model it was asked for.
+                        _ => err,
                     });
                 }
                 let value = setting.value.as_text();

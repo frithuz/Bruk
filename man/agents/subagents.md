@@ -66,7 +66,9 @@ transcript or the chat says that subagents aren't available.
   check listed, the list Validate checks it against, whatever the step's or chat's session offers
   (see [Models and effort](README.md#models-and-effort)). One that asks for none, or for
   `inherit`, runs on the step's or chat's model; so does one whose model the agent doesn't offer,
-  and the step's transcript or the chat says so.
+  or whose session can't be put on the
+  [model version](../projects/definitions.md#pinning-a-model-version) it names, and the step's
+  transcript or the chat says so.
 - **The step's sandbox mode or the chat's access,** or its own when that's narrower, never a wider
   one: a `full_access` subagent works in workspace write in a workspace-write step or chat, and
   every subagent of a read-only chat is read-only. A read-only subagent runs none of the

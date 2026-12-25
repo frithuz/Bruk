@@ -206,3 +206,34 @@ fn a_settings_change_made_while_a_pinned_session_opens_is_reviewed_first() {
     );
     assert!(f.fake().received("session/prompt").is_empty());
 }
+
+/// A subagent pinned to a version its agent lists but won't put a session on runs on the step's
+/// model, as one whose model isn't offered does, and its transcript says so.
+#[test]
+fn a_subagent_that_cant_be_put_on_its_pinned_version_runs_on_the_steps_model() {
+    let fake = BuiltinAgent::Claude
+        .fake()
+        .with_config_options(options(&[DEFAULT, ("opus", "Opus 5.6"), (PIN, "Opus 5.5")]))
+        .starting_mcp_servers()
+        .on_prompt(hand_work_to_helper);
+    fake.refuse_option("model");
+    let f = fixture(BuiltinAgent::Claude, fake);
+    add_agent(&f, "helper", PIN);
+    let events = run(f.request_with(ProjectSandboxMode::WorkspaceWrite, "lead"));
+    let (status, error) = run_status(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    let reply = reply(&events);
+    assert!(
+        reply.contains("(helper, finished)\n\ndone: Count the files."),
+        "{reply}"
+    );
+    let starts = f.module.starts();
+    let [step, refused, child] = starts.as_slice() else {
+        panic!("{} sessions", starts.len());
+    };
+    assert_eq!(refused.model.as_deref(), Some(PIN));
+    assert_ne!(step.model.as_deref(), Some(PIN));
+    assert_eq!(child.model, step.model);
+    let said = format!("couldn't be put on the model {PIN} that subagent helper asks for");
+    assert!(format!("{events:?}").contains(&said), "{events:#?}");
+}

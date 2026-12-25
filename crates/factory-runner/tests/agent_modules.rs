@@ -1051,6 +1051,22 @@ fn text_of(answer: &Value) -> String {
         .to_owned()
 }
 
+/// Runs a turn of an agent that gives Helper one task and answers with its report, and of Helper,
+/// which answers what it was asked to do.
+fn hand_work_to_helper(turn: &mut FakeTurn) -> FakeTurnEnd {
+    if turn.prompt_text() != "Do the work." {
+        turn.message(&format!("done: {}", turn.prompt_text()));
+        return FakeTurnEnd::end_turn().with_usage(usage());
+    }
+    let server = turn.mcp_server("bruk").expect("the step has Bruk's server");
+    let started =
+        text_of(&server.call("delegate_to_helper", json!({ "task": "Count the files." })));
+    let id = started.split('`').nth(1).unwrap_or_default().to_owned();
+    let report = text_of(&server.call("wait_for_subagents", json!({ "ids": [id] })));
+    turn.message(&report);
+    FakeTurnEnd::end_turn().with_usage(usage())
+}
+
 /// Each agent's step hands work to its subagent through Bruk's own MCP server, which each module
 /// gives its agent its own way (Claude and Antigravity in `session/new`, Codex in its adapter's
 /// `CODEX_CONFIG`), and gets its report; the subagent runs in a session of its own on the same
@@ -1058,19 +1074,10 @@ fn text_of(answer: &Value) -> String {
 #[test]
 fn each_agents_step_hands_work_to_its_subagent() {
     for agent in BuiltinAgent::ALL {
-        let fake = agent.fake().starting_mcp_servers().on_prompt(|turn| {
-            if turn.prompt_text() != "Do the work." {
-                turn.message(&format!("done: {}", turn.prompt_text()));
-                return FakeTurnEnd::end_turn().with_usage(usage());
-            }
-            let server = turn.mcp_server("bruk").expect("the step has Bruk's server");
-            let started =
-                text_of(&server.call("delegate_to_helper", json!({ "task": "Count the files." })));
-            let id = started.split('`').nth(1).unwrap_or_default().to_owned();
-            let report = text_of(&server.call("wait_for_subagents", json!({ "ids": [id] })));
-            turn.message(&report);
-            FakeTurnEnd::end_turn().with_usage(usage())
-        });
+        let fake = agent
+            .fake()
+            .starting_mcp_servers()
+            .on_prompt(hand_work_to_helper);
         let f = fixture(agent, fake);
         let skill = f.repo.join(".agents/skills/review/SKILL.md");
         fs::create_dir_all(skill.parent().unwrap()).unwrap();
