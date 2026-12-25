@@ -359,6 +359,31 @@ impl SubagentLauncher for ChildLauncher {
         })))
     }
 
+    fn on_parents_model(
+        &self,
+        child: &SubagentChild,
+        mut request: SessionRequest,
+    ) -> Option<SessionRequest> {
+        let pick = self.models.fall_back(request.model.as_deref())?;
+        if let Some(audit) = &self.audit {
+            let spec = self.specs.iter().find(|s| s.id == child.subagent.id)?;
+            audit
+                .child(&child.id, spec, pick.model.as_deref(), &self.redactor)
+                .ok()?;
+        }
+        if let Some(refused) = &pick.not_offered {
+            self.notice(
+                child,
+                format!(
+                    "{}'s session couldn't be put on the model {refused} that subagent {} asks for, so it runs on the step's model.",
+                    self.agent_label, child.subagent.name
+                ),
+            );
+        }
+        request.model = pick.model;
+        Some(request)
+    }
+
     fn on_event(&self, child: &SubagentChild, event: AgentEvent) {
         self.signal(ChildSignal::Event {
             child_id: child.id.clone(),

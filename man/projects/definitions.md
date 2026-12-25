@@ -106,7 +106,7 @@ If the account doesn't list the version or has listed no models yet, or the sess
 it, the run is [held](../workflows/held-runs.md) before anything is sent and says which version is
 unavailable. Reopening a step's conversation checks again before your reply is sent. A chat with the
 agent doesn't start on another version either. A [subagent](../agents/subagents.md#what-a-subagent-works-with)
-still falls back to its parent's model when its own isn't offered.
+still falls back to its parent's model when its own isn't offered or its session can't be put on it.
 
 ### Creating and editing agents in Bruk
 

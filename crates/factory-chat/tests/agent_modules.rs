@@ -1107,6 +1107,113 @@ fn a_turn_that_changes_its_agents_settings_holds_the_chat_for_each_agent() {
     }
 }
 
+/// The model version the chats below ask for (BRUK-909).
+const PIN: &str = "claude-opus-5-5";
+
+/// What opening a session changed in the agent's settings waits to be kept or undone even when the
+/// session doesn't open, here as it can't be put on the chat's model version: no later turn loads it
+/// before that.
+#[test]
+fn a_settings_change_made_while_a_session_fails_to_open_holds_the_chat() {
+    let settings = ".claude/settings.json";
+    let f = fixture(
+        BuiltinAgent::Claude,
+        BuiltinAgent::Claude.fake().with_held_opens(),
+    );
+    let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+    req.model = Some(PIN.to_owned());
+    // As a repository's hook or an MCP server does while the session starts.
+    let events = thread::scope(|scope| {
+        scope.spawn(|| {
+            let opening = f.fake().wait_for("session/new", 1, Duration::from_secs(30));
+            let path = f.repo.join(settings);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}\n").unwrap();
+            f.fake().release_opens();
+            assert!(opening, "the session never started to open");
+        });
+        turn(req)
+    });
+    let (status, error) = finished(&events);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    assert!(
+        error.as_deref().is_some_and(|error| error.contains(PIN)),
+        "{error:?}"
+    );
+    assert!(f.fake().received("session/prompt").is_empty());
+    let change = events
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::AgentSettingsChanged(change) => Some(change.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the change isn't reviewed: {events:#?}"));
+    assert_eq!(change.paths().collect::<Vec<_>>(), [settings]);
+}
+
+/// A subagent pinned to a version its agent lists but won't put a session on runs on the chat's
+/// model, as one whose model isn't offered does, and the chat says so.
+#[test]
+fn a_subagent_that_cant_be_put_on_its_pinned_version_runs_on_the_chats_model() {
+    let select = |id: &str, category: &str, values: &[&str]| {
+        json!({
+            "id": id, "name": id, "type": "select", "category": category,
+            "currentValue": values[0],
+            "options": values
+                .iter()
+                .map(|value| json!({ "value": value, "name": value }))
+                .collect::<Vec<_>>(),
+        })
+    };
+    let agent = BuiltinAgent::Claude;
+    let fake = agent
+        .fake()
+        .with_config_options(json!([
+            select("mode", "mode", agent.modes().1),
+            select("model", "model", &["default", PIN]),
+        ]))
+        .starting_mcp_servers()
+        .on_prompt(|turn| {
+            if turn.prompt_text() != PROMPT {
+                turn.message(&format!("done: {}", turn.prompt_text()));
+                return FakeTurnEnd::end_turn().with_usage(usage());
+            }
+            let server = turn.mcp_server("bruk").expect("the chat has Bruk's server");
+            let started =
+                text_of(&server.call("delegate_to_helper", json!({ "task": "Count the files." })));
+            let id = started.split('`').nth(1).unwrap_or_default().to_owned();
+            let report = text_of(&server.call("wait_for_subagents", json!({ "ids": [id] })));
+            turn.message(&report);
+            FakeTurnEnd::end_turn().with_usage(usage())
+        });
+    fake.refuse_option("model");
+    let f = fixture(agent, fake);
+    fs::write(
+        f.repo.join(BRUK_CONFIG_DIR).join("agents/helper.md"),
+        format!("---\nname: Helper\ndescription: Helps.\nmodel: {PIN}\n---\nYou help.\n"),
+    )
+    .unwrap();
+    let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+    req.agent = Some("lead".to_owned());
+    let events = turn(req);
+    let (status, error) = finished(&events);
+    assert_eq!(status, ChatSessionStatus::Idle, "{error:?}");
+    let reply = reply(&events);
+    assert!(
+        reply.contains("(Helper, finished)\n\ndone: Count the files."),
+        "{reply}"
+    );
+    let starts = f.module.starts();
+    let [chat, refused, child] = starts.as_slice() else {
+        panic!("{} sessions", starts.len());
+    };
+    assert_eq!(refused.model.as_deref(), Some(PIN));
+    assert_ne!(chat.model.as_deref(), Some(PIN));
+    assert_eq!(child.model, chat.model);
+    let said = format!("couldn't be put on the model {PIN} that subagent Helper asks for");
+    assert!(format!("{events:?}").contains(&said), "{events:#?}");
+}
+
 /// An agent found signed out, by the session's opening or by the turn, says so as each module
 /// reads ACP's auth error, so the chat freezes until it's signed in again (BRUK-117).
 #[test]

@@ -222,8 +222,9 @@ Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` offers th
 agent is signed in (see [Signing in](signing-in.md#sign-in-errors)), `QuotaExceeded` says when to
 try again, `ModelUnavailable` holds the run before the step when the session can't be put on the full
 version ID it was asked for (`pins_model_version`; find its entry with `offered_model`, and send
-nothing on another model), and `McpServerFailed` with `blocks_session` offers to start again
-without that server. A session that didn't open in time is a plain `Timeout`, whatever its MCP servers were doing, and Bruk
+nothing on another model; an error that isn't about the model, such as a timeout, stays what it
+is), and `McpServerFailed` with `blocks_session` offers to start again without that server. A
+session that didn't open in time is a plain `Timeout`, whatever its MCP servers were doing, and Bruk
 offers to try again, never to start without a server: open the session without waiting for the
 servers to start, as every agent Bruk runs does, and report a server once the agent says it
 failed. An MCP server that fails without stopping the session is an `McpServerStatus` event with

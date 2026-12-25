@@ -213,6 +213,17 @@ impl ChildModels {
             },
         }
     }
+
+    /// The parent's model, for a child whose session couldn't be put on `refused`, the version
+    /// [`pick`](Self::pick) gave it (BRUK-909): what the agent listed can be out of date. `None`
+    /// when there's no other to run on: the parent's is the same, or the child asked for none.
+    pub fn fall_back(&self, refused: Option<&str>) -> Option<ModelPick> {
+        let refused = refused.filter(|refused| self.parent.as_deref() != Some(*refused))?;
+        Some(ModelPick {
+            model: self.parent.clone(),
+            not_offered: Some(refused.to_owned()),
+        })
+    }
 }
 
 /// Whether `call`, a tool call the parent's agent shows, is one of its calls of Bruk's subagent
@@ -433,6 +444,16 @@ pub trait SubagentLauncher: Send + Sync {
     /// subagent's definition. Bruk's own tools are taken out of it (one level only). `Err` says why
     /// it can't start, which becomes its report.
     fn session_request(&self, child: &SubagentChild) -> Result<SessionRequest, String>;
+
+    /// `request`, a child's whose session couldn't be put on the model version it asks for
+    /// ([`AgentError::ModelUnavailable`]), on the parent's model instead
+    /// ([`ChildModels::fall_back`]), saying so in the child's run. `None` when there's no other
+    /// model to run it on, so that it fails, saying why.
+    fn on_parents_model(
+        &self,
+        child: &SubagentChild,
+        request: SessionRequest,
+    ) -> Option<SessionRequest>;
 
     /// One of the child's events, redacted. Keep it short (see [`SessionEventSink`]).
     fn on_event(&self, child: &SubagentChild, event: AgentEvent);
@@ -1096,7 +1117,18 @@ impl Inner {
         let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
             launcher.on_event(&events_of, event);
         });
-        let session = match self.host.open_session(request, sink, cancel) {
+        let mut opened = self
+            .host
+            .open_session(request.clone(), Arc::clone(&sink), cancel);
+        // Only once: the parent's model isn't replaced by another.
+        if let Err(HostError::Agent(AgentError::ModelUnavailable { .. })) = &opened
+            && !cancel.is_cancelled()
+            && let Some(request) = self.launcher.on_parents_model(child, request)
+        {
+            log::info!(target: "bruk::modules", "subagent.model_unavailable parent={} id={} next=parents_model", self.parent(), child.id);
+            opened = self.host.open_session(request, sink, cancel);
+        }
+        let session = match opened {
             Ok(session) => Arc::new(session),
             Err(_) if cancel.is_cancelled() => {
                 return stopped(child);

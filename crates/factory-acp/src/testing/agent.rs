@@ -213,7 +213,9 @@ struct Config {
     hang_opens: bool,
     terminal_login: Option<TerminalLogin>,
     stderr_on_start: Vec<String>,
-    refused_options: Vec<String>,
+    /// How `session/set_config_option` fails for an option: with this code and message, or for
+    /// `None` by never answering.
+    failing_options: Vec<(String, Option<(i32, String)>)>,
     /// The value a session is on after `session/set_config_option` for an option, whatever was asked.
     settled_options: Vec<(String, Value)>,
     /// Boolean options are `on`/`off` selects to a client that doesn't declare
@@ -348,7 +350,7 @@ impl FakeAcpAgent {
                     hang_opens: false,
                     terminal_login: None,
                     stderr_on_start: Vec::new(),
-                    refused_options: Vec::new(),
+                    failing_options: Vec::new(),
                     settled_options: Vec::new(),
                     booleans_only_when_declared: false,
                     start_mcp_servers: false,
@@ -600,9 +602,23 @@ impl FakeAcpAgent {
     /// From now on, `session/set_config_option` for `option_id` fails, as an agent that won't
     /// leave a mode it switched itself into.
     pub fn refuse_option(&self, option_id: impl Into<String>) {
+        let option_id = option_id.into();
+        let message = format!("{option_id} can't be changed now");
+        self.fail_option(option_id, -32603, message);
+    }
+
+    /// From now on, `session/set_config_option` for `option_id` fails with this error.
+    pub fn fail_option(&self, option_id: impl Into<String>, code: i32, message: impl Into<String>) {
         lock(&self.inner.config)
-            .refused_options
-            .push(option_id.into());
+            .failing_options
+            .push((option_id.into(), Some((code, message.into()))));
+    }
+
+    /// From now on, `session/set_config_option` for `option_id` is never answered.
+    pub fn hang_option(&self, option_id: impl Into<String>) {
+        lock(&self.inner.config)
+            .failing_options
+            .push((option_id.into(), None));
     }
 
     /// From now on, `session/set_config_option` for `option_id` succeeds but leaves the session on
@@ -1667,12 +1683,15 @@ impl Proc {
         let session_id = params["sessionId"].as_str().unwrap_or_default();
         let option_id = params["configId"].as_str().unwrap_or_default();
         let value = params["value"].clone();
-        if config
-            .refused_options
+        if let Some((_, failure)) = config
+            .failing_options
             .iter()
-            .any(|refused| refused == option_id)
+            .find(|(failing, _)| failing == option_id)
         {
-            return self.fail(id, -32603, &format!("{option_id} can't be changed now"));
+            if let Some((code, message)) = failure {
+                self.fail(id, *code, message);
+            }
+            return;
         }
         let mut world = self.world();
         let Some(session) = world.sessions.get_mut(session_id) else {

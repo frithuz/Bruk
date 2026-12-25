@@ -43,6 +43,8 @@ struct Seen {
     release: AtomicBool,
     /// Sessions don't open: the agent is signed out.
     signed_out_opens: AtomicBool,
+    /// The models no session can be put on.
+    unavailable: Mutex<Vec<String>>,
     /// Lets a `sign out later` turn find the agent signed out.
     sign_out: AtomicBool,
     /// A `stuck` turn is running, and has reported what it used so far unless it's stuck quietly.
@@ -106,8 +108,12 @@ impl AgentProvider for Agent {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         _cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        let model = request.model.clone().unwrap_or_default();
         lock(&self.0.starts).push(request);
         self.0.wake();
+        if lock(&self.0.unavailable).contains(&model) {
+            return Err(AgentError::ModelUnavailable { model });
+        }
         if self.0.signed_out_opens.load(Ordering::SeqCst) {
             return Err(AgentError::AuthRequired {
                 message: "Not logged in".into(),
@@ -244,6 +250,14 @@ impl SubagentLauncher for Launcher {
         )
         .with_model(child.subagent.id.clone())
         .with_bruk_tools(tools))
+    }
+
+    fn on_parents_model(
+        &self,
+        _child: &SubagentChild,
+        request: SessionRequest,
+    ) -> Option<SessionRequest> {
+        Some(request.with_model("parents"))
     }
 
     fn on_event(&self, _child: &SubagentChild, _event: AgentEvent) {}
@@ -774,6 +788,35 @@ fn a_child_whose_session_wont_open_for_a_sign_in_ends_its_parents_work_too() {
     );
 }
 
+/// A child whose session can't be put on its model version opens another on its parent's model,
+/// once: when that one isn't available either, the child fails, saying why (BRUK-909).
+#[test]
+fn a_child_whose_model_version_isnt_available_runs_on_its_parents_model() {
+    for (unavailable, outcome) in [
+        (&["reviewer"][..], ChildOutcome::Finished),
+        (&["reviewer", "parents"][..], ChildOutcome::Failed),
+    ] {
+        let f = fixture(4, Duration::from_secs(10));
+        *lock(&f.seen.unavailable) = unavailable.iter().map(|&m| m.to_owned()).collect();
+        let id = f.start("delegate_to_reviewer", "quick");
+        f.wait(&[&id]);
+        assert!(f.subagents.wait_for_finished(1, SURE));
+        let report = &f.subagents.finished()[0].1;
+        assert_eq!(report.outcome, outcome, "{}", report.text);
+        if outcome == ChildOutcome::Failed {
+            assert_eq!(
+                report.text,
+                "Reviewer couldn't start: the session couldn't be put on the model parents"
+            );
+        }
+        let asked: Vec<_> = lock(&f.seen.starts)
+            .iter()
+            .map(|start| start.model.clone().unwrap())
+            .collect();
+        assert_eq!(asked, ["reviewer", "parents"]);
+    }
+}
+
 /// A step or reply that stops for a sign-in says whose agent it is, and which of its subagents
 /// found it, when one did (BRUK-126).
 #[test]
@@ -978,6 +1021,22 @@ fn a_child_runs_on_the_model_its_subagent_asks_for_only_when_the_parents_agent_o
         pick(None, Some("huge-model"))
     );
     assert_eq!(default.pick(Some("Big")), pick(Some("big-model"), None));
+}
+
+/// A child falls back to the parent's model only when that is another one, so a parent pinned to a
+/// version that isn't available never gets its children onto a different one.
+#[test]
+fn a_child_falls_back_only_to_another_model_than_the_refused_one() {
+    let models = ChildModels::new(Some("big-model".to_owned()), Vec::new());
+    assert_eq!(
+        models.fall_back(Some("fast-model")),
+        Some(ModelPick {
+            model: Some("big-model".to_owned()),
+            not_offered: Some("fast-model".to_owned()),
+        })
+    );
+    assert_eq!(models.fall_back(Some("big-model")), None);
+    assert_eq!(models.fall_back(None), None);
 }
 
 /// The models the agent's check listed decide, whatever the parent's session offers, so a running
