@@ -31,7 +31,8 @@ too rather than failing it. So does one whose session can't be put on the
 [model version its agent is pinned to](../projects/definitions.md#pinning-a-model-version). The
 step shows as queued again, its transcript says why, and Resume runs it from the start. A step that
 goes back to its session, with your answers or after a pause, is held the same way when the agent is
-out of quota, takes too long to answer or quits first, and Resume goes on in that session. While Bruk
+signed out, out of quota, takes too long to answer or quits first, and Resume goes on in that
+session. While Bruk
 starts its modules at launch, runs wait for them rather than stopping, but a step pinned to a model
 version also needs the account to have listed its models.
 
@@ -182,6 +183,10 @@ While the account is signed out, open its page in Settings › Providers or chec
 Once the account is ready, **Retry Step** runs
 the whole step again, its subagents included, as the same step of the run view and with what the
 steps before it gave. Restart Fresh isn't offered.
+
+A step going back to its session, with your answers or after a pause, is held before it instead
+while its agent has none of what it was to get, and **Resume** goes on in that session. If the agent
+says it's signed out once it has your answers, the run ends, as Bruk never sends them twice.
 
 Only the agent's own sign-in error counts: ACP's authentication error, or what the agent's module
 knows to be one. Where the agent says why in its error's details, Bruk goes by those. Some

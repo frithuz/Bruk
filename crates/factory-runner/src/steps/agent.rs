@@ -40,7 +40,9 @@
 //! agent again at once, and Retry Step runs the step again once it is signed in. A subagent's
 //! session or turn that finds the agent signed out holds the step the same way (BRUK-126): the
 //! other children are stopped, and so is the step's own turn, rather than carrying on with a
-//! failure report it might work around.
+//! failure report it might work around. A step going back to its session, with a reply or after a
+//! pause, is held before it instead while the agent has none of what it was to get, and Resume goes
+//! on in that session.
 //!
 //! For an agent that doesn't keep a read-only step read-only itself (Antigravity), the host checks
 //! the workspace after the step's turn, however it ended, and puts back what changed. What it
@@ -2336,7 +2338,7 @@ fn run_through_module(
             return Err(RunnerError::HeldAtGate);
         }
         // Holds the run below, once what opening the session changed is noted.
-        if unopened_hold(env, &provider, returning, &end).is_some() {
+        if unsent_hold(env, &bundle, returning, &end).is_some() {
             break end;
         }
         if reopening
@@ -2413,7 +2415,7 @@ fn run_through_module(
     }
     // Nothing was sent, a conversation's reply included, so the run stops before the step and can go
     // on from there.
-    if !stopped && let Some((hold, code)) = unopened_hold(env, &provider, returning, &end) {
+    if !stopped && let Some((hold, code)) = unsent_hold(env, &bundle, returning, &end) {
         env.control.requeue_steering(steering.to_vec());
         return Err(hold_before_session(
             env, step, &bundle, step_index, node_path, hold, code,
@@ -2911,22 +2913,52 @@ fn time_out_step(
     }))
 }
 
-/// Why the run stops before a step whose session didn't open, with the code its log gives, when
-/// going on later can work: the session couldn't be put on the version its agent is pinned to, or the
-/// step goes back to a session (`returning`) that couldn't be reopened for now (BRUK-909).
-fn unopened_hold(
+/// Why the run stops before a step whose agent got nothing, with the code its log gives, when going
+/// on later can work: the session couldn't be put on the version its agent is pinned to, or the step
+/// goes back to a session (`returning`) that couldn't be reopened for now, or whose agent can't be
+/// used until it's signed in (BRUK-909). An agent that says so once it has the reply isn't one: the
+/// reply can't be sent again.
+fn unsent_hold(
     env: &StepEnv<'_>,
-    provider: &AgentProviderId,
+    bundle: &StepContextBundle,
     returning: bool,
     end: &SessionEnd,
 ) -> Option<(AgentHold, &'static str)> {
-    let SessionEnd::NotOpened(HostError::Agent(err)) = end else {
-        return None;
+    let err = match end {
+        SessionEnd::NotOpened(HostError::Agent(err)) => err,
+        SessionEnd::Turn(Some(Err(TurnError {
+            error: HostError::Agent(err),
+            not_sent: true,
+            ..
+        }))) => err,
+        _ => return None,
     };
+    let provider = &bundle.provider;
     let hold = match err {
         AgentError::ModelUnavailable { model } => {
             AgentHold::session_model(&provider.label(), &env.redactor.redact(model))
         }
+        // What Bruk's settings say when they are what refused it, which needn't be a sign-in.
+        AgentError::AuthRequired { message } if returning => env
+            .request
+            .access
+            .hold_for(&StepAgent {
+                provider: provider.clone(),
+                model: bundle.model.clone(),
+            })
+            .unwrap_or_else(|| {
+                let said = env.redactor.redact(message.trim());
+                let said = said.trim_end_matches('.');
+                let cause = signed_out_cause(&provider.label(), None);
+                AgentHold {
+                    needs_sign_in: true,
+                    cause: if said.is_empty() {
+                        cause
+                    } else {
+                        format!("{cause}: {said}")
+                    },
+                }
+            }),
         // None of these says the session is gone, as an agent that no longer has it does.
         AgentError::Timeout { .. }
         | AgentError::QuotaExceeded { .. }
@@ -2943,8 +2975,8 @@ fn unopened_hold(
 
 /// Stops the run before an agent step whose agent the host doesn't run as its session is about to
 /// open (BRUK-136): its module was turned off after the run looked before the step (BRUK-105),
-/// or the host Bruk was starting came up without it. Or whose session didn't open, for a reason
-/// that can pass ([`unopened_hold`]). `hold` says why. The run is held before the step,
+/// or the host Bruk was starting came up without it. Or whose agent got nothing, for a reason that
+/// can pass ([`unsent_hold`]). `hold` says why. The run is held before the step,
 /// frozen, as it would have been had it seen that then, rather than failing the step: the step,
 /// which never got a prompt, shows as queued again once the run is held, its transcript says why,
 /// and going on (Resume) runs it from the start.

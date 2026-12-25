@@ -1237,7 +1237,7 @@ fn start_machine(
                     // Its step found its agent signed out (BRUK-117): its chats and the workflows
                     // that need it follow at once, and the agent is checked again. Other runs stop
                     // for it only once that check confirms it (BRUK-125).
-                    if report.signed_out && access.hold_for(&report.blocked.agent).is_none()
+                    if report.needs_sign_in() && access.hold_for(&report.blocked.agent).is_none()
                         && let Some(account) = access.accounts().and_then(|a| a.selected(&report.blocked.agent.provider)) {
                         account_found_signed_out(&account.id);
                     }

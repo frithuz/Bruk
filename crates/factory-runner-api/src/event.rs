@@ -74,6 +74,15 @@ impl RunHoldReport {
     pub fn state(&self) -> RunExecutionState {
         self.held_as().state()
     }
+
+    /// Whether a step may have found its agent signed out: the one it is held at
+    /// ([`Self::signed_out`]), or one going back to its session, which the run is held before. A run
+    /// Bruk's settings hold needs sign-in too, so look at those ([`RunAccess::hold_for`]) first.
+    ///
+    /// [`RunAccess::hold_for`]: crate::RunAccess::hold_for
+    pub fn needs_sign_in(&self) -> bool {
+        self.signed_out || self.hold.needs_sign_in
+    }
 }
 
 /// What a run that failed at a step that can run again reports ([`RunnerEvent::RunFailedAtStep`],

@@ -1,6 +1,9 @@
 //! Conversational workflow steps through the real relay, provider module and ACP client.
 use super::*;
-use factory_runner::chart::{Launch, resume_info, spawn, standalone_journal};
+use factory_runner::{
+    RunHoldReport,
+    chart::{Launch, resume_info, spawn, standalone_journal},
+};
 use factory_workflow_runtime::journal::{Journal, Store};
 
 const INTERVIEW: &str = r#"
@@ -571,12 +574,16 @@ fn a_conversation_whose_pinned_version_is_gone_holds_the_run_before_its_reply() 
 }
 
 /// A reply isn't lost when its session can't be set up for now, here as the agent is out of quota
-/// when Bruk asks for the pinned version. The run waits with the reply and the other lane's
-/// question, and Resume sends the reply once, in the same session.
+/// or signed out when Bruk asks for the pinned version. The run waits with the reply and the other
+/// lane's question, and Resume sends the reply once, in the same session.
 #[test]
 fn a_reply_waits_while_its_session_cant_be_set_up_and_is_then_sent_once() {
+    reply_waits_for("You've reached your usage limit", -32603, false);
+    reply_waits_for("Authentication required", -32000, true);
+}
+
+fn reply_waits_for(error: &str, code: i32, needs_sign_in: bool) {
     use version_pins::{PIN, options};
-    const LIMIT: &str = "You've reached your usage limit";
 
     let agent = BuiltinAgent::Claude;
     let fake = agent
@@ -600,22 +607,22 @@ fn a_reply_waits_while_its_session_cant_be_set_up_and_is_then_sent_once() {
         if let RunnerEvent::QuestionsRequested { id, questions, .. } = event {
             waiting.insert(questions[0].question.clone(), id.clone());
             if waiting.len() == 2 {
-                f.fake().fail_option("model", -32603, LIMIT);
+                f.fake().fail_option("model", code, error);
                 assert!(control.answer_questions(&waiting["alpha"], vec!["To alpha".into()]));
             }
         }
     });
-    assert_eq!(
-        run_status(&events).0,
-        RunExecutionState::Frozen,
-        "{events:#?}"
-    );
-    let held = events.iter().find_map(|event| match event {
-        RunnerEvent::RunHeld { report } => Some(report.clone()),
-        _ => None,
-    });
-    let held = held.expect("the run is held");
-    assert!(held.hold.cause.contains(LIMIT), "{}", held.hold.cause);
+    let state = if needs_sign_in {
+        RunExecutionState::NeedsSignIn
+    } else {
+        RunExecutionState::Frozen
+    };
+    assert_eq!(run_status(&events).0, state, "{events:#?}");
+    let held = held_report(&events);
+    assert!(held.hold.cause.contains(error), "{}", held.hold.cause);
+    // Held before the step, which Bruk checks the agent again for when it's signed out.
+    assert_eq!(held.needs_sign_in(), needs_sign_in);
+    assert!(!held.signed_out);
     assert_eq!(f.fake().received("session/prompt").len(), 2);
 
     f.fake().allow_option("model");
@@ -648,6 +655,149 @@ fn a_reply_waits_while_its_session_cant_be_set_up_and_is_then_sent_once() {
         assert_eq!(sessions(&format!("\"{name}\"")), replied);
     }
     assert_eq!(f.fake().received("session/new").len(), 2);
+}
+
+fn held_report(events: &[RunnerEvent]) -> RunHoldReport {
+    let held = events.iter().find_map(|event| match event {
+        RunnerEvent::RunHeld { report } => Some((**report).clone()),
+        _ => None,
+    });
+    held.unwrap_or_else(|| panic!("the run isn't held: {events:#?}"))
+}
+
+/// Gives `req` the accounts its run saved, all of them usable, as Bruk does when a run goes on.
+fn reopen_accounts(req: &mut WorkflowRunRequest) {
+    let saved = standalone_journal(req).unwrap();
+    let accounts = saved.checkpoint().host().accounts.clone();
+    req.access = factory_runner::RunAccess::bound(accounts.expect("the run saved its accounts"));
+}
+
+/// Bruk checks the account once more just before it sends a reply. When that refuses it, the
+/// session has reopened but the agent has nothing yet, so the run waits with the reply, for the
+/// reason Bruk's settings give, and Resume sends it once.
+#[test]
+fn a_reply_refused_just_before_its_sent_waits_and_is_then_sent_once() {
+    use factory_runner::{AgentHold, RunAccess};
+    use factory_workflows::{
+        StepAgent,
+        run_accounts::{RunAccount, RunAccounts},
+    };
+
+    let agent = BuiltinAgent::Codex;
+    let f = fixture(
+        agent,
+        agent.fake().starting_mcp_servers().on_prompt(interview),
+    );
+    let mut req = request(&f, INTERVIEW);
+    let provider = req.default_provider.clone();
+    let step_agent = StepAgent {
+        provider: provider.clone(),
+        model: None,
+    };
+    req.access = RunAccess::bound(RunAccounts {
+        automatic: false,
+        default_provider: provider.clone(),
+        model_override: None,
+        agent_defaults: Default::default(),
+        agents: vec![step_agent.clone()],
+        original: [(
+            provider.clone(),
+            RunAccount {
+                id: provider.as_str().to_owned(),
+                name: "Work".into(),
+            },
+        )]
+        .into(),
+        changes: vec![],
+        dispatches: vec![],
+    });
+    interrupt(&mut req);
+    reopen_accounts(&mut req);
+
+    // The account goes while the session reopens, once Bruk has looked at it for that.
+    let refusal = AgentHold {
+        needs_sign_in: true,
+        cause: "Codex isn't signed in".to_owned(),
+    };
+    f.fake().hold_opens();
+    let (reopening, events) = std::thread::scope(|scope| {
+        let reopening = scope.spawn(|| {
+            let reopening = f
+                .fake()
+                .wait_for("session/resume", 1, Duration::from_secs(30));
+            req.access
+                .set([(step_agent.clone(), refusal.clone())].into());
+            f.fake().release_opens();
+            reopening
+        });
+        let events = run_with(req.clone(), |handle, event| {
+            if let RunnerEvent::QuestionsRequested { id, .. } = event {
+                assert!(handle.answer_questions(id, vec!["Small".into(), "Friday".into()]));
+            }
+        });
+        (reopening.join().unwrap(), events)
+    });
+    assert!(reopening, "the session didn't start to reopen: {events:#?}");
+    assert_eq!(
+        run_status(&events).0,
+        RunExecutionState::NeedsSignIn,
+        "{events:#?}"
+    );
+    let held = held_report(&events);
+    assert_eq!(held.hold, refusal);
+    assert_eq!(f.fake().received("session/resume").len(), 1);
+    assert_eq!(f.fake().received("session/prompt").len(), 1);
+
+    reopen_accounts(&mut req);
+    req.resume = held.resume;
+    let events = run_with(req, |handle, event| {
+        if let RunnerEvent::QuestionsRequested { id, questions, .. } = event {
+            assert_eq!(questions[0].question, "Which time zone?");
+            assert!(handle.answer_questions(id, vec!["Eastern".into()]));
+        }
+    });
+    assert_eq!(
+        run_status(&events),
+        (RunExecutionState::Succeeded, None),
+        "{events:#?}"
+    );
+    let prompts = f.fake().received("session/prompt");
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1]["prompt"].to_string().contains("Friday"));
+    assert!(
+        prompts
+            .iter()
+            .all(|p| p["sessionId"] == prompts[0]["sessionId"])
+    );
+}
+
+/// An agent that says it's signed out once it has the reply may have worked on it, so the reply is
+/// never sent again: the run ends rather than waiting.
+#[test]
+fn a_reply_the_agent_got_before_it_was_signed_out_is_never_sent_again() {
+    let agent = BuiltinAgent::Codex;
+    let f = fixture(
+        agent,
+        agent.fake().starting_mcp_servers().on_prompt(|turn| {
+            if turn.prompt_text().contains("Friday") {
+                return FakeTurnEnd::failing(-32000, "Authentication required");
+            }
+            interview(turn)
+        }),
+    );
+    let mut req = request(&f, INTERVIEW);
+    interrupt(&mut req);
+    let events = run_with(req, |handle, event| {
+        if let RunnerEvent::QuestionsRequested { id, .. } = event {
+            assert!(handle.answer_questions(id, vec!["Small".into(), "Friday".into()]));
+        }
+    });
+    assert_eq!(
+        run_status(&events).0,
+        RunExecutionState::Failed,
+        "{events:#?}"
+    );
+    assert_eq!(f.fake().received("session/prompt").len(), 2);
 }
 
 #[test]

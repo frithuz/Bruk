@@ -640,7 +640,15 @@ fn a_saved_turn_waits_while_its_session_cant_be_reopened() {
             message: "The agent exited early.".to_owned(),
             exit_code: Some(1),
         },
+        AgentError::AuthRequired {
+            message: "Authentication required".to_owned(),
+        },
     ] {
+        let held = if matches!(error, AgentError::AuthRequired { .. }) {
+            RunExecutionState::NeedsSignIn
+        } else {
+            RunExecutionState::Frozen
+        };
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         init_repo(&repo);
@@ -676,7 +684,7 @@ fn a_saved_turn_waits_while_its_session_cant_be_reopened() {
             states,
             [
                 RunExecutionState::Paused,
-                RunExecutionState::Frozen,
+                held,
                 RunExecutionState::Succeeded
             ],
             "{kind}"

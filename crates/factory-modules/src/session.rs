@@ -742,6 +742,9 @@ pub struct TurnError {
     /// host found changed after the failed turn, and put back, as
     /// [`TurnOutcome::read_only_check`] says for a turn that ends (BRUK-131).
     pub read_only_check: Option<Box<ReadOnlyCheck>>,
+    /// Bruk refused the turn before the agent got any of it, as its account can't be used now.
+    /// What it was to send can still be sent, which an agent's own sign-in error doesn't say.
+    pub not_sent: bool,
 }
 
 impl TurnError {
@@ -750,6 +753,7 @@ impl TurnError {
             error,
             usage: None,
             read_only_check: None,
+            not_sent: false,
         }
     }
 }
@@ -1984,10 +1988,14 @@ impl HostSession {
                 }
                 break;
             }
-            if let Some(check) = &inner.access_check {
-                check.run()?;
+            let access = inner.access_check.as_ref().map_or(Ok(()), AccessCheck::run);
+            if let Err(error) = access.and_then(|()| inner.agent.check_dispatch()) {
+                return Err(TurnError {
+                    // A follow-up after a refusal comes once the agent has had the prompt.
+                    not_sent: outcome.recovery_prompts == 0,
+                    ..TurnError::new(error)
+                });
             }
-            inner.agent.check_dispatch()?;
             let mut attempt = operation.child(Operation::Prompt);
             attempt.fields().attempt = Some(outcome.recovery_prompts + 1);
             if outcome.recovery_prompts == 0 {
@@ -2108,6 +2116,7 @@ impl HostSession {
                         error,
                         usage: add_prompt_usage(outcome.usage, reported_usage).map(Box::new),
                         read_only_check: self.check_read_only().map(Box::new),
+                        not_sent: false,
                     });
                 }
             };
