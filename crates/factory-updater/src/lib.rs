@@ -61,7 +61,7 @@ fn require_release() -> Result<(), String> {
 /// release source, as it does for Bruk: `github.com` for `releases/latest/download/…`, and the
 /// storage GitHub redirects release assets to. Bruk's Internet Access Policy
 /// (`assets/InternetAccessPolicy.plist`) has to name each one, which `factory-app`'s
-/// `tests/internet_access_policy.rs` checks.
+/// `tests/flows/internet_access_policy.rs` checks.
 pub const NETWORK_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",

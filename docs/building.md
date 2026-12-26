@@ -205,8 +205,8 @@ certificate, doesn't show it: check it on a prerelease or an Apple Development b
 
 A host added to a built-in module's network capability, or to the updater's `NETWORK_HOSTS`, needs
 an entry in the policy, and a host they drop needs its entry removed. `pnpm exec cargo test -p
-factory-app --test internet_access_policy` fails until the two agree. The agents, git and gh run as
-programs of their own, so their connections aren't Bruk's and the policy doesn't list them.
+factory-app --test flows internet_access_policy::` fails until the two agree. The agents, git and gh
+run as programs of their own, so their connections aren't Bruk's and the policy doesn't list them.
 
 ## Disk image
 
@@ -281,6 +281,11 @@ tests, and in anything a test starts, never reads your global or system git conf
 needs a git setting sets it in its own repository. Headless tests don't start the system logger;
 run from a terminal with `RUST_LOG` set, the app also echoes matching log records to stderr.
 
+Most of the time goes to building. Every test binary that uses the app links all of it, so
+`factory-app`'s flows are the modules of one binary, `tests/flows`: add a module there rather than a
+file beside it. Leave `CARGO_INCREMENTAL` unset, with sccache too: Cargo then rebuilds only what an edit
+changed.
+
 Use `pnpm test:scripts` for the Bats and Rust script tests. The default pipeline runs
 the Rust portion with the workspace tests. `pnpm test:native-modules` shares one frozen
 build of the standalone examples between the SDK host and conformance checks.
@@ -298,7 +303,7 @@ then checks the same executable over stdio after the desktop quits.
 
 A UI test acts on the screen as its last look showed it, and the engine takes the step without
 answering, so work that ends and draws that part of the window again in between leaves the step on
-a view that has gone. The start helpers in `tests/common` give an `App` whose steps first wait for
+a view that has gone. The start helpers in `tests/flows/common` give an `App` whose steps first wait for
 the app to be idle, with nothing in its Bruk's work in flight busy, and for it to draw what that
 work changed (`App::wait_until_idle`; see [Architecture](architecture.md#work-in-flight)); a wait
 that runs out names what is still busy. Its failed waits also say when the step before them went
@@ -320,7 +325,7 @@ as such a change lands use the `_now` forms, and they stay reliable under the st
 Each Bruk also says what it applied as it lands, as an `AppEvent` (see
 [Architecture](architecture.md#app-events)): a run saved as it ended, the module host started and
 its agents named, an agent's check landed, a label changed on an issue, a chat turn's end, settings
-saved, a module's view drawn. `wait_for_event` in `tests/common` waits for one, an event that came
+saved, a module's view drawn. `wait_for_event` in `tests/flows/common` waits for one, an event that came
 already counting, then lets the engine finish the change it came with, so the test's copy of the
 screen shows it; `wait_for_run_saved` waits for a run's. Wait for an event where the screen shows
 the work's end before it's done, or doesn't show it at all: a stopped run's row reads Stopped before
@@ -339,7 +344,7 @@ To reproduce intermittent failures locally, `pnpm test:stress` runs test binarie
 over and over (`--count`, 10 by default), several copies side by side (`--copies`, 4), as a busy
 machine would, then lists the tests that failed and how often. With no arguments it stresses
 `factory-app`'s test binaries; others are picked as `cargo nextest run` takes them, as in
-`pnpm test:stress -p factory-app --test workspace_page_flows`. It also turns on timing jitter:
+`pnpm test:stress -p factory-app -E 'test(/^workspace_page_flows::/)'`. It also turns on timing jitter:
 `factory-store`'s `testing` feature, which `factory-app`'s tests build in, pauses for a few
 milliseconds where work hands what it did to the UI thread, so a race a test loses once in a
 thousand runs it loses often. Each test process picks a seed and prints it, which shows with a

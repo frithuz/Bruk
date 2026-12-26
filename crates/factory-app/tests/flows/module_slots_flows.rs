@@ -9,8 +9,6 @@
 //! shows in, the sidebar and the Workflow Editor's inspector, load a fake Review Radar module
 //! instead, whose view and step form are full of text longer than those places have room for.
 
-mod common;
-
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -38,7 +36,7 @@ use factory_module_api::{
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 #[derive(Default)]
 struct State {

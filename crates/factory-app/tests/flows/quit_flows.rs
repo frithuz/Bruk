@@ -1,13 +1,12 @@
 //! What quitting Bruk does to the work still going. Quitting stops every child process Bruk
-//! started, so it gets a test binary of its own rather than running beside other tests' runs.
-
-mod common;
+//! started, which leaves other tests' runs alone because nextest runs each test in a process of its
+//! own.
 
 use std::time::Duration;
 
 use tempfile::TempDir;
 
-use common::*;
+use crate::common::*;
 
 /// Whether the process `pid` is still there.
 fn running(pid: &str) -> bool {

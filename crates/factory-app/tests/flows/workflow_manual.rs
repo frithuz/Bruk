@@ -25,12 +25,12 @@ fn examples() -> (Catalog, Registry) {
     let mut definitions = builtins();
     let mut ids = vec![];
     for page in [
-        include_str!("../../../man/workflows/statecharts.md"),
-        include_str!("../../../man/workflows/module-steps.md"),
-        include_str!("../../../man/modules/step-types.md"),
-        include_str!("../../../man/projects/definitions.md"),
-        include_str!("../../../man/agents/mcp-servers.md"),
-        include_str!("../../../man/agents/subagents.md"),
+        include_str!("../../../../man/workflows/statecharts.md"),
+        include_str!("../../../../man/workflows/module-steps.md"),
+        include_str!("../../../../man/modules/step-types.md"),
+        include_str!("../../../../man/projects/definitions.md"),
+        include_str!("../../../../man/agents/mcp-servers.md"),
+        include_str!("../../../../man/agents/subagents.md"),
     ] {
         for block in page.split("```yaml\n").skip(1) {
             let yaml = block.split_once("```").unwrap().0;
@@ -124,7 +124,7 @@ fn manual_machines_bind_and_route_actual_outcomes() {
 /// agent file that keeps its effort.
 #[test]
 fn the_manual_shows_an_agent_pinned_to_a_model_version() {
-    let page = include_str!("../../../man/projects/definitions.md");
+    let page = include_str!("../../../../man/projects/definitions.md");
     let pinned = page
         .split("```")
         .skip(1)

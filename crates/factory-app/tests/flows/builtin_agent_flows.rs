@@ -5,8 +5,6 @@
 //!
 //! Each app a test starts loads the modules the test gives it, so the tests here run side by side.
 
-mod common;
-
 use std::{path::Path, time::Duration};
 
 use factory_modules::testing::{BuiltinAgent, FakeTurnEnd, ModuleUnderTest};
@@ -16,7 +14,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 const WAIT: Duration = Duration::from_secs(10);
 

@@ -23,7 +23,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::{FakePlan, PROJECT_KEY, SERVER, listed, lock, modules, yesterday};
-use crate::{common::*, local_origin};
+use crate::{common::*, workflows_flows::local_origin};
 
 const FINDINGS: &str = "The change to fix.txt looks good. No issues found.";
 

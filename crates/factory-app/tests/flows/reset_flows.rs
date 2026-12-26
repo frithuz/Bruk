@@ -1,10 +1,8 @@
 //! Resetting Bruk in Settings › Advanced (BRUK-267). A reset stops every child process Bruk
-//! started, as quitting does, so it gets a test binary of its own rather than running beside other
-//! tests' runs. What it does to agents' logins and chats is in `agent_modules_flows.rs`, with the
-//! fake agents.
+//! started, as quitting does, which leaves other tests' runs alone because nextest runs each test in
+//! a process of its own. What it does to agents' logins and chats is in `agent_modules_flows.rs`, with
+//! the fake agents.
 #![cfg(unix)]
-
-mod common;
 
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -25,7 +23,7 @@ use nsh_core::Command as ViewCommand;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use common::*;
+use crate::common::*;
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -691,7 +689,7 @@ impl LiveNotes {
 
         let modules = home.modules_dir();
         let mut package: Value = serde_json::from_str(include_str!(
-            "../../../protocol/1.0/examples/acme.notes/module.json"
+            "../../../../protocol/1.0/examples/acme.notes/module.json"
         ))
         .unwrap();
         package["entrypoint"] = json!("notes");

@@ -5,8 +5,8 @@
   it to Bruk.app/Contents/Resources before the bundle is signed (scripts/add-internet-access-policy.sh).
 
   Every host a built-in module's network capability names, and every host the updater reaches,
-  needs an entry here: crates/factory-app/tests/internet_access_policy.rs checks that, and that no
-  entry names a host nothing reaches any more.
+  needs an entry here: crates/factory-app/tests/flows/internet_access_policy.rs checks that, and that
+  no entry names a host nothing reaches any more.
 -->
 <plist version="1.0">
 <dict>

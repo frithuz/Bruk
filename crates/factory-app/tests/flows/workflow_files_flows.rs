@@ -1,12 +1,11 @@
 //! Workflows overview actions against real projects, native menu events and file dialogs.
-mod common;
 
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-use common::{App, ApplicationMenu, Layout, RUN_WAIT, init_origin_repo, start_with_db};
+use crate::common::{App, ApplicationMenu, Layout, RUN_WAIT, init_origin_repo, start_with_db};
 use factory_core::ProjectDatabase;
 use factory_workflows::chart::Document;
 use nsh_core::{

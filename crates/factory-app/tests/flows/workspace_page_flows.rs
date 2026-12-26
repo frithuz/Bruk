@@ -1,14 +1,12 @@
 //! Headless Native Shell UI tests for the project Workspace page and Run History: real catalog
 //! workflows and runs, the project's summary and the pages it opens.
 
-mod common;
-
 use std::path::Path;
 
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 /// Writes `files`, by name, into `root`'s `.agents/bruk/workflows`.
 fn project_with_workflows(root: &Path, files: &[(&str, &str)]) {

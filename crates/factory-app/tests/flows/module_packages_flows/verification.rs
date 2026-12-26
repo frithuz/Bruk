@@ -118,7 +118,7 @@ fn a_lost_reply_never_repeats_a_post_across_module_and_app_restarts() {
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "verification::a_lost_reply_never_repeats_a_post_across_module_and_app_restarts",
+                "module_packages_flows::verification::a_lost_reply_never_repeats_a_post_across_module_and_app_restarts",
                 "--nocapture",
             ])
             .env(CHILD, home)

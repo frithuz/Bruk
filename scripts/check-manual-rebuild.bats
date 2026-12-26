@@ -32,7 +32,7 @@ check_rust() {
   local crate=$1
   shift
   local suite=(--lib)
-  if [[ "$crate" == factory-app ]]; then suite=(--test documentation_flows); fi
+  if [[ "$crate" == factory-app ]]; then suite=(--test flows); fi
   run cargo test --frozen -p "$crate" "${suite[@]}" -- --exact --test-threads=1 "$@"
   if [[ "$status" != 0 || "$output" != *"test result: ok. $# passed;"* ]]; then
     echo "$output" >&2
@@ -55,7 +55,7 @@ check() {
   check_rust factory-manual tests::catalog
   cargo build --frozen -p factory-mcp --example help
   bash scripts/check-mcp.sh "$CARGO_TARGET_DIR/debug/examples/help" 0.0.0 "${help[@]}"
-  check_rust factory-app "${flows[@]}"
+  check_rust factory-app "${flows[@]/#/documentation_flows::}"
 }
 
 insert_heading() {

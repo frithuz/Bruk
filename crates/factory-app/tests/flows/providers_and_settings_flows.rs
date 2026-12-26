@@ -4,14 +4,12 @@
 //! The account test loads the built-in agent modules with fake ACP peers. Flows that run
 //! an agent live in `agent_modules_flows.rs`.
 
-mod common;
-
 use factory_types::AgentProviderId;
 use nsh_testing::WAIT;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 const MOVED_TITLE: &str = "Agents now run through Bruk\u{2019}s agent modules";
 

@@ -6,8 +6,6 @@
 //! Each app a test starts loads a fake Deploy Watch module of its own beside Bruk's offline
 //! built-in modules, so the tests here run side by side.
 
-mod common;
-
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use factory_module_api::{
@@ -23,7 +21,7 @@ use factory_module_api::{
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 /// Every command one test's Deploy Watch module ran, in order, shared by the test and the module.
 #[derive(Clone, Default)]

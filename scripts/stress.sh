@@ -5,8 +5,8 @@
 # itself, with timing jitter on (factory-store's `testing` feature, which factory-app's tests build
 # in). With no arguments it stresses factory-app's test binaries, the UI tests.
 #
-#   pnpm test:stress -p factory-app --test workspace_page_flows
-#   pnpm test:stress --count 50 --copies 2 -p factory-app --test module_slots_flows -- open_run
+#   pnpm test:stress -p factory-app -E 'test(/^workspace_page_flows::/)'
+#   pnpm test:stress --count 50 --copies 2 -p factory-app -E 'test(/^module_slots_flows::/)'
 #   BRUK_JITTER_SEED=<seed> pnpm test:stress --count 1 --copies 1 -p factory-app --test <binary> -- <test>
 #
 # Options, before the arguments for nextest:

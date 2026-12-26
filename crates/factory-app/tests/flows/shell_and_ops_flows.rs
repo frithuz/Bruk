@@ -3,15 +3,13 @@
 //! These run with the build's own flags; flows behind the `machines` flag live in
 //! `machines_flows.rs`.
 
-mod common;
-#[path = "shell_and_ops_flows/dashboard.rs"]
 mod dashboard;
 
 use factory_flags::Flag;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 /// A wait that fails just after a press whose view has gone from the screen says so, naming the
 /// press, as a press the app drew its view away from as it was sent would leave it (BRUK-253).
@@ -2577,7 +2575,7 @@ fn color_themes_follow_the_accent_and_the_enabled_module_across_restarts() {
     impl Module for Studio {
         fn manifest(&self) -> ModuleManifest {
             let package: serde_json::Value = serde_json::from_str(include_str!(
-                "../../../examples/native-module/themes/module.json"
+                "../../../../examples/native-module/themes/module.json"
             ))
             .unwrap();
             serde_json::from_value(package["manifest"].clone()).unwrap()

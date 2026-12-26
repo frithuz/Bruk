@@ -1,16 +1,14 @@
 //! Headless Native Shell UI tests for everything behind the `machines` build flag.
 //!
-//! Build flags are process-wide, so every test in this binary turns the flag on first and tests
-//! that need it off live in the other test binaries.
-
-mod common;
+//! Build flags are process-wide, so every test here turns the flag on first. Tests elsewhere need it
+//! off, and get that because nextest runs each test in a process of its own.
 
 use factory_flags::Flag;
 use std::time::Duration;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 const DEMO_FLEET_SUBTITLE: &str = "5 machines · 10 sessions · Bruk 0.9.0 (data schema 7) · 1 core update suggested · 1 machine needs a newer Bruk";
 

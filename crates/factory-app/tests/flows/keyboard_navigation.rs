@@ -1,7 +1,6 @@
 //! Bounded navigation in a Native Shell command list with a controlled order.
-mod common;
 
-use common::*;
+use crate::common::*;
 use nsh_base::CommandItem;
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;

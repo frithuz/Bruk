@@ -2,12 +2,10 @@
 //!
 //! Chat flows run an agent, so they live in `agent_modules_flows.rs` with a fake agent module.
 
-mod common;
-
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 #[test]
 fn first_launch_sets_up_custom_bruk_folder_and_remembers_it() {

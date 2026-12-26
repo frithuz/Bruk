@@ -1,15 +1,12 @@
 //! Settings › Modules and the window with a local executable and an isolated Bruk folder.
 #![cfg(unix)]
 
-#[path = "module_packages_flows/approval.rs"]
 mod approval;
-mod common;
-#[path = "module_packages_flows/verification.rs"]
 mod verification;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 
-use common::*;
+use crate::common::*;
 use factory_config::profile::Launch;
 use factory_module_api::{Capability, ModuleId, services::SettingsScope};
 use factory_modules::{SettingsBackend, SqliteSettings, packages::ExternalState};
@@ -46,7 +43,7 @@ fn open_modules(mut app: App) -> App {
 
 fn notes_package() -> Value {
     serde_json::from_str(include_str!(
-        "../../../protocol/1.0/examples/acme.notes/module.json"
+        "../../../../protocol/1.0/examples/acme.notes/module.json"
     ))
     .unwrap()
 }
@@ -153,7 +150,7 @@ fn packaged_greeting_uses_the_name_saved_in_each_profile() {
         assert_eq!(resource.metadata().unwrap().permissions().mode() & 0o111, 0);
         assert_eq!(
             fs::read(resource).unwrap(),
-            include_bytes!("../../../examples/native-module/greeting/resources/greeting.txt")
+            include_bytes!("../../../../examples/native-module/greeting/resources/greeting.txt")
         );
         assert!(app.shows("Keep settings"));
         assert!(!app.screen().matches(input).unwrap());

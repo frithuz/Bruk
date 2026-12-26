@@ -1,8 +1,7 @@
 //! Real process boundaries. The child exits without dropping the app, so
 //! neither the quit path nor a final event can rescue these checkpoints.
-mod common;
 
-use common::*;
+use crate::common::*;
 use factory_core::RunExecutionState;
 use factory_module_api::{
     CancelToken, IssueSourceId, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
@@ -195,7 +194,7 @@ impl OperationVerifier for Tracker {
 fn run_child(root: &Path, mode: &str) {
     fs::write(root.join("mode"), mode).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "crash_boundary", "--nocapture"])
+        .args(["--exact", "recovery_flows::crash_boundary", "--nocapture"])
         .env(CHILD, root)
         .output()
         .unwrap();

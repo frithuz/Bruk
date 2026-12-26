@@ -56,7 +56,7 @@ states:
     let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "recovery::an_uncertain_agent_needs_a_specific_retry_after_restart",
+            "agent_modules_flows::recovery::an_uncertain_agent_needs_a_specific_retry_after_restart",
             "--nocapture",
         ])
         .env(CHILD, root)
@@ -184,7 +184,7 @@ states:
     let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "recovery::workflow_questions_survive_restart_and_answers_do_not_approve_review",
+            "agent_modules_flows::recovery::workflow_questions_survive_restart_and_answers_do_not_approve_review",
             "--nocapture",
         ])
         .env(QUESTIONS_CHILD, root)

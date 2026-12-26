@@ -1,10 +1,8 @@
 //! The visual editor against a project catalog, using real NSH events.
 
-mod common;
-
 use std::{fs, path::PathBuf};
 
-use common::{App, Layout};
+use crate::common::{App, Layout};
 use factory_ui_workflows::chart_editor::{workflow_editor_header, workflow_editor_view};
 use factory_workflows::chart::Document;
 use nsh_core::{element::Root, prelude::*};
@@ -50,7 +48,7 @@ impl Fixture {
 
     fn start(&self) -> App {
         let db = self.db.clone();
-        let mut app = common::start_window(Root::new::<EditorWindow>(|| ()), move || {
+        let mut app = crate::common::start_window(Root::new::<EditorWindow>(|| ()), move || {
             factory_store::init_with_database_path(&db, factory_runner::LocalRunner);
             factory_store::open_workflows_for_project(1);
             factory_store::chart_editor::open("ship");
@@ -563,7 +561,7 @@ states:
             app.screen().texts()
         );
     }
-    let mut app = common::start_with_db(fixture.db.clone());
+    let mut app = crate::common::start_with_db(fixture.db.clone());
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("id:wfo-row-ship").unwrap();
     app.press("id:wfo-row-ship").unwrap();
@@ -598,10 +596,10 @@ states:
             app.wait_for("Build/build · Visit 2").unwrap();
         }
     }
-    common::wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
+    crate::common::wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
     let db = factory_core::ProjectDatabase::open(&fixture.db).unwrap();
     let run = db.list_all_workflow_runs().unwrap().pop().unwrap();
-    common::assert_view_rebuilds_from_history(&mut app, &fixture.db, &run);
+    crate::common::assert_view_rebuilds_from_history(&mut app, &fixture.db, &run);
     let builds = run
         .view
         .steps
@@ -631,7 +629,7 @@ states:
     assert!(fixture.read().source().contains("New review title"));
     drop(app);
 
-    let mut app = common::start_with_db(fixture.db.clone());
+    let mut app = crate::common::start_with_db(fixture.db.clone());
     app.press("id:sidebar-run-history-1").unwrap();
     app.wait_for("id:runs-row-1").unwrap();
     app.press("id:runs-row-1").unwrap();
@@ -711,7 +709,7 @@ fn annotated_operation_survives_visual_edits_and_dispatches_only_declared_inputs
     }
 
     let (tx, rx) = mpsc::channel();
-    let _modules = common::use_modules(vec![Arc::new(Capture(tx))]);
+    let _modules = crate::common::use_modules(vec![Arc::new(Capture(tx))]);
     let source = r#"# a hand-written chart
 id: ship
 meta: {bruk: {name: Ship}}
@@ -748,7 +746,7 @@ states:
 "#;
     let fixture = Fixture::new(source);
     let open = || {
-        let mut app = common::start_with_db(fixture.db.clone());
+        let mut app = crate::common::start_with_db(fixture.db.clone());
         app.press("id:sidebar-workflows-1").unwrap();
         app.wait_for("id:wfo-row-ship").unwrap();
         app.press("id:wfo-row-ship").unwrap();

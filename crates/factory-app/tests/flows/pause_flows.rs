@@ -1,15 +1,12 @@
 //! Pause, resume and restart through the same controls shipped in Bruk.
 
-mod common;
-#[path = "pause_flows/project_archive.rs"]
 mod project_archive;
-#[path = "pause_flows/project_removal.rs"]
 mod project_removal;
 
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 #[test]
 fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
@@ -711,7 +708,7 @@ fn offline_export_selects_two_runs_and_verifies_after_project_removal() {
         let output = ChildCommand::new(env::current_exe().unwrap())
             .args([
                 "--exact",
-                "offline_export_selects_two_runs_and_verifies_after_project_removal",
+                "pause_flows::offline_export_selects_two_runs_and_verifies_after_project_removal",
                 "--nocapture",
             ])
             .current_dir(folder)

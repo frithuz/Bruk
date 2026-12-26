@@ -1,7 +1,6 @@
 //! The manual in a fresh Bruk, including before there is a Bruk folder.
-mod common;
 
-use common::*;
+use crate::common::*;
 use factory_licenses::SbomFormat;
 use nsh_core::file_dialog::FileRequest;
 use tempfile::TempDir;

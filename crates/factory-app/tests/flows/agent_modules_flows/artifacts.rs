@@ -195,7 +195,7 @@ states:
     let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "artifacts::an_unreachable_archive_does_not_delay_a_run_or_repeat_an_uncertain_upload",
+            "agent_modules_flows::artifacts::an_unreachable_archive_does_not_delay_a_run_or_repeat_an_uncertain_upload",
             "--nocapture",
         ])
         .env(CHILD, temp.path())

@@ -3,19 +3,13 @@
 //!
 //! Every agent runs through its agent module, by way of the module host. Each app a test starts
 //! has a host of its own, which loads the test's fake Claude module in place of the real one (which
-//! would reach the ACP Registry), so the tests here run side by side. Tests in the other binaries
+//! would reach the ACP Registry), so the tests here run side by side. Tests in the other modules
 //! run with no agent modules at all.
 
-#[path = "agent_modules_flows/accounts_queue.rs"]
 mod accounts_queue;
-#[path = "agent_modules_flows/agent_editor.rs"]
 mod agent_editor;
-#[path = "agent_modules_flows/artifacts.rs"]
 mod artifacts;
-mod common;
-#[path = "agent_modules_flows/recovery.rs"]
 mod recovery;
-#[path = "agent_modules_flows/version_pins.rs"]
 mod version_pins;
 
 use std::{
@@ -62,7 +56,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 const CHECK: &str = "id:prefs-claude-module-check";
 const LOGIN_URL: &str = "https://fake.example.com/login";

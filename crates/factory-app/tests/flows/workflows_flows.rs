@@ -1,11 +1,9 @@
 //! Headless Native Shell UI tests for workflows, work queue, project settings, and GitHub intake.
 
-mod common;
-
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 fn assert_intake_enabled(app: &App, name: &str, enabled: bool) {
     let switch = format!("role:switch[Intake for {name}]");

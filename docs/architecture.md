@@ -313,7 +313,7 @@ of inspectors and settings; `mono_block`, monospace lines that scroll sideways i
 wrapping; and `wrapping_mono_block`, monospace lines that wrap and scroll sideways only to a run
 too long to wrap, as a command's output, a license's text and a chat's tool details have, with
 `paragraphs` to split a text for it. The app's headless tests check
-such layouts with `Layout` (`factory-app/tests/common`): a view's edges, one view inside another,
+such layouts with `Layout` (`factory-app/tests/flows/common`): a view's edges, one view inside another,
 a text that wraps, keeps to one line, shows each of its lines whole or is cut with an ellipsis, and
 a block that scrolls sideways to a view.
 

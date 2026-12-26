@@ -4,8 +4,6 @@
 //! sideways, and a wrapping one wraps its lines and scrolls sideways only to a run that can't, a
 //! text split into paragraphs for it.
 
-mod common;
-
 use factory_ui_kit::long_text::{
     TextInRow, label_value_row, mono_block, paragraphs, wrapping_mono_block,
 };
@@ -14,7 +12,7 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 const MESSAGE: &str = "Needs setup: Could not resolve workflow 'Triage' for 'wrap-api'";
 const PATH: &str = "~/Projects/acme/services/billing-api/config/production.yaml";

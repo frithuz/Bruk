@@ -7,8 +7,6 @@
 //! Each app a test starts loads a fake Coverage Watch module of its own beside Bruk's offline
 //! built-in modules, so the tests here run side by side.
 
-mod common;
-
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -30,7 +28,7 @@ use factory_workflows::WorkflowRunViewData;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
-use common::*;
+use crate::common::*;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
