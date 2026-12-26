@@ -293,6 +293,9 @@ target through `--workspace`, and the job sets debug info on the dev profile, wh
 profile inherits. The build has the test hooks turned on. `pnpm -C scripts lint:desktop` checks the app
 without them.
 
+GitHub sometimes has no macOS runner to give a job and cancels it after about 15 minutes. The Retry
+macOS workflow asks again, up to five attempts in all, unless the branch has a newer run.
+
 Use `pnpm test:scripts` for the Bats and Rust script tests. The default pipeline runs
 the Rust portion with the workspace tests. `pnpm test:native-modules` shares one frozen
 build of the standalone examples between the SDK host and conformance checks.
