@@ -2153,7 +2153,10 @@ fn accounts_keep_their_homes_across_refresh_disconnect_and_reopen() {
         }
     ));
     fs::write(&f.user_file, original.replace("one", "different")).unwrap();
-    let changed = first.prompt(PromptRequest::text("do not send"), &cancel);
+    // As the host does before each prompt.
+    let changed = first
+        .check_prompt()
+        .and_then(|()| first.prompt(PromptRequest::text("do not send"), &cancel));
     assert!(matches!(changed, Err(AgentError::AuthRequired { .. })));
     assert!(f.fake.received("session/prompt").is_empty());
     assert!(matches!(

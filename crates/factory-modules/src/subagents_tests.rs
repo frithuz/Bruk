@@ -1041,13 +1041,16 @@ fn a_childs_pinned_version_is_offered_under_the_entry_labelled_as_it() {
             not_offered: None,
         }
     );
-    assert_eq!(
-        pick("Opus 5.6"),
-        ModelPick {
-            model: Some("sonnet".to_owned()),
-            not_offered: pin,
-        }
-    );
+    for label in ["Opus 5.6", "claude-opus-5-5"] {
+        assert_eq!(
+            pick(label),
+            ModelPick {
+                model: Some("sonnet".to_owned()),
+                not_offered: pin.clone(),
+            },
+            "{label}"
+        );
+    }
 }
 
 /// A child falls back to the parent's model only when that is another one, so a parent pinned to a

@@ -31,7 +31,7 @@ use thiserror::Error;
 use factory_config::mcp::{ChatMcpAgent, ProjectMcpState, fingerprint};
 use factory_module_api::{
     ModuleId,
-    agent::{BRUK_MCP_SERVER, ToolPolicy, offered_model},
+    agent::{BRUK_MCP_SERVER, ToolPolicy, offered_model, pins_model_version},
     definitions::{DefinitionBundle, DefinitionKind, is_definition_id},
 };
 use factory_types::{
@@ -1235,7 +1235,7 @@ impl AgentModels {
             .filter(|models| !models.is_empty())?;
         let named = models.iter().any(|offered| {
             offered.value.eq_ignore_ascii_case(model)
-                || offered.display_name.eq_ignore_ascii_case(model)
+                || !pins_model_version(model) && offered.display_name.eq_ignore_ascii_case(model)
         });
         let entries = models
             .iter()
@@ -4853,14 +4853,17 @@ states:
             catalog.subagent_problems(&lead, Some(&claude), &models)
         };
         assert_eq!(problems("Opus 5.5"), []);
-        assert_eq!(
-            problems("Opus 5.6"),
-            [SubagentProblem::ModelNotOffered {
-                subagent: "reviewer".to_owned(),
-                model: "claude-opus-5-5".to_owned(),
-                provider: claude.clone(),
-            }]
-        );
+        for name in ["Opus 5.6", "claude-opus-5-5"] {
+            assert_eq!(
+                problems(name),
+                [SubagentProblem::ModelNotOffered {
+                    subagent: "reviewer".to_owned(),
+                    model: "claude-opus-5-5".to_owned(),
+                    provider: claude.clone(),
+                }],
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -209,7 +209,7 @@ A child session never gets Bruk's own tools, so there's one level of subagents o
 The host calls `check_prompt` just before each prompt. Fail there for what the session finds in the
 way before the agent gets anything, such as a login that changed since it opened, and a reply waiting
 to be sent is kept. An error from `prompt` itself, other than `ModelUnavailable`, can mean that the
-agent has the prompt, so Bruk never sends that reply again.
+agent has the prompt, so Bruk never sends that reply again. Don't repeat the check in `prompt`.
 
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent to
 stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and

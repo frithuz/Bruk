@@ -1165,18 +1165,19 @@ fn a_settings_change_made_while_a_session_fails_to_open_holds_the_chat() {
 }
 
 /// What a chat saves of a change to its agents' settings has none of the credentials Bruk knows,
-/// whether or not the session opened. Undo puts back the files that had none, and leaves the others
-/// as they are, for people to restore.
+/// one it learned of while the session opened included, and whether or not it did. Undo puts back
+/// the files that had none, and leaves the others as they are, for people to restore.
 #[test]
 fn a_chat_saves_no_credential_from_a_settings_change() {
     const CREDENTIAL: &str = "hidden-credential";
-    let with_credential = format!("{{\"token\": \"{CREDENTIAL}\"}}\n");
+    const LATER: &str = "later-credential";
+    let with_credential = |value: &str| format!("{{\"token\": \"{value}\"}}\n");
     for opens in [true, false] {
         let agent = BuiltinAgent::Claude;
         let f = fixture(agent, agent.fake().with_held_opens());
         let [had, gets] = ["had.json", "gets.json"].map(|name| f.repo.join(".claude").join(name));
         fs::create_dir_all(f.repo.join(".claude")).unwrap();
-        fs::write(&had, &with_credential).unwrap();
+        fs::write(&had, with_credential(CREDENTIAL)).unwrap();
         fs::write(&gets, "{}\n").unwrap();
         let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
         // The fake doesn't offer it, so the session doesn't open.
@@ -1185,13 +1186,13 @@ fn a_chat_saves_no_credential_from_a_settings_change() {
             Arc::new(MemoryStore::new()),
             SecretsMetadataSnapshot::default(),
         );
-        resolver
-            .handled_secrets()
-            .add("TOKEN", &SecretString::from(CREDENTIAL.to_owned()));
+        let handled = resolver.handled_secrets();
+        handled.add("TOKEN", &SecretString::from(CREDENTIAL.to_owned()));
         req.secret_resolver = Some(Arc::new(resolver));
         let events = turn_changing_at_open(&f, req, || {
             fs::write(&had, "{\"token\": null}\n").unwrap();
-            fs::write(&gets, &with_credential).unwrap();
+            fs::write(&gets, with_credential(LATER)).unwrap();
+            handled.add("LATER", &SecretString::from(LATER.to_owned()));
         });
         let ended = if opens {
             ChatSessionStatus::Idle
@@ -1214,7 +1215,9 @@ fn a_chat_saves_no_credential_from_a_settings_change() {
             chat.apply_event(event, 0);
         }
         let saved = serde_json::to_string(&chat).unwrap();
-        assert!(!saved.contains(CREDENTIAL), "opens={opens} {saved}");
+        for credential in [CREDENTIAL, LATER] {
+            assert!(!saved.contains(credential), "opens={opens} {saved}");
+        }
         let chat: ChatSession = serde_json::from_str(&saved).unwrap();
         let change = chat.settings_change.expect("the change waits");
         assert_eq!(
