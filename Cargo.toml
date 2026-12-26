@@ -58,9 +58,9 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["server", "macros", "transport-io"] }
 schemars = "1"
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1.55.0", features = ["rt", "time"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 factory-manual = { path = "crates/factory-manual" }
 factory-mcp = { path = "crates/factory-mcp" }
@@ -105,36 +105,36 @@ factory-updater = { path = "crates/factory-updater" }
 factory-verify = { path = "crates/factory-verify" }
 factory-workflow-runtime = { path = "crates/factory-workflow-runtime" }
 factory-workflows = { path = "crates/factory-workflows" }
-agent-client-protocol = "5.6.1"
+agent-client-protocol = "5.10.0"
 aho-corasick = "1.1"
 anyhow = "1"
 base64 = "0.23"
 cap-primitives = "4"
-cc = "1"
+cc = "1.16.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "7"
 env_logger = "0.11"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
-granit-parser = "3.1"
+granit-parser = "3.1.1"
 hex = "0.4"
 imara-diff = "0.2"
-libc = "0.2"
+libc = "0.2.192"
 log = "0.4"
 rusqlite = { version = "0.44", features = ["bundled"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1.1.7", features = ["fs"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde-saphyr = "3.1"
+serde-saphyr = "3.2.0"
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = "1.2.3"
-thiserror = "2"
+thiserror = "2.0.24"
 tiktoken-rs = "0.12.1"
 unicode-segmentation = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 zeroize = "1.8"
 xmachines-runtime = "=8.0.1"
 # Native packages use the streaming ZIP index to bound memory before extraction.
@@ -142,7 +142,7 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate
 security-framework = "3"
 security-framework-sys = "2"
 core-foundation = "0.10"
-keyring-core = "1.1"
+keyring-core = "1.1.1"
 dbus-secret-service-keyring-store = { version = "1.0", features = ["crypto-rust"] }
 windows-native-keyring-store = "1.1"
 nsh-core = "0.11.0"
