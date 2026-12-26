@@ -260,6 +260,14 @@ impl TryFrom<String> for KeyShortcut {
     }
 }
 
+impl std::str::FromStr for KeyShortcut {
+    type Err = ShortcutError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
 impl TryFrom<&str> for KeyShortcut {
     type Error = ShortcutError;
 
@@ -779,6 +787,14 @@ impl TryFrom<String> for When {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::parse(&value)
+    }
+}
+
+impl std::str::FromStr for When {
+    type Err = WhenError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
     }
 }
 

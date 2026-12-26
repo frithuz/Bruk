@@ -185,14 +185,12 @@ test the final binary against the same offline exports before computing its SHA-
 The release job checks all six checksums and requires the signed update manifest before
 changing a draft.
 
-Cargo's release profile strips debug info, which rustc does on macOS with the toolchain's
-`rust-objcopy`. Rust 1.100's can't load `libLLVM.dylib`
-([rust-lang/rust#164063](https://github.com/rust-lang/rust/issues/164063), fixed in Rust 1.101.0),
-so rustc would only warn and leave the debug info in. Until `rust-toolchain.toml` moves to 1.101.0,
-`.cargo/config.toml` turns that stripping off, for the profile nsh packages the app with too. The
-packaging tasks and the release workflow strip the app's executable with Xcode's `strip` instead,
-before it's signed, and fail if it still has debug map entries (`scripts/strip-macos-app.sh`).
-After the move, drop that setting.
+Cargo's release profile strips debug info, and the profile nsh packages the app with strips the
+symbol table too. On macOS rustc does both with the toolchain's `rust-objcopy`, and only warns if
+that can't run, as Rust 1.100's couldn't
+([rust-lang/rust#164063](https://github.com/rust-lang/rust/issues/164063)). So before the app is
+signed, the packaging tasks and the release workflow strip its executable again with Xcode's
+`strip`, and fail if it still has debug map entries (`scripts/strip-macos-app.sh`).
 
 ## Internet Access Policy
 

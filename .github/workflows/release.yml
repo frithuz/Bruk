@@ -267,8 +267,8 @@ jobs:
           # Little Snitch reads Contents/Resources/InternetAccessPolicy.plist, which has to be in
           # the bundle before it's signed.
           bash scripts/add-internet-access-policy.sh ".nsh/out/Bruk.app"
-          # Cargo doesn't strip release builds while Rust 1.100's rust-objcopy can't run (see
-          # .cargo/config.toml), so the app's executable is stripped here, before it's signed.
+          # rustc only warns if it can't strip the app's executable, so strip it again and check
+          # that no debug info is left before it's signed.
           bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
           bundle=".nsh/out/Bruk.app"
           bash scripts/apply-macos-icon.sh "$bundle" "assets/Bruk.icon"

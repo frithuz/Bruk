@@ -131,7 +131,7 @@ impl Source {
                     let mut item = versions
                         .iter()
                         .find(|v| Some(&v.version_id) == pin)
-                        .map(&row)
+                        .map(row)
                         .unwrap_or_else(|| Row {
                             title: name.clone(),
                             details: String::new(),

@@ -7,10 +7,10 @@ set -euo pipefail
 # executable has no debug map entries left: the OSO stabs `nm -ap` lists, which name object files
 # under the build machine's target folder.
 #
-# Cargo's release profile strips debug info itself, which rustc does on macOS with the toolchain's
-# rust-objcopy. Rust 1.100's can't load libLLVM.dylib (rust-lang/rust#164063, fixed in Rust 1.101.0),
-# so .cargo/config.toml turns that off, and the packaging tasks and the release workflow strip here
-# with Xcode's strip instead.
+# The profile nsh packages the app with strips it already, which rustc does on macOS with the
+# toolchain's rust-objcopy. But rustc only warns if that can't run, as Rust 1.100's couldn't
+# (rust-lang/rust#164063), so the packaging tasks and the release workflow strip again here with
+# Xcode's strip and check the result.
 #
 # Usage: strip-macos-app.sh <app bundle>
 
