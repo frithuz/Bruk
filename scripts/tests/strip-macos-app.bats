@@ -5,7 +5,7 @@ setup_file() {
   # bundle verifier. Build it before putting the fixture tools on PATH.
   if [[ -x /usr/bin/plutil ]]; then
     cd "$BATS_TEST_DIRNAME/../.."
-    CARGO_BUILD_JOBS=2 cargo build --quiet --offline --locked -p factory-bundle
+    CARGO_BUILD_JOBS=3 cargo build --quiet --offline --locked -p factory-bundle
   fi
 }
 
@@ -17,7 +17,7 @@ setup() {
   bundle="$PWD/out/Bruk Dev.app"
   executable="$bundle/Contents/MacOS/BrukDev"
   unset FAIL_NM FAIL_STRIP EXTRA_WARNING KEEP_OSO FAIL_SIGN
-  export FAKE_LOG="$PWD/calls" CARGO_BUILD_JOBS=2
+  export FAKE_LOG="$PWD/calls" CARGO_BUILD_JOBS=3
   mkdir tools
   cat > tools/xcrun <<'SH'
 #!/bin/bash

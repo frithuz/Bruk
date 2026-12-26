@@ -6,7 +6,7 @@ load nsh
 setup_file() {
   cd "$BATS_TEST_DIRNAME/../.."
   set -o pipefail
-  CARGO_BUILD_JOBS=2 cargo build --offline --locked -p factory-bundle --message-format=json |
+  CARGO_BUILD_JOBS=3 cargo build --offline --locked -p factory-bundle --message-format=json |
     jq -er 'select(.target.name == "factory-bundle" and .executable) | .executable' > "$BATS_FILE_TMPDIR/verifier"
 }
 

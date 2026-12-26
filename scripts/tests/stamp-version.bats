@@ -85,7 +85,7 @@ EOF
 }
 
 @test "stamp refreshes only the desktop version in an existing Cargo.lock" {
-  export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2
+  export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=3
   cat > Cargo.toml <<'EOF'
 [workspace]
 members = ["crates/*"]

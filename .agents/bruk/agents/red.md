@@ -24,7 +24,8 @@ tools:
 
 Use any pnpm command needed for the task. Prefer focused checks because
 Bruk also runs workspace lint and tests. Run Cargo commands one at a time
-with `CARGO_BUILD_JOBS=2`. Wait for each command to finish in this turn.
+with `CARGO_BUILD_JOBS=3` and `NEXTEST_TEST_THREADS=3`. Wait for each
+command to finish in this turn.
 Never defer work or schedule a wakeup. If a required check cannot finish,
 explain why and end with BLOCKED.
 

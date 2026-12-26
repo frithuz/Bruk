@@ -25,7 +25,7 @@ states:
       id: prepare
       src: bruk.shell
       input:
-        env: {CARGO_BUILD_JOBS: "2"}
+        env: {CARGO_BUILD_JOBS: "3"}
         command: |
           set -eu
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
@@ -333,14 +333,15 @@ states:
           {{ steps.green.output ?? '' }}
   # The verifier returns 100 for failing tests and 101 for build or lint failures.
   # Keep the repair request until the phase passes. All other failures stop.
-  # Run tests serially in both phases because some build examples with Cargo.
+  # Three tests at a time leave most of the machine free in both phases. Those that
+  # build examples with Cargo still run one by one (.config/nextest.toml).
   test_green:
     meta: {bruk: {name: Lint and test the workspace after implementation}}
     invoke:
       id: test_green
       src: bruk.shell
       input:
-        env: {CARGO_BUILD_JOBS: "2", NEXTEST_TEST_THREADS: "1"}
+        env: {CARGO_BUILD_JOBS: "3", NEXTEST_TEST_THREADS: "3"}
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
         - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
@@ -426,7 +427,7 @@ states:
       id: test_refactor
       src: bruk.shell
       input:
-        env: {CARGO_BUILD_JOBS: "2", NEXTEST_TEST_THREADS: "1"}
+        env: {CARGO_BUILD_JOBS: "3", NEXTEST_TEST_THREADS: "3"}
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
         - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}

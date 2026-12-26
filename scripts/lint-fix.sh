@@ -2,7 +2,7 @@
 # pnpm lint:fix runs on the workspace. The pre-commit hook selects staged crates.
 set -euo pipefail
 
-export CARGO_BUILD_JOBS=2
+export CARGO_BUILD_JOBS=3
 clippy=(cargo clippy --fix --locked --allow-dirty --all-targets)
 if [[ $# -eq 0 ]]; then
   "${clippy[@]}" --workspace

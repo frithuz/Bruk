@@ -9,6 +9,21 @@
 [profile.default]
 status-level = "fail"
 
+# These build the standalone examples in examples/native-module with Cargo, which would each start
+# rustc processes of their own beside the other tests, or wait on each other's build lock. One runs at
+# a time, whatever the thread count. A new test that calls `package_example` belongs here too; in
+# factory-app's flows, a name that starts with `packaged_` puts it here.
+[test-groups]
+cargo = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = '''
+(package(factory-app) & test(/::packaged_/))
+| (package(factory-modules) & test(=standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes))
+| (package(factory-storage) & test(=native_and_builtin_with_one_profile_across_disconnects_and_restarts))
+'''
+test-group = 'cargo'
+
 [profile.verbose]
 status-level = "pass"
 

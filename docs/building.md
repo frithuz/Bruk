@@ -284,7 +284,8 @@ run from a terminal with `RUST_LOG` set, the app also echoes matching log record
 Most of the time goes to building. Every test binary that uses the app links all of it, so
 `factory-app`'s flows are the modules of one binary, `tests/flows`: add a module there rather than a
 file beside it. Leave `CARGO_INCREMENTAL` unset, with sccache too: Cargo then rebuilds only what an edit
-changed.
+changed. Tests run side by side, except the few that build the standalone examples with Cargo, which
+`.config/nextest.toml` runs one at a time.
 
 Use `pnpm test:scripts` for the Bats and Rust script tests. The default pipeline runs
 the Rust portion with the workspace tests. `pnpm test:native-modules` shares one frozen

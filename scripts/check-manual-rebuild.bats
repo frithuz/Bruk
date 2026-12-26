@@ -17,7 +17,7 @@ setup() {
   ln -s "$root/node_modules" "$work/node_modules"
   cd "$work"
   unset CARGO_BUILD_BUILD_DIR
-  export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 CARGO_NET_OFFLINE=true
+  export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=3 CARGO_NET_OFFLINE=true
   export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=none CARGO_TERM_COLOR=never
 }
 

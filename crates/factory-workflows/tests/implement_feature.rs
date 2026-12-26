@@ -63,8 +63,8 @@ fn suite(run: &mut Run, id: &str, code: i32) {
         work.input["command"],
         "bash .agents/bruk/scripts/verify-workspace.sh"
     );
-    assert_eq!(work.input["env"]["CARGO_BUILD_JOBS"], "2");
-    assert_eq!(work.input["env"]["NEXTEST_TEST_THREADS"], "1");
+    assert_eq!(work.input["env"]["CARGO_BUILD_JOBS"], "3");
+    assert_eq!(work.input["env"]["NEXTEST_TEST_THREADS"], "3");
     finish(
         run,
         id,
@@ -128,7 +128,7 @@ fn preparation_precedes_every_agent_and_stops_on_install_failure() {
     let mut run = start();
     let work = &run.pending()[0];
     assert_eq!(work.src, "bruk.shell");
-    assert_eq!(work.input["env"]["CARGO_BUILD_JOBS"], "2");
+    assert_eq!(work.input["env"]["CARGO_BUILD_JOBS"], "3");
     finish(
         &mut run,
         "prepare",
