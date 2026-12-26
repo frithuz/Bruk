@@ -182,7 +182,7 @@ settings:
   excludeLinksFromLockfile: false
   ghReleaseTools:
     longbridge/nsh: sha256-4T+8E2iQkWlfhrMQsfPaEnyPo4XnsxXp2X54WuBLAU8=
-    open-telemetry/opentelemetry-collector-releases: sha256-iDxWMAB6LiZEVp+DiOTDA+3z6djnNbHEfNRXCYeHzLU=
+    open-telemetry/opentelemetry-collector-releases: sha256-bEXxowAg9HF0IZOo7oRG4zLBh7fx/sX7nX4bP54HArI=
     rustfs/rustfs: sha256-TOwOCBEuC0TOr2h1rAbKLCQN0IVlLBx5cHpmfl2eKq0=
 
 importers:
@@ -238,8 +238,8 @@ importers:
         specifier: gh-release:longbridge/nsh@0.11.0
         version: gh-release:longbridge/nsh@0.11.0
       otelcol-contrib:
-        specifier: gh-release:open-telemetry/opentelemetry-collector-releases@0.138.0
-        version: gh-release:open-telemetry/opentelemetry-collector-releases@0.138.0
+        specifier: gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0
+        version: gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0
       rustfs:
         specifier: gh-release:rustfs/rustfs@1.0.7
         version: gh-release:rustfs/rustfs@1.0.7
@@ -815,7 +815,7 @@ packages:
     version: 0.11.0
     hasBin: true
 
-  otelcol-contrib@gh-release:open-telemetry/opentelemetry-collector-releases@0.138.0:
+  otelcol-contrib@gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0:
     resolution:
       type: variations
       variants:
@@ -823,33 +823,39 @@ packages:
             archive: tarball
             bin:
               otelcol-contrib: otelcol-contrib
-            integrity: sha256-n2Ri/6RYKbzp5poplZMqUh6dQPBljt2+J/biYsLoKx0=
+            integrity: sha256-0Y1GKQ52D2vdO+0aXYZ+NDFglTL0KZdtcAgvN0GIcrg=
             type: binary
-            url: https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.138.0/otelcol-contrib_0.138.0_linux_amd64.tar.gz
+            url: https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.167.0/otelcol-contrib_0.167.0_linux_amd64.tar.gz
           targets:
             - cpu: x64
               os: linux
+            - cpu: x64
+              os: linux
+              libc: musl
         - resolution:
             archive: tarball
             bin:
               otelcol-contrib: otelcol-contrib
-            integrity: sha256-/vB/PGiuAVFVTd3cHUAF+EYkpjdvw+GoxENnV4PkH+A=
+            integrity: sha256-LVwJ05uL+z1dhsbVZGOI/71ZwIJiEp4e+g4kqWnuFK0=
             type: binary
-            url: https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.138.0/otelcol-contrib_0.138.0_linux_arm64.tar.gz
+            url: https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.167.0/otelcol-contrib_0.167.0_linux_arm64.tar.gz
           targets:
             - cpu: arm64
               os: linux
+            - cpu: arm64
+              os: linux
+              libc: musl
         - resolution:
             archive: tarball
             bin:
               otelcol-contrib: otelcol-contrib
-            integrity: sha256-eqEnDGyJFPh9fpNJnxD9Ng71g/IWTgpJ8nAXGxa7J0w=
+            integrity: sha256-C02h86BpyZ1MBl3erZJHyKEKhcEIebQ5Ix/0BX2xt5g=
             type: binary
-            url: https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.138.0/otelcol-contrib_0.138.0_darwin_arm64.tar.gz
+            url: https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.167.0/otelcol-contrib_0.167.0_darwin_arm64.tar.gz
           targets:
             - cpu: arm64
               os: darwin
-    version: 0.138.0
+    version: 0.167.0
     hasBin: true
 
   require-from-string@2.0.2:
@@ -1042,7 +1048,7 @@ snapshots:
 
   nsh@gh-release:longbridge/nsh@0.11.0: {}
 
-  otelcol-contrib@gh-release:open-telemetry/opentelemetry-collector-releases@0.138.0: {}
+  otelcol-contrib@gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0: {}
 
   require-from-string@2.0.2: {}
 

@@ -22,7 +22,7 @@ supportedArchitectures:
 ghReleaseTools:
   # The Contrib distribution includes the OTLP receiver and JSON file exporter.
   open-telemetry/opentelemetry-collector-releases:
-    asset: otelcol-contrib_{{.SemVer}}_{{.OS}}_{{.Arch}}.tar.gz
+    asset: otelcol-contrib_{{trimV .Version}}_{{.OS}}_{{.Arch}}.tar.gz
     files:
       - name: otelcol-contrib
         src: otelcol-contrib

@@ -6,7 +6,7 @@ remote, real agent, cloud credentials or audit enrollment is needed.
 
 ## Run the check
 
-The workspace pins OpenTelemetry Collector Contrib 0.138.0. The frozen pnpm
+The workspace pins OpenTelemetry Collector Contrib 0.167.0. The frozen pnpm
 install verifies the archive for your platform and supplies
 `node_modules/.bin/otelcol-contrib` for both this check and the
 [Archive example](../../native-module/archive/README.md). Installation starts
