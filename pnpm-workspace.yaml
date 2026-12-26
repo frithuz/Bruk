@@ -250,6 +250,3 @@ pipelines:
     - release:verifier
   telemetry:
     - test:telemetry
-
-minimumReleaseAgeExclude:
-    - xstate@6.0.0-beta.13

@@ -66,7 +66,7 @@
     "otelcol-contrib": "gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0",
     "rustfs": "gh-release:rustfs/rustfs@1.0.7",
     "sccache": "gh-release:mozilla/sccache@0.21.0",
-    "xstate": "6.0.0-beta.13",
+    "xstate": "6.0.0-beta.15",
     "zizmor": "gh-release:zizmorcore/zizmor@1.33.1"
   }
 }
