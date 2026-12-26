@@ -244,8 +244,8 @@ importers:
         specifier: gh-release:rustfs/rustfs@1.1.0
         version: gh-release:rustfs/rustfs@1.1.0
       sccache:
-        specifier: gh-release:mozilla/sccache@0.21.0
-        version: gh-release:mozilla/sccache@0.21.0
+        specifier: gh-release:mozilla/sccache@0.23.0
+        version: gh-release:mozilla/sccache@0.23.0
       xstate:
         specifier: 6.0.0-beta.15
         version: 6.0.0-beta.15
@@ -899,7 +899,7 @@ packages:
     version: 1.1.0
     hasBin: true
 
-  sccache@gh-release:mozilla/sccache@0.21.0:
+  sccache@gh-release:mozilla/sccache@0.23.0:
     resolution:
       type: variations
       variants:
@@ -907,9 +907,9 @@ packages:
             archive: tarball
             bin:
               sccache: sccache
-            integrity: sha256-F443wLDUj4+V9ytuqeHywTJ76Tgi3JjeNtJchR3GXIA=
+            integrity: sha256-FKfbvGY5A0GlEHxELQHix5s4TZcw6qXkgMf7t1Ez/ss=
             type: binary
-            url: https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-unknown-linux-musl.tar.gz
+            url: https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz
           targets:
             - cpu: x64
               os: linux
@@ -920,9 +920,9 @@ packages:
             archive: tarball
             bin:
               sccache: sccache
-            integrity: sha256-NmWymqKKa/QOsTy8VZoFl4ItPPbIaAFd4drNg3ImaRg=
+            integrity: sha256-H7tvHhHNL//xI7RIxF1LQ2958winE0qfG/s/ETgQkAc=
             type: binary
-            url: https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-aarch64-unknown-linux-musl.tar.gz
+            url: https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-aarch64-unknown-linux-musl.tar.gz
           targets:
             - cpu: arm64
               os: linux
@@ -933,9 +933,9 @@ packages:
             archive: tarball
             bin:
               sccache: sccache
-            integrity: sha256-YUcmLSBrwKs87/C65KvcvCLp4P+Zk66h8dViF7hBV94=
+            integrity: sha256-ObsYVDDa97s/zm4d3Fvk2XoctoJAMYGNKaHhDr0evzc=
             type: binary
-            url: https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-apple-darwin.tar.gz
+            url: https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-apple-darwin.tar.gz
           targets:
             - cpu: x64
               os: darwin
@@ -943,13 +943,13 @@ packages:
             archive: tarball
             bin:
               sccache: sccache
-            integrity: sha256-ZNAXmGkGrb7GytuuRtPEPt6c6aMwxaefxPAKqoCr7LE=
+            integrity: sha256-f7WLn2KYQtKSKRK6ge8nsGxB8y4rW0TbOJtKmNpVdTs=
             type: binary
-            url: https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-aarch64-apple-darwin.tar.gz
+            url: https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-aarch64-apple-darwin.tar.gz
           targets:
             - cpu: arm64
               os: darwin
-    version: 0.21.0
+    version: 0.23.0
     hasBin: true
 
   xstate@6.0.0-beta.15:
@@ -1054,7 +1054,7 @@ snapshots:
 
   rustfs@gh-release:rustfs/rustfs@1.1.0: {}
 
-  sccache@gh-release:mozilla/sccache@0.21.0: {}
+  sccache@gh-release:mozilla/sccache@0.23.0: {}
 
   xstate@6.0.0-beta.15: {}
 
