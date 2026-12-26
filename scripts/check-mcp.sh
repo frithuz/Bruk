@@ -13,7 +13,9 @@ shift
 if (($#)); then shift; fi
 
 cd "$(dirname "$0")/.."
-tests=(cargo test --frozen -p factory-mcp --test help -- --ignored --test-threads=1)
+# Only factory-mcp has a test named help. Selecting it through the workspace keeps the features the
+# workspace's test build uses, so Cargo reuses that build.
+tests=(cargo test --frozen --workspace --test help -- --ignored --test-threads=1)
 if (($#)); then
   # libtest succeeds if a filter matches no tests. Check each name even when
   # the rest of the selection is valid.

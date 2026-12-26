@@ -75,7 +75,6 @@ tasks:
   dev:nsh: *cargo
   build:workspace: *cargo
   build:headless: *cargo
-  build:desktop: *cargo
   build:release: *cargo
   check: *cargo
   package: *cargo
@@ -90,6 +89,7 @@ tasks:
   fmt:check: { dependsOn: [^fmt:check], concurrencyGroup: cargo }
   lint: *cargo
   lint:core: *cargo
+  lint:desktop: *cargo
   lint:fix: *cargo
   lint:licenses: { dependsOn: [^lint:licenses], concurrencyGroup: cargo }
 
@@ -225,6 +225,7 @@ pipelines:
     - lint:core
     - test:licenses
     - test:rustfs
+    - test:telemetry:core
     - test:langfuse
   scripts:
     - test:scripts:bats

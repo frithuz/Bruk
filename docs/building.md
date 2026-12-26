@@ -6,8 +6,9 @@
 - The standalone `bruk-verify` tool also runs on Linux (x86-64 and arm64).
 - The macOS app and standalone verifier are signed and notarized.
 - Every pull request and push to `main` runs workspace Clippy and the full test suite on macOS.
-  Linux runs the platform-independent lint checks and Clippy for the domain and module crates
-  to cover their Linux-specific code. Both platforms exercise Langfuse artifact
+  Linux runs the platform-independent lint checks, Clippy for the domain and module crates
+  to cover their Linux-specific code, and the core telemetry tests without the optional
+  exporter. Both platforms exercise Langfuse artifact
   publishing with the RustFS binary pinned by pnpm. The tests start a loopback
   server on a temporary volume with disposable credentials and use the system
   curl with SigV4 support to retrieve and verify the copies independently.
@@ -284,6 +285,13 @@ Most of the time goes to building. Every test binary that uses the app links all
 file beside it. Leave `CARGO_INCREMENTAL` unset, with sccache too: Cargo then rebuilds only what an edit
 changed. Tests run side by side, except the few that build the standalone examples with Cargo, which
 `.config/nextest.toml` runs one at a time.
+
+CI's macOS job builds the workspace and its tests once, and the help and startup checks run the
+executables from that build. Cargo reuses a crate only when its features and profile match, and
+`-p` can select fewer features than `--workspace`. So a check that follows the build selects its
+target through `--workspace`, and the job sets debug info on the dev profile, which the test
+profile inherits. The build has the test hooks turned on. `pnpm -C scripts lint:desktop` checks the app
+without them.
 
 Use `pnpm test:scripts` for the Bats and Rust script tests. The default pipeline runs
 the Rust portion with the workspace tests. `pnpm test:native-modules` shares one frozen

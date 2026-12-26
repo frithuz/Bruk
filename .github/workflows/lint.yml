@@ -104,7 +104,7 @@ jobs:
           pnpr-token: ${{ secrets.PNPR_TOKEN }}
           sccache-rw-mode: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
 
-      - name: Run core Clippy, license notices and SBOM, Langfuse and RustFS tests
+      - name: Run core Clippy, license notices and SBOM, telemetry, Langfuse and RustFS tests
         run: pnpm pipeline lint-linux --full --offline --ignore-scripts
 
       - name: Show sccache stats

@@ -53,7 +53,7 @@ check() {
     esac
   done
   check_rust factory-manual tests::catalog
-  cargo build --frozen -p factory-mcp --example help
+  cargo build --frozen --workspace --example help
   bash scripts/check-mcp.sh "$CARGO_TARGET_DIR/debug/examples/help" 0.0.0 "${help[@]}"
   check_rust factory-app "${flows[@]/#/documentation_flows::}"
 }
