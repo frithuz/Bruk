@@ -138,7 +138,7 @@ uuid = { version = "1.30.0", features = ["v4"] }
 zeroize = "1.8"
 xmachines-runtime = "=8.0.1"
 # Native packages use the streaming ZIP index to bound memory before extraction.
-zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2"] }
 security-framework = "3"
 security-framework-sys = "2"
 core-foundation = "0.10"
