@@ -181,16 +181,32 @@ nsh-platform-macos = { version = "0.11.0", default-features = false, features = 
 ] }
 
 # macOS compact unwind can address only 16 MiB of __eh_frame. Optimizing dependencies
-# alone leaves the debug app and some tests over that limit. Lightly optimize the
-# largest contributors outside the UI, keeping their full debug info.
+# alone leaves the debug app and some tests over that limit. Lightly optimize our
+# own crates too, keeping their full debug info. Leave out factory-store: it's the
+# largest, and optimized it takes several times as long to rebuild after an edit.
 [profile.dev.package]
 factory-acp.opt-level = 1
+factory-chat.opt-level = 1
+factory-config.opt-level = 1
+factory-github.opt-level = 1
+factory-mcp.opt-level = 1
+factory-module-antigravity.opt-level = 1
 factory-module-api.opt-level = 1
+factory-module-claude.opt-level = 1
+factory-module-codex.opt-level = 1
+factory-module-itsaplan.opt-level = 1
+factory-module-protocol.opt-level = 1
 factory-module-sdk.opt-level = 1
 factory-modules.opt-level = 1
 factory-runner.opt-level = 1
 factory-storage.opt-level = 1
-factory-store.opt-level = 1
+factory-ui-chat.opt-level = 1
+factory-ui-common.opt-level = 1
+factory-ui-ops.opt-level = 1
+factory-ui-preferences.opt-level = 1
+factory-ui-projects.opt-level = 1
+factory-ui-workflows.opt-level = 1
+factory-workflow-runtime.opt-level = 1
 factory-workflows.opt-level = 1
 
 # Omit DWARF debuginfo for third-party dependencies in dev/test builds to shrink
