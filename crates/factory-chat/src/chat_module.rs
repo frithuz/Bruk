@@ -1333,6 +1333,15 @@ fn steer_running_turn(
     true
 }
 
+/// A redactor for every credential Bruk has handled so far, rotated ones too: a session can still
+/// quote values it received before.
+fn known_secrets(request: &ChatTurnRequest) -> Arc<SecretRedactor> {
+    request.secret_resolver.as_ref().map_or_else(
+        || Arc::new(SecretRedactor::empty()),
+        |resolver| resolver.handled_secrets().redactor(),
+    )
+}
+
 /// Says what a chat turn changed in the agents' settings, hooks or rules since `before` was taken,
 /// if anything (BRUK-154): a notice, then the change, which the chat's next turn waits on.
 fn report_settings_change(
@@ -1427,11 +1436,7 @@ pub(crate) fn run_module_turn(
     if control.is_stopped() {
         return Ok((ChatSessionStatus::Stopped, None));
     }
-    // A session can still quote values it received before rotation.
-    let redactor = request.secret_resolver.as_ref().map_or_else(
-        || Arc::new(SecretRedactor::empty()),
-        |resolver| resolver.handled_secrets().redactor(),
-    );
+    let redactor = known_secrets(request);
     let command_path = turn_command_path(request);
     if !request.project_env.contains_key("PATH")
         && let Some(notice) = command_path.notice()
@@ -1595,6 +1600,8 @@ pub(crate) fn run_module_turn(
     let settings_before = (sandbox_mode(request.sandbox) != SandboxMode::ReadOnly)
         .then(|| AgentSettingsSnapshot::take(&request.working_dir));
     let settings_changed = |transcript: &mut TurnTranscript<'_>| {
+        // Another turn or a sign-in can have added a credential since this one started.
+        let redactor = known_secrets(request);
         report_settings_change(settings_before.as_ref(), transcript, &label, &redactor);
     };
     let opened = host.open_session(session_request, sink, control.agent_cancel());

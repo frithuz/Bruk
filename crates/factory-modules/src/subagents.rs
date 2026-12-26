@@ -66,7 +66,7 @@ use factory_module_api::{
     CancelToken,
     agent::{
         AgentError, AgentEvent, PromptRequest, SessionConfigOption, StopReason, ToolCall,
-        UsageReport, offered_model,
+        UsageReport, offered_model, pins_model_version,
     },
     settings::SelectChoice,
 };
@@ -201,7 +201,8 @@ impl ChildModels {
         let found = choices.and_then(|choices| {
             let named = choices.iter().find(|choice| {
                 choice.value.eq_ignore_ascii_case(wanted)
-                    || choice.label.eq_ignore_ascii_case(wanted)
+                    // An entry labelled with a version's ID can be an alias, which moves on.
+                    || !pins_model_version(wanted) && choice.label.eq_ignore_ascii_case(wanted)
             });
             let entries = choices.iter().map(|c| (c.value.as_str(), c.label.as_str()));
             named

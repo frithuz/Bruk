@@ -60,7 +60,6 @@ impl AgentSession for CodexSession {
         request: PromptRequest,
         cancel: &CancelToken,
     ) -> Result<PromptOutcome, AgentError> {
-        self.check_prompt()?;
         self.failures.start_turn();
         let outcome = self.inner.prompt(request, cancel);
         let error = self.failures.end_turn();

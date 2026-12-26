@@ -70,7 +70,6 @@ impl AgentSession for ClaudeSession {
         request: PromptRequest,
         cancel: &CancelToken,
     ) -> Result<PromptOutcome, AgentError> {
-        self.check_prompt()?;
         let outcome = self.inner.prompt(request, cancel);
         self.record_cost();
         outcome

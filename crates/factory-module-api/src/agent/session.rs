@@ -508,7 +508,7 @@ pub trait AgentSession: Send + Sync {
     /// Whether the session can take a prompt now, asked just before each one. Fail here for what
     /// the session finds in the way before the agent gets anything, such as a login that changed
     /// since it opened: the host then knows that nothing was sent, so the prompt can still go
-    /// later, which an error from [`AgentSession::prompt`] doesn't say.
+    /// later, which an error from [`AgentSession::prompt`] doesn't say. So don't check again there.
     fn check_prompt(&self) -> Result<(), AgentError> {
         Ok(())
     }
