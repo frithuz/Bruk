@@ -101,7 +101,7 @@ use super::{
     step_outputs, truncate_for_prompt,
 };
 use crate::{
-    AgentHold, GateDecision, RunHeldAt, RunnerError, RunnerEvent, WorkflowRunRequest,
+    AgentHold, GateDecision, RunHeldAt, RunnerError, RunnerEvent, SteeringNote, WorkflowRunRequest,
     not_provided_hold,
 };
 
@@ -1085,8 +1085,11 @@ fn steer_running_turn(
                     env.request.run_id,
                     transcript.step_index
                 );
-                let mut rest = vec![note];
-                rest.extend(notes);
+                // For any step: the one a note names may finish without looking again.
+                let rest = std::iter::once(note)
+                    .chain(notes)
+                    .map(|text| SteeringNote { step: None, text })
+                    .collect();
                 env.control.requeue_steering(rest);
                 return false;
             }
@@ -1704,7 +1707,7 @@ fn run_agent_step(
     let mut effective_step = step.clone();
     let previous = input.machine.and_then(|(_, op)| op.conversation.as_ref());
     let steering = if env.control.suspended.is_none() && previous.is_none() {
-        env.control.drain_steering()
+        env.control.take_steering()
     } else {
         vec![]
     };
@@ -1712,7 +1715,7 @@ fn run_agent_step(
         effective_step.prompt.push_str("\n\nOperator steering:\n");
         for note in &steering {
             effective_step.prompt.push_str("- ");
-            effective_step.prompt.push_str(note);
+            effective_step.prompt.push_str(&note.text);
             effective_step.prompt.push('\n');
         }
     }
@@ -1808,7 +1811,7 @@ fn run_agent_step(
         input,
         bundle,
         resolved_secrets_opt,
-        &steering,
+        steering,
         started,
         effects,
     )
@@ -1882,7 +1885,7 @@ fn begin_agent_step(
     bundle: &StepContextBundle,
     agent_info: StepAgentInfo,
     resolved: Option<&ResolvedSecrets>,
-    steering: &[String],
+    steering: &[SteeringNote],
     step_index: usize,
     node_path: &NodePath,
     started: Instant,
@@ -1905,7 +1908,7 @@ fn begin_agent_step(
             step_index,
             node_path: node_path.clone(),
             entry: StepTranscriptEntry::UserSteering {
-                message: note.clone(),
+                message: note.text.clone(),
             },
         });
     }
@@ -2028,7 +2031,7 @@ fn run_through_module(
     input: &StepInput<'_>,
     bundle: StepContextBundle,
     resolved: Option<ResolvedSecrets>,
-    steering: &[String],
+    steering: Vec<SteeringNote>,
     started: Instant,
     effects: &mut Effects,
 ) -> Result<StepOutput, RunnerError> {
@@ -2068,7 +2071,7 @@ fn run_through_module(
         &bundle,
         module_agent_info(&bundle, &shown),
         resolved.as_ref(),
-        steering,
+        &steering,
         step_index,
         node_path,
         started,
@@ -2123,6 +2126,7 @@ fn run_through_module(
                 NotProvided::NotLoaded { .. } => "module_unavailable",
             };
             let hold = not_provided_hold(&why);
+            env.control.requeue_steering(steering);
             return Err(hold_before_session(
                 env, step, &bundle, step_index, node_path, hold, code,
             ));
@@ -2244,6 +2248,7 @@ fn run_through_module(
     let mut review_first = false;
     let end = loop {
         if env.control.is_paused() && !env.control.is_stopped() {
+            env.control.requeue_steering(steering);
             return Err(RunnerError::HeldAtGate);
         }
         let end = if transcript.mcp_blocking.is_empty() {
@@ -2335,7 +2340,7 @@ fn run_through_module(
             break end;
         }
         if env.control.is_paused() && matches!(end, SessionEnd::Blocked) {
-            env.control.requeue_steering(steering.to_vec());
+            env.control.requeue_steering(steering);
             return Err(RunnerError::HeldAtGate);
         }
         // Holds the run below, once what opening the session changed is noted.
@@ -2399,6 +2404,7 @@ fn run_through_module(
                     "workflow.step.held_at_start run_id={} step_index={step_index}",
                     env.request.run_id
                 );
+                env.control.requeue_steering(steering);
                 return Err(RunnerError::HeldAtGate);
             }
             break end;
@@ -2429,7 +2435,7 @@ fn run_through_module(
     let hold = unsent_hold(env, &bundle, returning, &end)
         .or_else(|| review_first.then(|| start_again_hold(&transcript, &end)));
     if !stopped && let Some((hold, code)) = hold {
-        env.control.requeue_steering(steering.to_vec());
+        env.control.requeue_steering(steering);
         return Err(hold_before_session(
             env, step, &bundle, step_index, node_path, hold, code,
         ));
@@ -2468,6 +2474,14 @@ fn run_through_module(
         && transcript.mcp_blocking.is_empty()
         && let Some((message, found_by)) = &found_signed_out
     {
+        // Signed out before the prompt was sent: Retry Step runs the same step, with its notes.
+        if matches!(
+            end,
+            SessionEnd::NotOpened(_)
+                | SessionEnd::Turn(Some(Err(TurnError { not_sent: true, .. })))
+        ) {
+            env.control.requeue_steering(steering);
+        }
         return Err(sign_in_step(
             env,
             step,
@@ -2540,7 +2554,7 @@ fn run_through_module(
         && outcome.failure().is_none()
     {
         if outcome.deferred {
-            env.control.requeue_steering(steering.to_vec());
+            env.control.requeue_steering(steering);
             return Err(RunnerError::HeldAtGate);
         }
         return Err(RunnerError::Suspended(Box::new(

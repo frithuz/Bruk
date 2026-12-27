@@ -68,6 +68,8 @@ struct Recorded {
     prompts: Mutex<Vec<PromptRequest>>,
     steered: Mutex<Vec<String>>,
     steered_cv: Condvar,
+    /// Whether a running turn refuses the notes it's given.
+    refuses_steering: AtomicBool,
     decisions: Mutex<Vec<PermissionDecision>>,
     cancels: AtomicU32,
     closes: AtomicU32,
@@ -266,6 +268,9 @@ impl AgentSession for FakeSession {
     fn steer(&self, note: &str) -> Result<(), AgentError> {
         lock(&self.rec.steered).push(note.to_owned());
         self.rec.steered_cv.notify_all();
+        if self.rec.refuses_steering.load(Ordering::SeqCst) {
+            return Err(AgentError::other("not while this turn runs"));
+        }
         Ok(())
     }
 
@@ -6258,6 +6263,7 @@ esac
 
 #[cfg(unix)]
 mod artifacts;
+mod steering;
 
 #[test]
 fn concurrent_runs_keep_separate_logins_and_homes_on_each_dispatch() {
