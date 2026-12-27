@@ -58,8 +58,68 @@ const LISTING_REUSE_SECS: i64 = 30;
 /// each issue and nothing else.
 const ACCESS_REUSE_SECS: i64 = 30;
 
-/// What reading a project gave, for the lookups that follow.
-type KeptAccesses = HashMap<AccessKey, KeptAccess>;
+/// What reading projects gave, for the lookups that follow. Reads can overlap, so what one gives
+/// is kept only while nothing newer is known.
+#[derive(Default)]
+struct KeptAccesses {
+    /// How many reads have begun.
+    begun: u64,
+    projects: HashMap<AccessKey, KeptProject>,
+}
+
+#[derive(Default)]
+struct KeptProject {
+    /// The last read this knows the outcome of. What it or an earlier one gives isn't kept again.
+    settled: u64,
+    access: Option<KeptAccess>,
+}
+
+impl KeptAccesses {
+    /// Begins a read of a project, dropping what was kept of it.
+    fn begin(&mut self, key: &AccessKey, now: i64) -> AccessRead {
+        if let Some(project) = self.projects.get_mut(key) {
+            project.access = None;
+        }
+        self.begun += 1;
+        AccessRead {
+            number: self.begun,
+            at: now,
+        }
+    }
+
+    fn get(&self, key: &AccessKey, now: i64) -> Option<KeptAccess> {
+        let kept = self.projects.get(key)?.access.as_ref()?;
+        kept.is_fresh(now).then(|| kept.clone())
+    }
+
+    fn keep(&mut self, key: &AccessKey, access: KeptAccess, now: i64) {
+        for project in self.projects.values_mut() {
+            project.access.take_if(|kept| !kept.is_fresh(now));
+        }
+        let project = self.projects.entry(key.clone()).or_default();
+        if access.read.number > project.settled {
+            project.settled = access.read.number;
+            project.access = Some(access);
+        }
+    }
+
+    /// Drops what was kept of a project It's a Plan refused or that couldn't be read. Reads still
+    /// going on may have been answered before that, so what they give isn't kept either.
+    fn forget(&mut self, key: &AccessKey) {
+        let project = self.projects.entry(key.clone()).or_default();
+        project.settled = self.begun;
+        project.access = None;
+    }
+}
+
+/// One read of a project.
+#[derive(Debug, Clone, Copy)]
+struct AccessRead {
+    /// Its place among all reads, as several can begin in the same second.
+    number: u64,
+    /// When it began, by the source's clock.
+    at: i64,
+}
 
 /// Everything that decides what reading a project gives: lookups share it only when all of it is
 /// the same.
@@ -77,15 +137,14 @@ struct AccessKey {
 /// A project the key may work in, and whom it trusts.
 #[derive(Debug, Clone)]
 struct KeptAccess {
-    /// When reading it began, by the source's clock.
-    read_at: i64,
+    read: AccessRead,
     access: ProjectAccess,
     trusted: Trusted,
 }
 
 impl KeptAccess {
     fn is_fresh(&self, now: i64) -> bool {
-        (0..ACCESS_REUSE_SECS).contains(&(now - self.read_at))
+        (0..ACCESS_REUSE_SECS).contains(&(now - self.read.at))
     }
 }
 
@@ -166,8 +225,21 @@ impl ItsAPlanIssues {
     ) -> Result<Opened, ModuleError> {
         let resolved = config::resolve(ctx, project)?;
         let access_key = self.access_key(&resolved, project);
-        self.accesses().remove(&access_key);
-        let read_at = (self.clock)();
+        let read = self.accesses().begin(&access_key, (self.clock)());
+        self.read_project(ctx, resolved, access_key.clone(), read, testing, cancel)
+            .inspect_err(|_| self.accesses().forget(&access_key))
+    }
+
+    /// The requests and checks of [`Self::open`].
+    fn read_project(
+        &self,
+        ctx: &ModuleContext,
+        resolved: Resolved,
+        access_key: AccessKey,
+        read: AccessRead,
+        testing: bool,
+        cancel: &CancelToken,
+    ) -> Result<Opened, ModuleError> {
         let client = Client::new(ctx, &resolved.server, &resolved.key, self.pause.as_ref())
             .for_project(&resolved.project);
         let sources = resolved.sources();
@@ -244,7 +316,7 @@ impl ItsAPlanIssues {
             access,
             account,
             access_key,
-            read_at,
+            read,
             trusted: None,
             notes,
             sources,
@@ -260,15 +332,14 @@ impl ItsAPlanIssues {
     ) -> Result<Option<Opened>, ModuleError> {
         let resolved = config::resolve(ctx, project)?;
         let access_key = self.access_key(&resolved, project);
-        let now = (self.clock)();
-        let kept = self.accesses().get(&access_key).cloned();
-        Ok(kept.filter(|kept| kept.is_fresh(now)).map(|kept| Opened {
+        let kept = self.accesses().get(&access_key, (self.clock)());
+        Ok(kept.map(|kept| Opened {
             sources: resolved.sources(),
             resolved,
             access: kept.access,
             account: None,
             access_key,
-            read_at: kept.read_at,
+            read: kept.read,
             trusted: Some(kept.trusted),
             notes: Vec::new(),
         }))
@@ -294,24 +365,15 @@ impl ItsAPlanIssues {
             return Ok(trusted.clone());
         }
         let trust = opened.access_key.trust.clone();
-        let trusted = Trusted::read(trust, client, &opened.access.project, cancel)?;
-        let now = (self.clock)();
-        let mut accesses = self.accesses();
-        accesses.retain(|_, kept| kept.is_fresh(now));
-        // A read that began after this one can have ended before it.
-        let newer = accesses
-            .get(&opened.access_key)
-            .is_some_and(|kept| kept.read_at > opened.read_at);
-        if !newer {
-            accesses.insert(
-                opened.access_key.clone(),
-                KeptAccess {
-                    read_at: opened.read_at,
-                    access: opened.access.clone(),
-                    trusted: trusted.clone(),
-                },
-            );
-        }
+        let trusted = Trusted::read(trust, client, &opened.access.project, cancel)
+            .inspect_err(|_| self.accesses().forget(&opened.access_key))?;
+        let kept = KeptAccess {
+            read: opened.read,
+            access: opened.access.clone(),
+            trusted: trusted.clone(),
+        };
+        self.accesses()
+            .keep(&opened.access_key, kept, (self.clock)());
         Ok(trusted)
     }
 
@@ -354,7 +416,7 @@ impl ItsAPlanIssues {
         })
         .map_err(|err| {
             if err.is_refused() {
-                self.accesses().remove(&opened.access_key);
+                self.accesses().forget(&opened.access_key);
             }
             fail(err)
         })
@@ -660,8 +722,8 @@ struct Opened {
     account: Option<Account>,
     /// What the project was read with, whose issues it trusts among it.
     access_key: AccessKey,
-    /// When reading it began, by the source's clock.
-    read_at: i64,
+    /// The read that gave it.
+    read: AccessRead,
     /// Who the project trusts, when that was kept with it.
     trusted: Option<Trusted>,
     /// What the key can't do that limits what Bruk can do, one sentence each.
