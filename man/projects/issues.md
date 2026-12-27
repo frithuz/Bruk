@@ -117,6 +117,11 @@ access to comment or change labels and status, including on pull requests from f
 - **Start matching work automatically** starts queued work at each sync, and each time one of the
   project's runs ends (finished, failed or stopped), until as many as **Runs at once for this
   project** says (1 to 16, 2 unless changed; also under Agents & limits) are in progress.
+  Right before each of these starts, Bruk reads the item from its source again, so the run gets its
+  current title and text. An item that was closed, no longer matches its intake or whose author is
+  no longer trusted doesn't start as it was: it moves where a sync would put it, and the next one
+  gets the slot. If the source can't be read, its items wait in Ready for agents until its next
+  sync, while other sources' items can start. The item counts as in progress while Bruk checks it.
   [Stopping a run](#stopping-and-resuming-work) leaves its item in **Worked on**.
   With automatic starts off, queued items wait in
   Ready for agents until you press **Start Now**, which starts one whatever that limit says, its

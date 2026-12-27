@@ -23,7 +23,8 @@ use crate::project_settings::{apply_project_settings_to_queue, project_settings}
 use crate::shell::shell;
 use crate::state::core;
 use crate::work_queue::checks::note_sync_ended;
-use crate::work_queue::{queues, start_queue_item_run};
+use crate::work_queue::queues;
+use crate::work_queue::start_check::check_then_start;
 
 /// Waits for the module host in `slot`, then runs `work` with it: the answer, or why there is no
 /// host. For a worker thread, which takes this Bruk's slot from the UI thread.
@@ -565,6 +566,20 @@ impl Listing {
     }
 }
 
+/// The work a project's live and held runs are for. A run started from the workflow form can own
+/// work without ever having reserved a queue card.
+pub(super) fn work_with_runs(
+    core: &crate::state::Core,
+    project_id: factory_types::ProjectId,
+) -> Result<BTreeSet<WorkKey>, String> {
+    let runs = crate::runs::view::run_views().with_untracked(|views| {
+        crate::runs::hold::held_runs().with_untracked(|held| {
+            crate::runs::project_runs::try_live_and_held_runs(core, views, held, project_id)
+        })
+    })?;
+    Ok(runs.into_iter().filter_map(|run| run.work_key).collect())
+}
+
 struct SyncOutcome {
     diffs: Vec<(WorkKind, IntakeDiff)>,
     updated: bool,
@@ -664,11 +679,11 @@ fn log_intake(
     key: &SyncKey,
     kind: WorkKind,
     diff: &IntakeDiff,
-    started: &[WorkKey],
+    reserved: &[WorkKey],
     settings: &factory_config::ProjectSettings,
     slots_busy: usize,
 ) {
-    let auto_started: Vec<_> = started
+    let starting: Vec<_> = reserved
         .iter()
         .filter(|item| item.source_id == key.source && item.kind == kind)
         .map(|item| item.number)
@@ -676,7 +691,7 @@ fn log_intake(
     const LIMIT: usize = 5;
     let length = [
         diff.queued.len(),
-        auto_started.len(),
+        starting.len(),
         diff.unmatched.len(),
         diff.dropped.len(),
         diff.retained.len(),
@@ -690,9 +705,9 @@ fn log_intake(
     }
     for offset in (0..length).step_by(LIMIT) {
         log::info!(target: "bruk::work_queue",
-            "work_queue.sync.intake project={:?} source={} kind={} queued={:?} auto_started={:?} unmatched={:?} dropped={:?} retained={:?} slots_busy={slots_busy} max={} auto_start={} offset={offset}",
+            "work_queue.sync.intake project={:?} source={} kind={} queued={:?} starting={:?} unmatched={:?} dropped={:?} retained={:?} slots_busy={slots_busy} max={} auto_start={} offset={offset}",
             key.project, key.source.as_str().escape_debug(), kind.as_str(), page(&diff.queued, offset),
-            page(&auto_started, offset), page(&diff.unmatched, offset), page(&diff.dropped, offset),
+            page(&starting, offset), page(&diff.unmatched, offset), page(&diff.dropped, offset),
             page(&diff.retained, offset), settings.max_concurrent_runs, settings.starts_matching_work_automatically());
     }
 }
@@ -862,7 +877,7 @@ fn launch_sync(job: SyncJob) {
         move |result| {
             let result = flatten_worker_result(result);
 
-            let mut auto_started_issues = Vec::new();
+            let mut reserved = Vec::new();
             let mut status = "skipped";
             batch(|| {
                 core().with_untracked(|core| {
@@ -883,23 +898,15 @@ fn launch_sync(job: SyncJob) {
                                 if !settings.sources.get(&source_id).is_some_and(|s| s.module_source_id == source) {
                                     return;
                                 }
-                                // A run started from the workflow form can own work
-                                // without ever having reserved a queue card.
-                                let mut busy = BTreeSet::new();
-                                let runs = crate::runs::view::run_views().with_untracked(|views| {
-                                    crate::runs::hold::held_runs().with_untracked(|held| {
-                                        crate::runs::project_runs::try_live_and_held_runs(core, views, held, project_id)
-                                    })
-                                });
-                                match runs {
-                                    Ok(runs) => busy.extend(runs.into_iter().filter_map(|run| run.work_key)),
+                                let busy = match work_with_runs(core, project_id) {
+                                    Ok(busy) => busy,
                                     Err(message) => {
                                         status = "failed";
                                         log::warn!(target: "bruk::work_queue", "work_queue.sync.failed project={project_name:?} source={} err=live_runs_unavailable", source_id.as_str().escape_debug());
                                         shell.status_message = Some(message);
                                         return;
                                     }
-                                }
+                                };
                                 let Some(SyncOutcome { updated, result, diffs }) = apply_listings(
                                     result,
                                     settings,
@@ -912,9 +919,9 @@ fn launch_sync(job: SyncJob) {
                                 };
                                 if updated {
                                     let slots_busy = queues.work_queues[&project_name].busy_slots();
-                                    auto_started_issues = queues.reserve_matching_work(core, settings_state, &project_name, None);
+                                    reserved = queues.reserve_matching_work(core, settings_state, &project_name, None);
                                     for (work_kind, diff) in &diffs {
-                                        log_intake(&key, *work_kind, diff, &auto_started_issues, &settings_state.project_settings[&project_name], slots_busy);
+                                        log_intake(&key, *work_kind, diff, &reserved, &settings_state.project_settings[&project_name], slots_busy);
                                     }
                                     if core.selected_project_name() == project_name {
                                         queues.sync_selected_issue_for_active_project(core);
@@ -930,7 +937,7 @@ fn launch_sync(job: SyncJob) {
                                 match result {
                                     Ok(summary) => {
                                         status = "synced";
-                                        log::info!(target: "bruk::work_queue", "work_queue.sync.done project={project_name:?} source={} mode={kind:?} auto_started={}", source_id.as_str().escape_debug(), auto_started_issues.len());
+                                        log::info!(target: "bruk::work_queue", "work_queue.sync.done project={project_name:?} source={} mode={kind:?} starting={}", source_id.as_str().escape_debug(), reserved.len());
                                         if !quiet {
                                             shell.status_message = Some(summary.clone());
                                             settings_state.project_settings_error = None;
@@ -968,8 +975,8 @@ fn launch_sync(job: SyncJob) {
             // The next check comes an interval after this sync, however it went.
             note_sync_ended(&key);
 
-            for key in auto_started_issues {
-                start_queue_item_run(&project_name, &key, super::QueueStart::Automatic);
+            for key in reserved {
+                check_then_start(&project_name, &key, None);
             }
         },
     );

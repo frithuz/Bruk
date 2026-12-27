@@ -4960,10 +4960,14 @@ fn github_settings_saved_before_the_module_become_its_settings() {
 /// It's a Plan in place of the itsaplan placeholder (BRUK-195), against faked It's a Plan answers.
 #[cfg(unix)]
 mod its_a_plan {
+    mod automatic_starts;
     mod two_sources;
     use std::{
         path::Path,
-        sync::{Arc, Mutex, MutexGuard, PoisonError},
+        sync::{
+            Arc, Mutex, MutexGuard, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use factory_core::ProjectDatabase;
@@ -4971,7 +4975,7 @@ mod its_a_plan {
         CancelToken, Module, ModuleContext, ModuleError, ModuleManifest, ModuleSettingsHandler,
         ProgressSink,
         issues::{
-            IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
+            Issue, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
             IssueSourceDescriptor, IssueSourceProvider, WorkKind, WorkTarget,
         },
         services::{
@@ -5006,12 +5010,15 @@ mod its_a_plan {
     struct FakePlan {
         requests: Mutex<Vec<HttpRequest>>,
         issues: Mutex<Vec<Value>>,
+        /// Ada is no longer one of the project's members.
+        ada_left: AtomicBool,
     }
 
     impl Default for FakePlan {
         fn default() -> Self {
             Self {
                 requests: Mutex::default(),
+                ada_left: AtomicBool::new(false),
                 issues: Mutex::new(vec![
                     listed(12, 2, None),
                     listed(14, 3, None),
@@ -5046,7 +5053,11 @@ mod its_a_plan {
                 return (200, projects());
             }
             if url == PROJECT {
-                return (200, board());
+                let mut board = board();
+                if self.ada_left.load(Ordering::SeqCst) {
+                    board["assignees"] = json!([]);
+                }
+                return (200, board);
             }
             // A column's issues, read a page at a time: one page each here.
             if let Some(query) = url.strip_prefix(&format!("{PROJECT}/issues?columnId=")) {
@@ -5062,7 +5073,11 @@ mod its_a_plan {
                 .strip_prefix(&format!("{PROJECT}/issues/"))
                 .and_then(|number| number.parse().ok())
             {
-                return (200, details(number));
+                let listed = lock(&self.issues)
+                    .iter()
+                    .find(|issue| issue["sequenceNumber"] == number)
+                    .cloned();
+                return (200, details(number, listed));
             }
             (404, json!({ "error": "Not found" }))
         }
@@ -5201,9 +5216,10 @@ mod its_a_plan {
         })
     }
 
-    /// Issue `number`'s details, Ada having created it.
-    fn details(number: u64) -> Value {
-        json!({
+    /// Issue `number`'s details, Ada having created it, with what a list gives of it (`listed`).
+    fn details(number: u64, listed: Option<Value>) -> Value {
+        let mut issue = listed.unwrap_or_else(|| json!({}));
+        let details = json!({
             "id": 9000 + number,
             "sequenceNumber": number,
             "identifier": format!("MKT-{number}"),
@@ -5211,7 +5227,11 @@ mod its_a_plan {
             "description": format!("Body of {number}"),
             "createdByUserId": "u-1",
             "repositoryIssue": null,
-        })
+        });
+        for (field, value) in details.as_object().unwrap() {
+            issue[field] = value.clone();
+        }
+        issue
     }
 
     /// `ctx` with `plan` answering its HTTP requests.
@@ -5349,6 +5369,17 @@ mod its_a_plan {
         ) -> Result<IssueList, ModuleError> {
             self.real
                 .list_issues(&reaching(&self.plan, ctx), project, filters, cancel)
+        }
+
+        fn lookup_work(
+            &self,
+            ctx: &ModuleContext,
+            project: &IssueProject,
+            target: WorkTarget,
+            cancel: &CancelToken,
+        ) -> Result<Option<Issue>, ModuleError> {
+            self.real
+                .lookup_work(&reaching(&self.plan, ctx), project, target, cancel)
         }
 
         fn comment_on_issue(
@@ -7495,6 +7526,26 @@ fn issue_list_json_with_bodies(repo: &str, issues: &[(u32, &str)]) -> String {
     serde_json::to_string(&items).unwrap()
 }
 
+/// What a fake `gh` runs first, to answer `gh api` for one issue of `repo` as
+/// [`issue_list_json`] lists it: open, labeled agent-ready and by a member.
+#[cfg(unix)]
+fn answer_issue_lookups(repo: &str) -> String {
+    let issue = issue_list_json(repo, &[0]);
+    let issue = issue[1..issue.len() - 1]
+        .replace("\"number\":0", "\"number\":'$n'")
+        .replace("Issue 0", "Issue '$n'")
+        .replace("issues/0", "issues/'$n'");
+    format!(
+        r#"for arg; do
+  case "$arg" in
+    repos/acme/{repo}/issues/*[!0-9]*) ;;
+    repos/acme/{repo}/issues/*) n="${{arg##*/}}"; echo '{issue}'; exit 0 ;;
+  esac
+done
+"#
+    )
+}
+
 /// A first sync enables checks on later launches. The same issue stays open
 /// after its first run, then GitHub closes it and each new listing can run it
 /// again until the operator stops it.
@@ -7550,6 +7601,7 @@ if test -p hold; then read line < hold; fi
 set -eu
 cd "$(dirname "$0")/.."
 case "$*" in
+  *repos/acme/audit/issues/12) cat issue-12 ;;
   api*repos/acme/audit/issues*state=closed*) echo listed >> syncs; cat closed ;;
   api*repos/acme/audit/issues*) cat open ;;
   *) exit 1 ;;
@@ -7557,6 +7609,8 @@ esac
 "#,
     );
     fs::write(root.join("open"), issue_list_json("audit", &[12])).unwrap();
+    let open: serde_json::Value = serde_json::from_str(&issue_list_json("audit", &[12])).unwrap();
+    fs::write(root.join("issue-12"), open[0].to_string()).unwrap();
     // Closed before the intake existed, #11 must never run.
     let mut closed: serde_json::Value =
         serde_json::from_str(&issue_list_json("audit", &[11])).unwrap();
@@ -7622,6 +7676,7 @@ esac
         serde_json::from_str(&issue_list_json("audit", &[12])).unwrap();
     issue[0]["state"] = "closed".into();
     issue[0]["closed_at"] = chrono::Utc::now().to_rfc3339().into();
+    fs::write(root.join("issue-12"), issue[0].to_string()).unwrap();
     closed.as_array_mut().unwrap().push(issue[0].take());
     fs::write(root.join("open"), "[]").unwrap();
     fs::write(root.join("closed"), closed.to_string()).unwrap();
@@ -7870,8 +7925,9 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
         &bin_dir,
         "gh",
         &format!(
-            "#!/bin/sh\necho \"ARGS=$*\" >> \"{}\"\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            "#!/bin/sh\necho \"ARGS=$*\" >> \"{}\"\n{}if [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
             gh_log.display(),
+            answer_issue_lookups("relay-api"),
             search.display()
         ),
     );
@@ -7971,7 +8027,7 @@ fn checked_project(temp: &std::path::Path, name: &str, issues: &[u32]) -> Checke
         "gh",
         &format!(
             r#"#!/bin/sh
-if [ "$1" = "api" ]; then
+{lookups}if [ "$1" = "api" ]; then
   if [ -e "{hold}" ]; then
     gate="$(cat "{hold}")"
     touch "$gate.reached"
@@ -7982,6 +8038,7 @@ if [ "$1" = "api" ]; then
 fi
 exit 0
 "#,
+            lookups = answer_issue_lookups(name),
             hold = hold.display(),
             fail = fail.display(),
             search = search.display()
@@ -8331,7 +8388,8 @@ states:
         &bin_dir,
         "gh",
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            "#!/bin/sh\n{}if [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            answer_issue_lookups("flaky-api"),
             search.display()
         ),
     );

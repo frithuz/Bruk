@@ -453,6 +453,7 @@ impl AppStateMut<'_> {
     /// fresh.
     fn forget_project_state(&mut self, name: &str) {
         self.settings.project_settings.remove(name);
+        self.queues.cancel_start_checks(name);
         self.queues.work_queues.remove(name);
         self.dashboard.merges.remove(name);
         if self.dashboard.dashboard_project_filter.as_deref() == Some(name) {

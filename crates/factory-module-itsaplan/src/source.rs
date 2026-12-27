@@ -56,7 +56,7 @@ type DetailsCaches = HashMap<(String, u64, String), DetailsCache>;
 const LISTING_REUSE_SECS: i64 = 30;
 
 /// How long lookups go on using the project and trusted members read last, so a run of them reads
-/// each issue and nothing else.
+/// each issue and nothing else. A lookup that asks for fresh access reads them again.
 const ACCESS_REUSE_SECS: i64 = 30;
 
 /// What reading projects gave, for the lookups that follow. Reads can overlap, so what one gives
@@ -943,7 +943,12 @@ impl IssueSourceProvider for ItsAPlanIssues {
         if target.kind != WorkKind::Issue {
             return Err(ModuleError::unsupported("looking up pull requests"));
         }
-        let opened = match self.reopen(ctx, project)? {
+        let kept = if project.fresh_access {
+            None
+        } else {
+            self.reopen(ctx, project)?
+        };
+        let opened = match kept {
             Some(opened) => opened,
             None => self.open(ctx, project, false, cancel)?,
         };

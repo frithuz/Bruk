@@ -320,6 +320,27 @@ pub fn lookup_work(
     );
 }
 
+/// Checks an item as [`lookup_work`] does, right before an automatic start: the source reads who
+/// has access and whom the project trusts again too, whatever it kept from an earlier call.
+pub(crate) fn lookup_work_fresh(
+    project: &str,
+    key: &WorkKey,
+    cancel: CancelToken,
+    done: impl FnOnce(Result<Option<Issue>, String>) + 'static,
+) {
+    let target = key.target();
+    read_tracker(
+        project,
+        &key.source_id,
+        cancel,
+        move |host, source, project, cancel| {
+            let project = project.clone().with_fresh_access(true);
+            host.lookup_work(source, &project, target, cancel)
+        },
+        done,
+    );
+}
+
 /// Resolve the project's connection before starting a worker. Like sync, wait for any
 /// settings saves already in progress so the tracker sees those values.
 fn read_tracker<T: Send + 'static>(

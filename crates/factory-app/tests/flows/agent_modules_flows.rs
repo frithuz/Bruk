@@ -7198,6 +7198,8 @@ struct FakeIssuesModule {
     untrusted: bool,
     /// What the source calls trusted authors, and says under the switch, as this descriptor does.
     words: Option<IssueSourceDescriptor>,
+    /// What the source listed last, which its lookups answer from.
+    listed: Arc<Mutex<Vec<Issue>>>,
 }
 
 impl FakeIssuesModule {
@@ -7208,6 +7210,7 @@ impl FakeIssuesModule {
             completed,
             untrusted: false,
             words: None,
+            listed: Arc::default(),
         }
     }
 }
@@ -7229,6 +7232,7 @@ impl Module for FakeIssuesModule {
             completed: self.completed,
             untrusted: self.untrusted,
             words: self.words.clone(),
+            listed: self.listed.clone(),
         })]
     }
 }
@@ -7239,6 +7243,7 @@ struct FakeIssueSource {
     completed: bool,
     untrusted: bool,
     words: Option<IssueSourceDescriptor>,
+    listed: Arc<Mutex<Vec<Issue>>>,
 }
 
 impl IssueSourceProvider for FakeIssueSource {
@@ -7317,10 +7322,27 @@ impl IssueSourceProvider for FakeIssueSource {
             ));
         }
         let list = IssueList::new("acme/held", issues);
-        match &self.on_list {
-            Some(on_list) => on_list(list),
-            None => Ok(list),
-        }
+        let list = match &self.on_list {
+            Some(on_list) => on_list(list)?,
+            None => list,
+        };
+        *lock(&self.listed) = list.issues.clone();
+        Ok(list)
+    }
+
+    fn lookup_work(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        target: WorkTarget,
+        _cancel: &CancelToken,
+    ) -> Result<Option<Issue>, ModuleError> {
+        lock(&self.listed)
+            .iter()
+            .find(|issue| issue.number == target.number)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| ModuleError::unsupported("looking up work it didn't list"))
     }
 
     fn comment_on_issue(
@@ -7823,6 +7845,7 @@ impl Module for OfflineBoard {
             completed: false,
             untrusted: false,
             words: None,
+            listed: Arc::default(),
         })]
     }
 }

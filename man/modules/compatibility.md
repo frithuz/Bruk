@@ -62,6 +62,10 @@ An agent can set the optional `supports_version_choice` capability to let people
 [install a version they name](agent-providers/installing.md). It needs no newer API
 version: a Bruk that doesn't know it leaves the choice off the agent's page.
 
+An issue source that keeps project access or trusted authors between calls should read them again
+when `IssueProject::fresh_access` is set (see [Completed issues](issue-sources.md#completed-issues)).
+It needs no newer API version either: a source that ignores the field keeps working.
+
 ## Module API 0.7
 
 The optional [OpenTelemetry exporter](exporters.md) adds signal registration,

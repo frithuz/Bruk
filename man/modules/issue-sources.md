@@ -236,6 +236,18 @@ requests again, except after a new choice of what counts as done.
 Return the current state and any known completion time. An error or `Ok(None)` leaves the
 previous record in place.
 
+Bruk also calls `lookup_work` once right before every automatic start: after a sync, when a run
+ends and when a workflow becomes available. The run gets the title and text you return, and starts
+only if the item is still open (or completed work its intake repeats), comes from a trusted author
+and matches the intake. Filters only your tracker can check keep the last sync's result, without
+another search. After an error, Bruk starts nothing more from your source by itself until its next
+sync. `Ok(None)` leaves that one item waiting for a sync to return it. Starts people make by hand
+call nothing.
+
+For this call `project.fresh_access` is true. If you keep project access or trusted authors between
+calls, read them again. In other calls it is false, and absent from the JSON a standalone module
+gets, so lookups during a sync can go on sharing them.
+
 ## Filters
 
 Each intake has a list of `IssueFilterClause`s. The first eligible match wins.

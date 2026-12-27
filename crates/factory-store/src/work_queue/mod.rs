@@ -4,11 +4,13 @@
 pub(crate) mod auto_start;
 pub(crate) mod checks;
 pub(crate) mod source;
+mod start_check;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueError, WorkQueueStage, WorkQueueViewMode};
+use factory_module_api::CancelToken;
 use factory_secrets::SecretFix;
 use factory_types::{ProjectId, WorkKey, WorkKind};
 use factory_workflows::ProjectWorkflowsOverview;
@@ -39,6 +41,9 @@ pub(crate) struct Queues {
     /// A listing started before archiving cannot launch work, even if
     /// the user restores the project before the source replies.
     pub(crate) discarded_syncs: BTreeSet<SyncKey>,
+    /// The lookups going on before automatic starts, by project and issue. Each issue has its
+    /// slot already. Cancelling one leaves the issue to whoever cancelled it.
+    pub(crate) start_checks: BTreeMap<(String, WorkKey), CancelToken>,
 }
 
 /// The signal that holds [`Queues`]: what reads it draws again when it changes, and only then.
@@ -49,6 +54,7 @@ pub(crate) fn queues() -> Signal<Queues> {
 impl Queues {
     /// Reserve slots in the live project queue on the UI thread. Concurrent
     /// source callbacks observe these reservations before launching any runs.
+    /// Pass each issue to [`start_check::check_then_start`].
     fn reserve_matching_work(
         &mut self,
         core: &Core,
@@ -70,7 +76,13 @@ impl Queues {
         };
         let waiting = workflows()
             .with_untracked(|workflows| waiting_queue_items(core, settings, workflows, queue));
-        take_matching_work(queue, project, &waiting, passing_over)
+        let reserved = take_matching_work(queue, project, &waiting, passing_over);
+        for key in &reserved {
+            if let Some(item) = queue.work_item_mut(key) {
+                item.status_text = start_check::CHECKING.to_owned();
+            }
+        }
+        reserved
     }
 
     pub(crate) fn ensure_queue_mut(
@@ -502,9 +514,9 @@ fn start_queue_item_run(project_name: &str, key: &WorkKey, trigger: QueueStart) 
 }
 
 /// Moves the issues of `queue` its project starts by itself to In progress and returns them, for
-/// the caller to start their runs ([`start_queue_item_run`]): when the project starts matching
-/// work automatically (`settings`), the first queued issues whose workflow can take them
-/// (`waiting` names those that can't, with why), until as many as it runs at once are in
+/// the caller to check and start ([`start_check::check_then_start`]): when the project starts
+/// matching work automatically (`settings`), the first queued issues whose workflow can take
+/// them (`waiting` names those that can't, with why), until as many as it runs at once are in
 /// progress. `passing_over` skips the issue whose run just ended.
 pub(crate) fn take_matching_work(
     queue: &mut ProjectWorkQueue,
@@ -561,25 +573,21 @@ pub(crate) fn take_matching_work(
 }
 
 /// Starts project `project_name`'s queued issues that can start, as many as it runs at once, when
-/// a run ends or a workflow becomes available.
+/// a run ends or a workflow becomes available. Each is looked up first.
 pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<&WorkKey>) {
-    let mut started = Vec::new();
+    let mut reserved = Vec::new();
     core().with_untracked(|core| {
         project_settings().with_untracked(|settings| {
             queues().update(|queues| {
-                started = queues.reserve_matching_work(core, settings, project_name, passing_over);
-                if !started.is_empty() {
+                reserved = queues.reserve_matching_work(core, settings, project_name, passing_over);
+                if !reserved.is_empty() {
                     queues.persist_work_queue_by_name(core, project_name);
                 }
             });
         });
     });
-    if started.is_empty() {
-        return;
-    }
-    for issue in started {
-        log_action("auto_start", project_name, &issue, "slot_available");
-        start_queue_item_run(project_name, &issue, QueueStart::Automatic);
+    for issue in reserved {
+        start_check::check_then_start(project_name, &issue, passing_over);
     }
 }
 
@@ -746,9 +754,10 @@ pub fn request_changes_work_queue_review(key: &WorkKey) {
 
 /// Stops the run of an In progress work queue item and records it in Worked on.
 /// The run's end takes the working label off its issue; an item with no run going has it
-/// taken off here.
+/// taken off here. One still being checked before its start has no run or label yet.
 pub fn stop_work_queue_issue(key: &WorkKey) {
     let mut stopped = None;
+    let mut before_start = false;
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
@@ -758,6 +767,16 @@ pub fn stop_work_queue_issue(key: &WorkKey) {
                     match queue.stop_in_progress(key) {
                         Ok(()) => {
                             let issue = queue.work_reference(key);
+                            before_start = queues.cancel_start_check(&name, key);
+                            if before_start
+                                && let Some(item) = queues
+                                    .work_queues
+                                    .get_mut(&name)
+                                    .and_then(|queue| queue.work_item_mut(key))
+                            {
+                                item.run_number = None;
+                                item.status_text = "Stopped before it started".to_owned();
+                            }
                             queues.work_queue_selected_issue = Some(key.clone());
                             shell.status_message = Some(format!("Stopped run for {issue}"));
                             queues.persist_active_work_queue(core);
@@ -782,6 +801,10 @@ pub fn stop_work_queue_issue(key: &WorkKey) {
         {
             crate::demo::runs::stop(&id);
         }
+        return;
+    }
+    if before_start {
+        start_matching_work(&project_name, Some(key));
         return;
     }
     // Keep the link for label cleanup when the run ends. A subsequent start

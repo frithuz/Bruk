@@ -1048,6 +1048,12 @@ pub struct IssueProject {
     /// [`SecretsService::get_picked`](crate::services::SecretsService::get_picked).
     #[serde(default)]
     pub settings: SettingsMap,
+    /// Whether this call must read the project's access and trusted authors from the tracker
+    /// again, rather than use what an earlier call read. Bruk sets it for the
+    /// [`IssueSourceProvider::lookup_work`] before an automatic start. A source that keeps
+    /// neither between calls can ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_access: bool,
 }
 
 impl IssueProject {
@@ -1058,6 +1064,7 @@ impl IssueProject {
             root_path: root_path.into(),
             git_remote_url: None,
             settings: SettingsMap::new(),
+            fresh_access: false,
         }
     }
 
@@ -1074,6 +1081,7 @@ impl IssueProject {
 setters!(IssueProject {
     with_git_remote_url(git_remote_url): some String;
     with_settings(settings): exact SettingsMap;
+    with_fresh_access(fresh_access): exact bool;
 });
 
 /// Results for one work kind in a project.
@@ -1224,7 +1232,8 @@ pub trait IssueSourceProvider: Send + Sync {
         Err(ModuleError::unsupported("listing tracker states"))
     }
 
-    /// Reads the full item regardless of intake filters, state or completion window.
+    /// Reads the full item regardless of intake filters, state or completion window. Bruk also
+    /// calls it right before each automatic start, with [`IssueProject::fresh_access`] set.
     /// Return `Ok(None)` only for confirmed absence. Access failures, cancellation and
     /// uncertain results are errors. Since API 0.5.
     fn lookup_work(

@@ -193,6 +193,8 @@ impl ProjectArchive {
                         .filter(|key| key.project == *name)
                         .cloned(),
                 );
+                s.queues.cancel_start_checks(name);
+                s.queues.persist_work_queue_by_name(s.core, name);
                 s.core.factory.remove_project(id);
                 s.core.archived_projects.insert(id, self.project.clone());
                 s.shell.expanded_projects.remove(&id);

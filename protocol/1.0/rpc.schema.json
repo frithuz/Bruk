@@ -251,7 +251,8 @@
           "properties": {
             "id": {"type": "integer", "minimum": 0},
             "name": {"type": "string"}, "root_path": {"type": "string"},
-            "git_remote_url": {"type": ["string", "null"]}, "settings": {"type": "object"}
+            "git_remote_url": {"type": ["string", "null"]}, "settings": {"type": "object"},
+            "fresh_access": {"type": "boolean"}
           }
         },
         "filters": {
