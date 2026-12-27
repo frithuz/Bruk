@@ -237,7 +237,9 @@ outside the source's date range. It checks open work, cards outside Done and com
 enabled intake can repeat on every sync. It checks other closed work up to 20 items per source
 and kind on each sync, so a change to an old closed item, such as reopening it, can take
 several syncs to show. After you save a new choice under **What counts as done**, the next sync
-checks all closed items for that tracker and kind once.
+checks all closed items for that tracker and kind once. Later syncs try failed checks again for as
+long as any of them succeed. Items that still can't be checked then wait their turn with the other
+closed items.
 
 If a check fails, the source can't find the item or its turn hasn't come, the item stays where it
 was and that sync won't start it. A confirmed reopening sends the item back through intake,

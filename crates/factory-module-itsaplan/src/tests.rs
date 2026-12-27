@@ -3,7 +3,7 @@
 
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
@@ -3880,6 +3880,52 @@ fn lookups_never_share_access_across_servers_keys_projects_or_trust_settings() {
             assert!(issue.is_err());
         }
     }
+}
+
+#[test]
+fn a_slow_read_never_replaces_the_access_that_a_newer_one_kept() {
+    let mut f = Fixture::new();
+    // A rate-limited request meets the test here twice: when it starts to wait, and to go on.
+    let gate = Arc::new(Barrier::new(2));
+    let (pause, clock) = (gate.clone(), f.now.clone());
+    f.module = ItsAPlanModule::with_parts(
+        Arc::new(move |_: &CancelToken, _: Duration| {
+            pause.wait();
+            pause.wait();
+            false
+        }),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    );
+    f.board();
+    f.respond(PROJECT, board_answer(members_permission()));
+    f.respond(
+        &members_url(1),
+        HttpFixture::status(429).with_header("Retry-After", "1"),
+    );
+    f.respond(&details_url(12), found(12, 4, json!([])));
+    let mut without_ada: Value =
+        serde_json::from_slice(&board_answer(members_permission()).body).unwrap();
+    without_ada["assignees"].as_array_mut().unwrap().remove(0);
+    let p = project(json!({ "project": "acme.MKT", "trust_roles": ["owner"] }));
+
+    let (older, newer) = std::thread::scope(|scope| {
+        let older = scope.spawn(|| look_up(&f, &p, 12));
+        gate.wait();
+        // Ada leaves after the lookup read the project, and a whole list goes by before it ends.
+        f.advance(5);
+        f.respond(PROJECT, HttpFixture::json(&without_ada));
+        f.respond(&members_url(1), members_page(ada_and_grace(), 1, 2));
+        serve_done(&f, "", vec![]);
+        let newer = f.list(&p, &[]);
+        gate.wait();
+        (older.join().unwrap(), newer)
+    });
+    newer.unwrap();
+    assert!(older.unwrap().author_trusted, "it read the project first");
+
+    let before = f.urls().len();
+    assert!(!look_up(&f, &p, 12).unwrap().author_trusted);
+    assert_eq!(f.urls()[before..], [details_url(12)], "the list's access");
 }
 
 #[test]
