@@ -620,7 +620,6 @@ fn apply_listings<'a>(
                 let queue = queue();
                 apply_project_settings_to_queue(settings, queue);
                 for (kind, list, closed) in lists {
-                    queue.finish_closed_checks(source_id, kind, &closed);
                     let diff = queue.apply_intake_listing_with_runs(
                         source_id,
                         kind,
@@ -628,6 +627,7 @@ fn apply_listings<'a>(
                         &list,
                         busy,
                     );
+                    queue.finish_closed_checks(source_id, kind, &closed);
                     settings
                         .sources
                         .settings_mut(source_id)?
@@ -1939,7 +1939,7 @@ mod tests {
     }
 
     #[test]
-    fn a_done_choice_saved_while_a_sync_checks_an_earlier_one_reaches_everything() {
+    fn a_done_choice_saved_while_a_sync_checks_an_earlier_one_gets_a_check_of_everything() {
         use factory_module_api::issues::TrackerState;
         let runtime = Runtime::default();
         let _entered = runtime.enter();
@@ -1955,7 +1955,11 @@ mod tests {
             history.choose_done(first);
             history.unreadable = (1..=10).collect();
             let none = || Ok(IssueList::new("web", vec![]));
-            let (lookups, _) = history.sync_during(none(), |history| history.choose_done(second));
+            let (lookups, _) = history.sync_during(none(), |history| {
+                history.choose_done(second);
+                // Someone reopens an issue the sync has read already.
+                history.tracker.insert(60, open_issue(60));
+            });
             assert_eq!(lookups, down(60, 1));
             // What the sync read is judged by the second choice. The rest keeps its card for now.
             assert_eq!(
@@ -1963,11 +1967,26 @@ mod tests {
                 sorted([kept.clone(), down(10, 1)].concat())
             );
 
-            history.unreadable.clear();
-            let (lookups, _) = history.sync_page(none());
-            assert_eq!(lookups, [down(60, 41), down(10, 1)].concat());
-            let kept = if kept.is_empty() { kept } else { down(60, 1) };
-            assert_eq!(history.cards(), sorted(kept));
+            // The second choice's own check covers everything, and is tried again in full when
+            // nothing answers, whatever the first one's sync read or failed to read.
+            history.unreadable = (1..=60).collect();
+            for _ in 0..2 {
+                history.relaunch();
+                assert_eq!(history.sync_page(none()).0, down(60, 1));
+                history.unreadable.clear();
+            }
+            let cards = if kept.is_empty() {
+                vec![60]
+            } else {
+                down(60, 1)
+            };
+            assert_eq!(history.cards(), sorted(cards));
+            let reopened = history.queue.work_item(&history.key(60)).unwrap();
+            assert_eq!(
+                reopened.stage,
+                factory_github::WorkQueueStage::ReadyForAgents
+            );
+            assert_eq!(history.sync(&[], true).0.len(), 20 + 1, "#60 and a turn");
         }
     }
 

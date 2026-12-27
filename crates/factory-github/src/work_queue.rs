@@ -349,12 +349,7 @@ impl MergeHistory {
         if state.id != "merged" {
             return matches!(state.id.as_str(), "open" | "closed");
         }
-        let Some(at) = issue
-            .completed_at
-            .as_deref()
-            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
-            .filter(|at| at.timestamp() > 0)
-        else {
+        let Some(at) = merged_at(issue) else {
             return false;
         };
         // Take the repository from the PR itself when possible. A project's last
@@ -377,9 +372,20 @@ impl MergeHistory {
             .entry(repository.to_ascii_lowercase())
             .or_default()
             .entry(issue.number)
-            .or_insert(at.timestamp());
+            .or_insert(at);
         true
     }
+}
+
+/// When the tracker says it merged the pull request, in Unix seconds.
+fn merged_at(issue: &Issue) -> Option<i64> {
+    issue
+        .tracker_state
+        .as_ref()
+        .filter(|state| state.id == "merged")?;
+    let date = issue.completed_at.as_deref()?;
+    let at = chrono::DateTime::parse_from_rfc3339(date).ok()?;
+    Some(at.timestamp()).filter(|at| *at > 0)
 }
 
 /// How far the checks of one source and kind's older closed work have come.
@@ -394,6 +400,8 @@ struct ClosedChecks {
     due: BTreeSet<u32>,
     /// Whether a sync has tried `due` since that choice was saved.
     tried: bool,
+    /// How many choices were saved. A sync that began before the latest settles nothing for it.
+    choice: u64,
 }
 
 /// How much older closed work a sync looks up per source and kind.
@@ -446,8 +454,12 @@ pub struct ClosedTurns {
     numbers: Vec<u32>,
     /// Looked up without taking a turn, for a new choice of what counts as done.
     due: BTreeSet<u32>,
+    /// The choice `due` is for.
+    choice: u64,
     taken: usize,
     last: Option<u32>,
+    /// Whether some of it has to wait for a later sync.
+    waiting: bool,
     /// The lookups that failed.
     failed: BTreeSet<u32>,
 }
@@ -464,6 +476,7 @@ impl ClosedTurns {
             return true;
         }
         if self.taken == CLOSED_LOOKUPS_PER_SYNC {
+            self.waiting = true;
             return false;
         }
         self.taken += 1;
@@ -1476,12 +1489,13 @@ impl ProjectWorkQueue {
         issue: &Issue,
         matches: &ProviderMatches,
     ) -> Option<Assignment> {
-        let id = self.winner(key, issue, matches, self.closed_work.get(key))?;
+        let closed = self.closed_work.get(key);
+        let id = Self::winner(&self.intakes, key, issue, matches, closed)?;
         self.intakes.get(id).map(Assignment::from_intake)
     }
 
     fn winner(
-        &self,
+        intakes: &ProjectIntakes,
         key: &WorkKey,
         issue: &Issue,
         matches: &ProviderMatches,
@@ -1490,7 +1504,7 @@ impl ProjectWorkQueue {
         if key.kind != issue.work_kind() {
             return None;
         }
-        let route = self.intakes.route_with(
+        let route = intakes.route_with(
             &key.source_id,
             issue,
             |row| Self::intake_eligible(closed, row),
@@ -1588,17 +1602,22 @@ impl ProjectWorkQueue {
             *complete = false;
         }
         self.verified_work.retain(|key| &key.source_id != source);
-        let intakes: Vec<_> = self.intakes.iter().collect();
-        let (always, older_closed) = self.split_tracked(source, &intakes);
+        let (always, older_closed) = self.split_tracked(source, &self.intakes);
         let mut closed: BTreeMap<WorkKind, ClosedTurns> = BTreeMap::new();
-        // Highest numbers first.
-        for key in older_closed.iter().rev() {
-            closed.entry(key.kind).or_default().numbers.push(key.number);
-        }
         for (kind, checks) in self.closed_checks.get(source).into_iter().flatten() {
             let turns = closed.entry(*kind).or_default();
             turns.due.clone_from(&checks.due);
-            if let Some(last) = checks.last {
+            turns.choice = checks.choice;
+        }
+        // Highest numbers first.
+        for key in older_closed.iter().rev() {
+            let turns = closed.entry(key.kind).or_default();
+            if turns.due.contains(&key.number) || !self.merged_for_good(key) {
+                turns.numbers.push(key.number);
+            }
+        }
+        for (kind, checks) in self.closed_checks.get(source).into_iter().flatten() {
+            if let (Some(turns), Some(last)) = (closed.get_mut(kind), checks.last) {
                 let next = turns.numbers.partition_point(|number| *number >= last);
                 turns.numbers.rotate_left(next);
             }
@@ -1606,23 +1625,45 @@ impl ProjectWorkQueue {
         KnownWork { always, closed }
     }
 
-    /// Note what a sync whose list succeeded looked up, so the next one goes on from there.
+    /// Whether `key` is a merged pull request already shown the way the current choice of what
+    /// counts as done has it. A merge is final, so looking it up again would change nothing.
+    fn merged_for_good(&self, key: &WorkKey) -> bool {
+        let done = |closed: Option<&ClosedWork>| matches!(closed, Some(ClosedWork::Done { .. }));
+        self.snapshot(key).is_some_and(|issue| {
+            let now_ms = factory_types::current_unix_millis();
+            let now = self.disposition(key, issue, &self.tracker_name, now_ms);
+            merged_at(issue).is_some() && done(self.closed_work.get(key)) == done(now.as_ref())
+        })
+    }
+
+    /// Note what a sync whose list succeeded looked up, so the next one goes on from there. Call
+    /// it once the list is applied: while closed pull requests wait their turn, one of them may
+    /// have been reopened and merged unseen, so the source's merge history isn't complete.
     pub fn finish_closed_checks(
         &mut self,
         source: &ProjectSourceId,
         kind: WorkKind,
         turns: &ClosedTurns,
     ) {
+        if kind == WorkKind::PullRequest
+            && turns.waiting
+            && let Some(complete) = self.merges.sources.get_mut(source)
+        {
+            *complete = false;
+        }
         let checks = self.closed_checks_mut(source, kind);
         checks.last = turns.last.or(checks.last);
+        // A choice saved while this sync ran still gets a check of everything.
+        if turns.choice != checks.choice {
+            return;
+        }
         // An item deleted from the tracker never answers. Once trying again gets no answer at
         // all, what's left waits its turn like the rest.
         let give_up = checks.tried && turns.due.is_subset(&turns.failed);
-        // What a choice saved while this sync ran added is still due.
-        checks.due.retain(|number| {
-            !turns.due.contains(number) || (!give_up && turns.failed.contains(number))
-        });
-        checks.tried |= !turns.due.is_empty();
+        checks
+            .due
+            .retain(|number| !give_up && turns.failed.contains(number));
+        checks.tried = !checks.due.is_empty();
     }
 
     /// Look up all the source's closed work of this kind on its next sync, so a new choice of
@@ -1638,6 +1679,7 @@ impl ProjectWorkQueue {
         let checks = self.closed_checks_mut(source, kind);
         checks.due = due;
         checks.tried = false;
+        checks.choice += 1;
     }
 
     fn closed_checks_mut(&mut self, source: &ProjectSourceId, kind: WorkKind) -> &mut ClosedChecks {
@@ -1655,7 +1697,7 @@ impl ProjectWorkQueue {
     fn split_tracked(
         &self,
         source: &ProjectSourceId,
-        intakes: &[&ProjectIntake],
+        intakes: &ProjectIntakes,
     ) -> (BTreeSet<WorkKey>, BTreeSet<WorkKey>) {
         let outside_done: BTreeSet<_> = self
             .items
@@ -1758,36 +1800,33 @@ impl ProjectWorkQueue {
     }
 
     /// Read the draft and its possible predecessors from a settings snapshot
-    /// with the unsaved intake already added or edited in place. Closed work
-    /// that no intake would take counts as last seen, without a lookup.
+    /// with the unsaved intake already added or edited in place. The draft
+    /// counts as turned on, even when it's saved turned off. Closed work that
+    /// no intake would take counts as last seen, without a lookup.
     pub fn preview_intake(
         &self,
         id: IntakeId,
         mut fetch: impl FnMut(&[IssueFilterClause]) -> Result<IssueList, String>,
         mut lookup: impl FnMut(WorkTarget) -> Result<Option<Issue>, String>,
     ) -> Result<IntakePreview, String> {
-        let draft = self
-            .intakes
+        let mut intakes = self.intakes.clone();
+        intakes
+            .edit(id, |row| row.enabled = true)
+            .map_err(|err| err.to_string())?;
+        let draft = intakes
             .get(id)
             .ok_or_else(|| format!("Unknown intake '{id}'"))?;
         let scope = ListingScope {
             source_id: &draft.source_id,
             kind: draft.kind,
         };
-        let rows: Vec<_> = self
-            .intakes
+        let rows: Vec<_> = intakes
             .iter()
             .take_while(|row| row.id != id)
             .filter(|row| row.enabled && row.source_id == draft.source_id && row.kind == draft.kind)
             .chain([draft])
             .cloned()
             .collect();
-        // The draft counts as enabled even when it's saved turned off.
-        let enabled_draft = ProjectIntake {
-            enabled: true,
-            ..draft.clone()
-        };
-        let intakes: Vec<_> = self.intakes.iter().chain([&enabled_draft]).collect();
         let (always, older_closed) = self.split_tracked(scope.source_id, &intakes);
         let known = always
             .union(&older_closed)
@@ -1845,7 +1884,8 @@ impl ProjectWorkQueue {
             let key = scope.key(issue.number);
             let closed = self.disposition(&key, issue, &self.tracker_name, observed_ms);
             if self.author_failure(&key, issue).is_none()
-                && self.winner(&key, issue, &listing.matches, closed.as_ref()) == Some(id)
+                && Self::winner(&intakes, &key, issue, &listing.matches, closed.as_ref())
+                    == Some(id)
             {
                 preview.eligible += 1;
                 if preview.examples.len() < 3 {
@@ -4740,6 +4780,78 @@ mod tests {
         );
         missing.url.clear();
         assert!(!MergeHistory::default().observe(&missing, ""));
+    }
+
+    #[test]
+    fn merge_history_is_partial_while_a_closed_pull_waits_its_turn() {
+        use factory_module_api::issues::{PullRequest, TrackerState};
+        let mut queue = completing_queue();
+        let source = ProjectSourceId::new("team:repo");
+        let kind = WorkKind::PullRequest;
+        let pull = |n: u32, state: &str| {
+            let url = format!("https://github.com/Acme/App/pull/{n}");
+            completed(Issue::new(n, "Review", url))
+                .with_pull_request(PullRequest::new("fix", "main", "abc", false, "ref"))
+                .with_tracker_state(TrackerState::new(state, state, true))
+        };
+        // Every pull request as the tracker has it now.
+        let mut tracker: BTreeMap<u32, Issue> = (1..=21)
+            .map(|n| (n, pull(n, "closed")))
+            .chain((22..=60).map(|n| (n, pull(n, "merged"))))
+            .collect();
+        let all = snapshot(tracker.values().cloned().collect(), true);
+        queue.apply_issue_list(&source, kind, "GitHub", &all);
+        assert!(queue.merge_history().complete());
+
+        // One sync whose list leaves out all of them: what it looked up, whether the history is
+        // complete and whether it has #1.
+        let sync = |queue: &mut ProjectWorkQueue, tracker: &BTreeMap<u32, Issue>| {
+            let mut turns = queue.begin_source_sync(&source).closed(kind);
+            let mut numbers = turns.numbers().to_vec();
+            numbers.retain(|number| turns.take(*number));
+            let found = numbers.iter().map(|n| tracker[n].clone()).collect();
+            queue.apply_issue_list(&source, kind, "GitHub", &snapshot(found, true));
+            queue.finish_closed_checks(&source, kind, &turns);
+            let history = queue.merge_history();
+            let has_first = history.confirmed["acme/app"].contains_key(&1);
+            (numbers, history.complete(), has_first)
+        };
+        let down = |from: u32, to: u32| (to..=from).rev().collect::<Vec<_>>();
+
+        // #1 is reopened and merged unseen, and waits its turn.
+        tracker.insert(1, pull(1, "merged"));
+        assert_eq!(sync(&mut queue, &tracker), (down(21, 2), false, false));
+        assert_eq!(
+            sync(&mut queue, &tracker),
+            ([down(1, 1), down(21, 3)].concat(), false, true)
+        );
+        // A merge is final, so merged ones take no turns and none of the rest has to wait.
+        assert_eq!(
+            sync(&mut queue, &tracker),
+            ([down(2, 2), down(21, 3)].concat(), true, true)
+        );
+
+        // A new choice of what counts as done still reaches all of them. One it couldn't read
+        // is shown by the old choice, so it goes on taking turns.
+        queue
+            .source_rules
+            .entry(source.clone())
+            .or_default()
+            .completion_states
+            .insert(kind, BTreeSet::from(["closed".into()]));
+        queue.check_all_closed_work(&source, kind);
+        let mut turns = queue.begin_source_sync(&source).closed(kind);
+        assert_eq!(turns.numbers().len(), 60);
+        assert!(turns.numbers().to_vec().into_iter().all(|n| turns.take(n)));
+        for _ in 0..2 {
+            let mut turns = queue.begin_source_sync(&source).closed(kind);
+            for number in turns.numbers().to_vec() {
+                turns.fail(number);
+            }
+            queue.finish_closed_checks(&source, kind, &turns);
+        }
+        let turns = queue.begin_source_sync(&source).closed(kind);
+        assert_eq!(turns.numbers().len(), 60);
     }
 
     #[test]
