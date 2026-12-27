@@ -4009,6 +4009,75 @@ fn a_refused_issue_request_makes_the_next_lookup_read_the_project_again() {
             "after a list's {status}"
         );
     }
+
+    // So is a filter for the key's own user, when It's a Plan no longer knows the key.
+    f.respond(ME, signed_out());
+    f.list(&p, &[clause("assignee", "@me")]).unwrap_err();
+    assert_eq!(requests(), [PROJECT.to_owned(), details_url(12)]);
+}
+
+#[test]
+fn a_refused_change_makes_the_next_lookup_read_the_project_again() {
+    let f = Fixture::new();
+    let p = f.board();
+    f.respond(&details_url(12), found(12, 2, json!([10, 11])));
+    let requests = || {
+        let before = f.urls().len();
+        look_up(&f, &p, 12).unwrap();
+        f.urls()[before..].to_vec()
+    };
+    let (source, cancel) = (f.source(), CancelToken::new());
+    let target = || WorkTarget::issue(12);
+    let comment = || source.comment_on_issue(&f.ctx(), &p, target(), "Done", &cancel);
+    let ready = strings(&["agent-ready"]);
+    let label = || source.update_labels(&f.ctx(), &p, target(), &[], &ready, &cancel);
+    let status = || source.set_status(&f.ctx(), &p, target(), "closed", &cancel);
+    let comments = format!("{ISSUE_12}/comments");
+    type Change<'a> = &'a dyn Fn() -> Result<(), ModuleError>;
+    let changes = [
+        (HttpMethod::Post, comments.as_str(), &comment as Change),
+        (HttpMethod::Patch, ISSUE_12, &label),
+        (HttpMethod::Patch, ISSUE_12, &status),
+    ];
+    f.list(&p, &[]).unwrap();
+    for (method, url, change) in changes {
+        for (answer, dropped) in [(200, false), (500, false), (401, true), (403, true)] {
+            f.host
+                .http()
+                .respond_to(method, url, HttpFixture::status(answer));
+            assert_eq!(change().is_ok(), answer == 200);
+            let expected = if dropped {
+                vec![PROJECT.to_owned(), details_url(12)]
+            } else {
+                vec![details_url(12)]
+            };
+            assert_eq!(requests(), expected, "{method} {url} gave a {answer}");
+        }
+    }
+}
+
+#[test]
+fn a_key_never_uses_the_details_another_one_read() {
+    let f = Fixture::new();
+    let p = f.board();
+    let other = project(json!({ "project": "acme.MKT", "api_key": "project-key" }));
+    f.serve(&open_url(2), vec![listed(1, 2, &at(1))]);
+    f.serve_details([1]);
+    let details = |p: &IssueProject| {
+        let before = f.urls().len();
+        assert_eq!(numbers(&f.list(p, &[]).unwrap()), [1]);
+        f.details_read(before)
+    };
+    for p in [&p, &other] {
+        assert_eq!(details(p), [details_url(1)]);
+    }
+    for p in [&p, &other] {
+        assert!(details(p).is_empty(), "each goes on with its own");
+    }
+    f.host
+        .secrets()
+        .insert_picked("project-key", "iap-project-replaced-000");
+    assert_eq!(details(&other), [details_url(1)]);
 }
 
 /// The project the issue measured: 72 listed issues, older closed ones of which each sync looks

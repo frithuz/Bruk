@@ -1,7 +1,7 @@
 //! It's a Plan's REST API, at `<server>/api`, reached only through the host's HTTP service and
 //! only on the server that's set.
 
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use factory_module_api::{
     CancelToken, ModuleContext, ModuleError,
@@ -305,6 +305,8 @@ pub(crate) struct Client<'a> {
     pause: &'a Pause,
     /// The project the calls are for, for messages and log lines.
     project: Option<&'a str>,
+    /// Whether It's a Plan refused the key on any call.
+    refused: Cell<bool>,
 }
 
 impl<'a> Client<'a> {
@@ -320,6 +322,7 @@ impl<'a> Client<'a> {
             key,
             pause,
             project: None,
+            refused: Cell::new(false),
         }
     }
 
@@ -331,6 +334,11 @@ impl<'a> Client<'a> {
 
     pub(crate) fn server(&self) -> &Server {
         self.server
+    }
+
+    /// Whether It's a Plan refused the key on any call so far, as [`ApiError::is_refused`] tells.
+    pub(crate) fn was_refused(&self) -> bool {
+        self.refused.get()
     }
 
     /// The error for an answer that isn't It's a Plan's.
@@ -376,6 +384,9 @@ impl<'a> Client<'a> {
             }
             if !response.is_success() {
                 let err = self.status_error(route, &response);
+                if err.is_refused() {
+                    self.refused.set(true);
+                }
                 self.log(
                     LogLevel::Warn,
                     &format!(
