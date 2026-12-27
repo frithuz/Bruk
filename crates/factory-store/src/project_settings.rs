@@ -336,7 +336,7 @@ impl Workflows {
 }
 
 /// Save the choice without reclassifying previously synced work. The next sync
-/// checks all of it once.
+/// checks all of it once, even after a relaunch.
 pub fn save_project_completion_states(
     source_id: &ProjectSourceId,
     kind: factory_types::WorkKind,

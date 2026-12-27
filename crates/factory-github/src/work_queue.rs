@@ -383,11 +383,14 @@ impl MergeHistory {
 }
 
 /// How far the checks of one source and kind's older closed work have come.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct ClosedChecks {
     /// The number looked up last. The next sync goes on below it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     last: Option<u32>,
     /// What a new choice of what counts as done has yet to reach, looked up on every sync.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     due: BTreeSet<u32>,
     /// Whether a sync has tried `due` since that choice was saved.
     tried: bool,
@@ -505,10 +508,11 @@ pub struct ProjectWorkQueue {
     /// visible during a sync or lookup failure, but cannot start automatically.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     verified_work: BTreeSet<WorkKey>,
-    /// How far each source and kind's checks of older closed work have come. Kept in memory
-    /// only: they may start over after a relaunch.
-    #[serde(skip)]
-    closed_checks: BTreeMap<(ProjectSourceId, WorkKind), ClosedChecks>,
+    /// How far each source and kind's checks of older closed work have come. Saved with the
+    /// queue, so short sessions still reach all of it and a new choice of what counts as done
+    /// isn't forgotten when Bruk quits before the next sync.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    closed_checks: BTreeMap<ProjectSourceId, BTreeMap<WorkKind, ClosedChecks>>,
     #[serde(default)]
     unmatched_details: BTreeMap<WorkKey, (String, String)>,
     #[serde(default)]
@@ -1591,11 +1595,7 @@ impl ProjectWorkQueue {
         for key in older_closed.iter().rev() {
             closed.entry(key.kind).or_default().numbers.push(key.number);
         }
-        for ((_, kind), checks) in self
-            .closed_checks
-            .iter()
-            .filter(|((checked, _), _)| checked == source)
-        {
+        for (kind, checks) in self.closed_checks.get(source).into_iter().flatten() {
             let turns = closed.entry(*kind).or_default();
             turns.due.clone_from(&checks.due);
             if let Some(last) = checks.last {
@@ -1613,10 +1613,7 @@ impl ProjectWorkQueue {
         kind: WorkKind,
         turns: &ClosedTurns,
     ) {
-        let checks = self
-            .closed_checks
-            .entry((source.clone(), kind))
-            .or_default();
+        let checks = self.closed_checks_mut(source, kind);
         checks.last = turns.last.or(checks.last);
         // An item deleted from the tracker never answers. Once trying again gets no answer at
         // all, what's left waits its turn like the rest.
@@ -1638,12 +1635,17 @@ impl ProjectWorkQueue {
             .filter(|key| key.kind == kind)
             .map(|key| key.number)
             .collect();
-        let checks = self
-            .closed_checks
-            .entry((source.clone(), kind))
-            .or_default();
+        let checks = self.closed_checks_mut(source, kind);
         checks.due = due;
         checks.tried = false;
+    }
+
+    fn closed_checks_mut(&mut self, source: &ProjectSourceId, kind: WorkKind) -> &mut ClosedChecks {
+        self.closed_checks
+            .entry(source.clone())
+            .or_default()
+            .entry(kind)
+            .or_default()
     }
 
     /// The source's known work: first what needs a fresh answer each time, then the older closed

@@ -1576,6 +1576,15 @@ mod tests {
         }
 
         fn sync_page(&mut self, page: Result<IssueList, String>) -> (Vec<u32>, SyncOutcome) {
+            self.sync_during(page, |_| ())
+        }
+
+        /// One sync, with `meanwhile` happening after its lookups and before they're applied.
+        fn sync_during(
+            &mut self,
+            page: Result<IssueList, String>,
+            meanwhile: impl FnOnce(&mut Self),
+        ) -> (Vec<u32>, SyncOutcome) {
             let known = self.queue.begin_source_sync(&self.repo);
             let listing = Listing::for_source(&self.settings.intakes, &self.repo)
                 .into_iter()
@@ -1594,6 +1603,7 @@ mod tests {
                     Ok(self.tracker.get(&target.number).cloned())
                 },
             );
+            meanwhile(self);
             let outcome = apply_listings(
                 Ok(vec![(listing, result)]),
                 &mut self.settings,
@@ -1604,6 +1614,48 @@ mod tests {
             )
             .unwrap();
             (lookups, outcome)
+        }
+
+        /// Only issues in `state` count as done from now on.
+        fn choose_done(&mut self, state: &str) {
+            self.settings
+                .sources
+                .settings_mut(&self.repo)
+                .unwrap()
+                .set_completion_states(
+                    WorkKind::Issue,
+                    BTreeMap::from([(state.to_owned(), state.to_owned())]),
+                )
+                .unwrap();
+            self.queue
+                .check_all_closed_work(&self.repo, WorkKind::Issue);
+        }
+
+        /// The numbers of the cards on the queue.
+        fn cards(&self) -> Vec<u32> {
+            sorted(
+                self.queue
+                    .items
+                    .iter()
+                    .map(|item| item.work_key.number)
+                    .collect(),
+            )
+        }
+
+        /// Bruk quits and starts again: the settings and queue go through the database.
+        fn relaunch(&mut self) {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("factory.db");
+            let db = ProjectDatabase::open(&path).unwrap();
+            let project = db
+                .register_project("web", temp.path().join("web"), "main", "")
+                .unwrap();
+            db.save_project_settings_and_queue(project.id, &self.settings, &self.queue)
+                .unwrap();
+            drop(db);
+            let mut state = state_for(&path);
+            self.settings = state.settings.project_settings.remove("web").unwrap();
+            self.queue = state.queues.work_queues.remove("web").unwrap();
         }
     }
 
@@ -1641,6 +1693,17 @@ mod tests {
             let (lookups, _) = history.sync(&[], sync % 2 == 0);
             let top = 500 - 20 * (sync % 25);
             assert_eq!(lookups, down(top, top - 19), "sync {}", sync + 1);
+        }
+    }
+
+    #[test]
+    fn older_closed_work_is_all_reached_however_often_bruk_is_relaunched() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut history = ClosedHistory::new(all_issues, (1..=60).map(closed_issue));
+        for (from, to) in [(60, 41), (40, 21), (20, 1), (60, 41)] {
+            history.relaunch();
+            assert_eq!(history.sync(&[], true).0, down(from, to));
         }
     }
 
@@ -1852,18 +1915,7 @@ mod tests {
         let _entered = runtime.enter();
         let mut history = ClosedHistory::new(all_issues, (1..=60).map(closed_issue));
         // Closed no longer counts as done, so each card goes once its issue is read.
-        let repo = history.repo.clone();
-        history
-            .settings
-            .sources
-            .settings_mut(&repo)
-            .unwrap()
-            .set_completion_states(
-                WorkKind::Issue,
-                BTreeMap::from([("released".into(), "Released".into())]),
-            )
-            .unwrap();
-        history.queue.check_all_closed_work(&repo, WorkKind::Issue);
+        history.choose_done("released");
 
         let only_seven = || BTreeSet::from([7]);
         for (unreadable, expected, cards) in [
@@ -1877,11 +1929,45 @@ mod tests {
             (only_seven(), down(20, 1), vec![7]),
             (only_seven(), down(60, 41), vec![7]),
         ] {
+            // What's left to check outlasts a relaunch, before the first try and between tries.
+            history.relaunch();
             history.unreadable = unreadable;
             let (lookups, _) = history.sync_page(Ok(IssueList::new("web", vec![])));
             assert_eq!(lookups, expected);
-            let left = history.queue.items.iter().map(|item| item.work_key.number);
-            assert_eq!(sorted(left.collect()), sorted(cards));
+            assert_eq!(history.cards(), sorted(cards));
+        }
+    }
+
+    #[test]
+    fn a_done_choice_saved_while_a_sync_checks_an_earlier_one_reaches_everything() {
+        use factory_module_api::issues::TrackerState;
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let closed = |number| {
+            closed_issue(number).with_tracker_state(TrackerState::new("closed", "Closed", true))
+        };
+        // Closed counts as done by the first choice and not by the second, or the other way round.
+        for (first, second, kept) in [
+            ("closed", "released", vec![]),
+            ("released", "closed", down(60, 11)),
+        ] {
+            let mut history = ClosedHistory::new(all_issues, (1..=60).map(closed));
+            history.choose_done(first);
+            history.unreadable = (1..=10).collect();
+            let none = || Ok(IssueList::new("web", vec![]));
+            let (lookups, _) = history.sync_during(none(), |history| history.choose_done(second));
+            assert_eq!(lookups, down(60, 1));
+            // What the sync read is judged by the second choice. The rest keeps its card for now.
+            assert_eq!(
+                history.cards(),
+                sorted([kept.clone(), down(10, 1)].concat())
+            );
+
+            history.unreadable.clear();
+            let (lookups, _) = history.sync_page(none());
+            assert_eq!(lookups, [down(60, 41), down(10, 1)].concat());
+            let kept = if kept.is_empty() { kept } else { down(60, 1) };
+            assert_eq!(history.cards(), sorted(kept));
         }
     }
 
@@ -2009,6 +2095,9 @@ mod tests {
             WorkKind::Issue,
             BTreeMap::from([("released".into(), "Released".into())]),
         ));
+        // Saving the choice also saves what it has yet to reach and where the other kind's checks
+        // are, for when Bruk quits before the next sync.
+        update_app_state(|state| state.set(state_for(&path)));
         assert_eq!(sync(false), [Vec::<u32>::new(), Vec::new()]);
         assert_eq!(done_cards(WorkKind::Issue), 60);
         let [issues, pulls] = sync(true);
