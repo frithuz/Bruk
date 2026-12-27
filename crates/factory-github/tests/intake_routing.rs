@@ -737,3 +737,61 @@ fn preview_counts_closed_work_no_intake_accepts_from_snapshots_without_lookups()
         );
     }
 }
+
+#[test]
+fn preview_looks_up_closed_work_that_a_new_done_choice_opens_or_repeats() {
+    use factory_module_api::issues::{Issue, IssueList, TrackerState};
+    use factory_types::{ProjectSourceId, WorkKind};
+
+    let source = ProjectSourceId::new("repo");
+    let kind = WorkKind::Issue;
+    let issue = |n, state: &str| {
+        Issue::new(n, "Bug", "")
+            .with_author_trusted(true)
+            .with_tracker_state(TrackerState::new(state, state, state == "closed"))
+    };
+    let choose = |queue: &mut ProjectWorkQueue, state: &str| {
+        let rules = queue.source_rules.entry(source.clone()).or_default();
+        rules
+            .completion_states
+            .insert(kind, [state.to_owned()].into());
+    };
+    // #1 and #2 are in review and #3 is closed. Then the choice changes, and the tracker closes #1.
+    let preview = |before, after, accepts_done| {
+        let mut queue = ProjectWorkQueue::empty("project");
+        let mut draft = ProjectIntake::new("Draft", source.clone(), kind);
+        draft.accept_done = accepts_done;
+        draft.include_already_completed = accepts_done;
+        let id = draft.id;
+        queue
+            .intakes
+            .add(ProjectIntake::new("Saved", source.clone(), kind))
+            .unwrap();
+        choose(&mut queue, before);
+        let issues = vec![issue(1, "review"), issue(2, "review"), issue(3, "closed")];
+        queue.apply_issue_list(&source, kind, "Tracker", &IssueList::new("repo", issues));
+        queue.intakes = ProjectIntakes::try_from(vec![draft]).unwrap();
+        choose(&mut queue, after);
+        let mut calls = Vec::new();
+        let preview = queue
+            .preview_intake(
+                id,
+                |_| Ok(IssueList::new("repo", vec![])),
+                |target| {
+                    calls.push(target.number);
+                    let state = if target.number == 2 {
+                        "review"
+                    } else {
+                        "closed"
+                    };
+                    Ok(Some(issue(target.number, state)))
+                },
+            )
+            .unwrap();
+        (calls, preview.matching, preview.eligible)
+    };
+    // In Review stops counting as done, so #1 and #2 look open until they're read again.
+    assert_eq!(preview("review", "closed", false), (vec![1, 2], 3, 1));
+    // Closed starts to count as done, so an intake that repeats completions could take #3.
+    assert_eq!(preview("review", "closed", true), (vec![1, 2, 3], 3, 3));
+}

@@ -298,14 +298,20 @@ impl ItsAPlanIssues {
         let now = (self.clock)();
         let mut accesses = self.accesses();
         accesses.retain(|_, kept| kept.is_fresh(now));
-        accesses.insert(
-            opened.access_key.clone(),
-            KeptAccess {
-                read_at: opened.read_at,
-                access: opened.access.clone(),
-                trusted: trusted.clone(),
-            },
-        );
+        // A read that began after this one can have ended before it.
+        let newer = accesses
+            .get(&opened.access_key)
+            .is_some_and(|kept| kept.read_at > opened.read_at);
+        if !newer {
+            accesses.insert(
+                opened.access_key.clone(),
+                KeptAccess {
+                    read_at: opened.read_at,
+                    access: opened.access.clone(),
+                    trusted: trusted.clone(),
+                },
+            );
+        }
         Ok(trusted)
     }
 

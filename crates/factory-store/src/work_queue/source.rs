@@ -548,6 +548,7 @@ impl Listing {
                 match lookup(target) {
                     Ok(item) => item,
                     Err(error) => {
+                        closed.fail(number);
                         errors.push(format!(
                             "Could not verify {} #{number} — {error}",
                             self.kind.as_str()
@@ -1524,6 +1525,8 @@ mod tests {
         repo: ProjectSourceId,
         /// Every issue as the tracker has it now, listed or not.
         tracker: BTreeMap<u32, Issue>,
+        /// The issues whose lookups fail.
+        unreadable: BTreeSet<u32>,
     }
 
     impl ClosedHistory {
@@ -1545,6 +1548,7 @@ mod tests {
                     .into_iter()
                     .map(|issue| (issue.number, issue))
                     .collect(),
+                unreadable: BTreeSet::new(),
             };
             history.list_everything();
             history
@@ -1584,6 +1588,9 @@ mod tests {
                 |target| {
                     assert_eq!(target.kind, WorkKind::Issue);
                     lookups.push(target.number);
+                    if self.unreadable.contains(&target.number) {
+                        return Err("not found".into());
+                    }
                     Ok(self.tracker.get(&target.number).cloned())
                 },
             );
@@ -1837,6 +1844,68 @@ mod tests {
         let (lookups, diff) = history.sync(&[], true);
         assert_eq!(sorted(lookups), Vec::from_iter(1..=30));
         assert_eq!(diff.newly_queued.len(), 30);
+    }
+
+    #[test]
+    fn a_saved_done_choice_tries_failed_lookups_again_while_any_are_answered() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut history = ClosedHistory::new(all_issues, (1..=60).map(closed_issue));
+        // Closed no longer counts as done, so each card goes once its issue is read.
+        let repo = history.repo.clone();
+        history
+            .settings
+            .sources
+            .settings_mut(&repo)
+            .unwrap()
+            .set_completion_states(
+                WorkKind::Issue,
+                BTreeMap::from([("released".into(), "Released".into())]),
+            )
+            .unwrap();
+        history.queue.check_all_closed_work(&repo, WorkKind::Issue);
+
+        let only_seven = || BTreeSet::from([7]);
+        for (unreadable, expected, cards) in [
+            // None of the first try is answered, so all of it is tried again.
+            (BTreeSet::from_iter(1..=60), down(60, 1), down(60, 1)),
+            (BTreeSet::from_iter(1..=30), down(60, 1), down(30, 1)),
+            // What's tried again comes on top of the twenty.
+            (only_seven(), [down(60, 41), down(30, 1)].concat(), vec![7]),
+            // #7 is gone from the tracker. A try that's answered for nothing is the last.
+            (only_seven(), [down(40, 21), vec![7]].concat(), vec![7]),
+            (only_seven(), down(20, 1), vec![7]),
+            (only_seven(), down(60, 41), vec![7]),
+        ] {
+            history.unreadable = unreadable;
+            let (lookups, _) = history.sync_page(Ok(IssueList::new("web", vec![])));
+            assert_eq!(lookups, expected);
+            let left = history.queue.items.iter().map(|item| item.work_key.number);
+            assert_eq!(sorted(left.collect()), sorted(cards));
+        }
+    }
+
+    #[test]
+    fn a_done_choice_saved_during_a_sync_still_gets_its_own_check_of_everything() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let mut history = ClosedHistory::new(all_issues, (1..=60).map(closed_issue));
+        let repo = history.repo.clone();
+        let mut turns = history
+            .queue
+            .begin_source_sync(&repo)
+            .closed(WorkKind::Issue);
+        for number in down(60, 41) {
+            assert!(turns.take(number));
+        }
+        assert!(!turns.take(40));
+        history.queue.check_all_closed_work(&repo, WorkKind::Issue);
+        history
+            .queue
+            .finish_closed_checks(&repo, WorkKind::Issue, &turns);
+
+        assert_eq!(sorted(history.sync(&[], true).0), Vec::from_iter(1..=60));
+        assert_eq!(history.sync(&[], true).0, down(40, 21));
     }
 
     #[test]

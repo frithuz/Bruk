@@ -387,8 +387,10 @@ impl MergeHistory {
 struct ClosedChecks {
     /// The number looked up last. The next sync goes on below it.
     last: Option<u32>,
-    /// Look up all of it on the next sync, for a new choice of what counts as done.
-    all: bool,
+    /// What a new choice of what counts as done has yet to reach, looked up on every sync.
+    due: BTreeSet<u32>,
+    /// Whether a sync has tried `due` since that choice was saved.
+    tried: bool,
 }
 
 /// How much older closed work a sync looks up per source and kind.
@@ -439,10 +441,12 @@ impl From<&KnownWork> for KnownWork {
 pub struct ClosedTurns {
     /// All of it, in the order it's looked up.
     numbers: Vec<u32>,
-    /// Whether this sync looks up all of it.
-    all: bool,
+    /// Looked up without taking a turn, for a new choice of what counts as done.
+    due: BTreeSet<u32>,
     taken: usize,
     last: Option<u32>,
+    /// The lookups that failed.
+    failed: BTreeSet<u32>,
 }
 
 impl ClosedTurns {
@@ -453,12 +457,20 @@ impl ClosedTurns {
     /// Whether this sync still looks up `number`, which then counts as looked up. Ask only for
     /// work the list left out, in the order of [`Self::numbers`].
     pub fn take(&mut self, number: u32) -> bool {
-        if !self.all && self.taken == CLOSED_LOOKUPS_PER_SYNC {
+        if self.due.contains(&number) {
+            return true;
+        }
+        if self.taken == CLOSED_LOOKUPS_PER_SYNC {
             return false;
         }
         self.taken += 1;
         self.last = Some(number);
         true
+    }
+
+    /// Note that looking up `number` failed, whether or not it's closed.
+    pub fn fail(&mut self, number: u32) {
+        self.failed.insert(number);
     }
 }
 
@@ -1579,11 +1591,13 @@ impl ProjectWorkQueue {
         for key in older_closed.iter().rev() {
             closed.entry(key.kind).or_default().numbers.push(key.number);
         }
-        for (kind, turns) in &mut closed {
-            let Some(checks) = self.closed_checks.get(&(source.clone(), *kind)) else {
-                continue;
-            };
-            turns.all = checks.all;
+        for ((_, kind), checks) in self
+            .closed_checks
+            .iter()
+            .filter(|((checked, _), _)| checked == source)
+        {
+            let turns = closed.entry(*kind).or_default();
+            turns.due.clone_from(&checks.due);
             if let Some(last) = checks.last {
                 let next = turns.numbers.partition_point(|number| *number >= last);
                 turns.numbers.rotate_left(next);
@@ -1604,22 +1618,38 @@ impl ProjectWorkQueue {
             .entry((source.clone(), kind))
             .or_default();
         checks.last = turns.last.or(checks.last);
-        // A choice saved while a normal sync was running still needs its own full check.
-        checks.all &= !turns.all;
+        // An item deleted from the tracker never answers. Once trying again gets no answer at
+        // all, what's left waits its turn like the rest.
+        let give_up = checks.tried && turns.due.is_subset(&turns.failed);
+        // What a choice saved while this sync ran added is still due.
+        checks.due.retain(|number| {
+            !turns.due.contains(number) || (!give_up && turns.failed.contains(number))
+        });
+        checks.tried |= !turns.due.is_empty();
     }
 
     /// Look up all the source's closed work of this kind on its next sync, so a new choice of
-    /// what counts as done reaches older items straight away.
+    /// what counts as done reaches older items straight away. Later syncs try again what that
+    /// one couldn't look up, for as long as any of it is answered.
     pub fn check_all_closed_work(&mut self, source: &ProjectSourceId, kind: WorkKind) {
-        self.closed_checks
+        let due = self
+            .tracked_keys(source)
+            .into_iter()
+            .filter(|key| key.kind == kind)
+            .map(|key| key.number)
+            .collect();
+        let checks = self
+            .closed_checks
             .entry((source.clone(), kind))
-            .or_default()
-            .all = true;
+            .or_default();
+        checks.due = due;
+        checks.tried = false;
     }
 
     /// The source's known work: first what needs a fresh answer each time, then the older closed
     /// work that waits its turn. Work needs a fresh answer when it isn't closed, its card is
-    /// outside Done, or one of `intakes` repeats its completion.
+    /// outside Done, or one of `intakes` repeats its completion, by what counted as done when it
+    /// was last read or by what does now.
     fn split_tracked(
         &self,
         source: &ProjectSourceId,
@@ -1631,14 +1661,21 @@ impl ProjectWorkQueue {
             .filter(|item| item.stage != WorkQueueStage::Done)
             .map(|item| &item.work_key)
             .collect();
+        let now_ms = factory_types::current_unix_millis();
         self.tracked_keys(source).into_iter().partition(|key| {
-            let closed = self.closed_work.get(key);
-            closed.is_none()
-                || outside_done.contains(key)
-                || intakes.iter().any(|row| {
-                    row.source_id == key.source_id
-                        && row.kind == key.kind
-                        && Self::intake_eligible(closed, row)
+            let open_or_repeated = |closed: Option<&ClosedWork>| {
+                closed.is_none()
+                    || intakes.iter().any(|row| {
+                        row.source_id == key.source_id
+                            && row.kind == key.kind
+                            && Self::intake_eligible(closed, row)
+                    })
+            };
+            outside_done.contains(key)
+                || open_or_repeated(self.closed_work.get(key))
+                || self.snapshot(key).is_some_and(|issue| {
+                    let now = self.disposition(key, issue, &self.tracker_name, now_ms);
+                    open_or_repeated(now.as_ref())
                 })
         })
     }
