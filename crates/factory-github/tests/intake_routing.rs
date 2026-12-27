@@ -727,7 +727,25 @@ fn preview_counts_closed_work_no_intake_accepts_from_snapshots_without_lookups()
             preview(vec![accepting(draft.clone()), saved.clone()], complete),
             (everything.clone(), 32, 32)
         );
-        // So does an enabled one further down.
+        // It does even when it's saved turned off, and takes what it would once turned on.
+        let off = |mut row: ProjectIntake| {
+            row.enabled = false;
+            row
+        };
+        assert_eq!(
+            preview(vec![off(draft.clone()), saved.clone()], complete),
+            (vec![31, 32], 32, 1)
+        );
+        assert_eq!(
+            preview(vec![off(accepting(draft.clone())), saved.clone()], complete),
+            (everything.clone(), 32, 32)
+        );
+        // The intakes above it still take theirs first.
+        assert_eq!(
+            preview(vec![saved.clone(), off(draft.clone())], complete),
+            (vec![31, 32], 32, 0)
+        );
+        // An enabled one further down can repeat completions too.
         assert_eq!(
             preview(
                 vec![draft.clone(), accepting(row("Later", "bug"))],

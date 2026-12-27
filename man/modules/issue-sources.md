@@ -231,7 +231,8 @@ of tracker completion. Active runs continue, and manually stopped items stay in 
 Bruk calls `lookup_work` for known items missing from discovery, even after a complete list.
 It checks open work on every sync, along with cards outside Done and completions an enabled
 intake can repeat. It checks other closed work up to 20 items per source and kind on each sync,
-so a change to an old closed item can take several syncs to show.
+so a change to an old closed item can take several syncs to show. It doesn't look up merged pull
+requests again, except after a new choice of what counts as done.
 Return the current state and any known completion time. An error or `Ok(None)` leaves the
 previous record in place.
 

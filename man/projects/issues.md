@@ -50,7 +50,9 @@ for automatic starts, including those used only on conditional paths.
 Choose **Preview** to check your unsaved intake against the source without saving, changing
 the Work Queue or starting runs. **Matching** counts work that passes the filters. **Eligible**
 counts matches this intake would take after Bruk checks trusted authors, completion settings
-and earlier intakes. Bruk shows up to three eligible examples by identifier and title.
+and earlier intakes. An intake that's off is previewed as if it were on. Closed work that no
+intake would take counts as Bruk last saw it. Bruk shows up to three eligible examples by
+identifier and title.
 **Partial results** cover only the items Bruk could check. More matches may exist even if
 the preview shows zero. After changing the intake or fixing a source error, choose **Preview**
 again to refresh the results. Check the account messages as well as **Eligible**.
@@ -236,7 +238,8 @@ When a list omits work Bruk knows about, Bruk checks missing items individually,
 outside the source's date range. It checks open work, cards outside Done and completed work an
 enabled intake can repeat on every sync. It checks other closed work up to 20 items per source
 and kind on each sync, so a change to an old closed item, such as reopening it, can take
-several syncs to show. After you save a new choice under **What counts as done**, the next sync
+several syncs to show. A merge is final, so Bruk doesn't check merged pull requests again.
+After you save a new choice under **What counts as done**, the next sync
 checks all closed items for that tracker and kind once. Later syncs try failed checks again for as
 long as any of them succeed. Items that still can't be checked then wait their turn with the other
 closed items. If you quit Bruk, these checks go on from where they were the next time you open it.

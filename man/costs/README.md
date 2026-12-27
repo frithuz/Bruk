@@ -113,7 +113,9 @@ tracker has no effect on the count. The **Runs** card includes all runs, includi
 **Pull requests merged** counts pull requests Bruk has synced and the tracker has confirmed
 as merged, using the merge date. Opening a pull request, closing it without merging or finishing
 a workflow leaves the count unchanged. If two projects track the same repository and pull request,
-it appears in both rows and counts once in the workspace total. A `+` marks a partial count.
+it appears in both rows and counts once in the workspace total. A `+` marks a partial count,
+such as while a pull request closed without merging waits to be
+[checked again](../projects/issues.md#worked-on-and-done).
 A dash means Bruk lacks enough sync history to give a count.
 
 Each workflow review, permission prompt or round of questions counts once in the period when
