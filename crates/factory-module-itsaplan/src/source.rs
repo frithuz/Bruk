@@ -47,8 +47,9 @@ const TRUSTED_AUTHORS: &str = "trusted authors";
 /// What Bruk says under its switch: where people choose who counts.
 const TRUSTED_AUTHORS_NOTE: &str = "Who counts is chosen under Trusted authors above. Issues from anyone else wait in Unmatched, where you can still queue them yourself.";
 
-/// The issue details read so far, per server and project.
-type DetailsCaches = HashMap<(String, String), DetailsCache>;
+/// The issue details read so far, per server, fingerprint of the API key and project: another key
+/// may not see the same.
+type DetailsCaches = HashMap<(String, u64, String), DetailsCache>;
 
 /// How long the projects read for a project's page are used again when the page is read again,
 /// so saving one change after another asks It's a Plan once.
@@ -181,8 +182,8 @@ enum ProjectList {
 pub struct ItsAPlanIssues {
     pause: Arc<Pause>,
     clock: Arc<Clock>,
-    /// The details read of each project's issues, by server and project, so a sync reads only
-    /// those of issues that are new or changed. Kept in memory only.
+    /// The details each key read of a project's issues, so a sync reads only those of issues that
+    /// are new or changed. Kept in memory only.
     details: Mutex<DetailsCaches>,
     /// The projects each server and key gave for the Project pop-up, in memory only.
     listings: Mutex<Listings>,
@@ -391,7 +392,12 @@ impl ItsAPlanIssues {
         let project = opened.access.project.as_str();
         let client = Client::new(ctx, &resolved.server, &resolved.key, self.pause.as_ref())
             .for_project(project);
-        let fail = |err: ApiError| explained(err.into_module_error(), &opened.sources);
+        let fail = |err: ApiError| {
+            if err.is_refused() {
+                self.accesses().forget(&opened.access_key);
+            }
+            explained(err.into_module_error(), &opened.sources)
+        };
         let clauses = effective_clauses(filters);
         let me = if filters::uses_me(&clauses) {
             match &opened.account {
@@ -414,12 +420,7 @@ impl ItsAPlanIssues {
             now: (self.clock)(),
             cancel,
         })
-        .map_err(|err| {
-            if err.is_refused() {
-                self.accesses().forget(&opened.access_key);
-            }
-            fail(err)
-        })
+        .map_err(fail)
     }
 
     /// Lists the project `opened` read: its open issues and those completed in the window that
@@ -434,7 +435,8 @@ impl ItsAPlanIssues {
         self.with_sync(ctx, opened, filters, cancel, |sync| {
             // Taken out while the sync runs, so syncs of other projects don't wait on it.
             let key = (
-                opened.resolved.server.base().to_owned(),
+                opened.access_key.server.clone(),
+                opened.access_key.fingerprint,
                 sync.project.to_owned(),
             );
             let mut cache = self.caches().remove(&key).unwrap_or_default();
@@ -447,7 +449,8 @@ impl ItsAPlanIssues {
         })
     }
 
-    /// Makes `change` to the project's issues, with the server and key it resolves to.
+    /// Makes `change` to the project's issues, with the server and key it resolves to. It never
+    /// uses what was kept for lookups, and drops it when It's a Plan refuses the key.
     fn change(
         &self,
         ctx: &ModuleContext,
@@ -459,12 +462,16 @@ impl ItsAPlanIssues {
         let client = Client::new(ctx, &resolved.server, &resolved.key, self.pause.as_ref())
             .for_project(&resolved.project);
         let sources = resolved.sources();
-        change(&Changes {
+        let changed = change(&Changes {
             client: &client,
             project: &resolved.project,
             sources: &sources,
             cancel,
-        })
+        });
+        if client.was_refused() {
+            self.accesses().forget(&self.access_key(&resolved, project));
+        }
+        changed
     }
 
     fn caches(&self) -> MutexGuard<'_, DetailsCaches> {
