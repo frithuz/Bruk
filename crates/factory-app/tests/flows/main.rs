@@ -7,6 +7,7 @@
 //! test` those would reach the tests beside them.
 
 mod agent_modules_flows;
+mod automatic_start_flows;
 mod builtin_agent_flows;
 mod chart_editor_flows;
 mod chat_and_home_flows;

@@ -544,7 +544,7 @@ fn has_alternative(row: &AccountRow) -> bool {
 
 /// A hold belongs to a work item, not a workflow. Even two issues from the
 /// same tracker can reach the same workflow through different intakes.
-fn project_queue_wait(
+pub(crate) fn project_queue_wait(
     core: &Core,
     settings: &ProjectSettingsState,
     workflows: &Workflows,

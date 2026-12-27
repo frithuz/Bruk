@@ -81,6 +81,12 @@ impl Tracker {
     }
 }
 
+fn report_status() -> Issue {
+    Issue::new(7, "Report status", "https://example.com/issues/7")
+        .with_author("owner")
+        .with_author_trusted(true)
+}
+
 impl Module for Tracker {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::new(ModuleId::new("test.tracker").unwrap(), "Tracker", "1.0.0")
@@ -109,14 +115,16 @@ impl IssueSourceProvider for Tracker {
         _: &[IssueFilterClause],
         _: &CancelToken,
     ) -> Result<IssueList, ModuleError> {
-        Ok(IssueList::new(
-            "acme/test",
-            vec![
-                Issue::new(7, "Report status", "https://example.com/issues/7")
-                    .with_author("owner")
-                    .with_author_trusted(true),
-            ],
-        ))
+        Ok(IssueList::new("acme/test", vec![report_status()]))
+    }
+    fn lookup_work(
+        &self,
+        _: &ModuleContext,
+        _: &IssueProject,
+        target: WorkTarget,
+        _: &CancelToken,
+    ) -> Result<Option<Issue>, ModuleError> {
+        Ok((target.number == 7).then(report_status))
     }
     fn comment_on_issue(
         &self,

@@ -100,6 +100,13 @@ fn error(kind: &str, message: &str) -> Value {
     json!({"error":{"code":-32000,"message":"Raw RPC message","data":{"kind":kind,"message":message}}})
 }
 
+fn board() -> Value {
+    json!([
+        {"number":7,"author_trusted":true,"title":"Write a note","url":"https://example.invalid/7"},
+        {"number":8,"title":"Untrusted note","url":"https://example.invalid/8"}
+    ])
+}
+
 fn missing() -> Value {
     json!({"error":{"code":-32601,"message":"Method unavailable"}})
 }
@@ -258,10 +265,16 @@ impl Notes {
                             params["project"]["name"] == "alpha" && params["filters"] == json!([]),
                             "wrong issue request"
                         );
-                        json!({"source_label":"Alpha board","issues":[
-                            {"number":7,"author_trusted":true,"title":"Write a note","url":"https://example.invalid/7"},
-                            {"number":8,"title":"Untrusted note","url":"https://example.invalid/8"}
-                        ]})
+                        json!({"source_label":"Alpha board","issues":board()})
+                    }
+                    "issues.lookup_work" => {
+                        ensure!(params["project"]["name"] == "alpha", "wrong issue request");
+                        let issues = board();
+                        let mut issues = issues.as_array().into_iter().flatten();
+                        issues
+                            .find(|issue| issue["number"] == params["target"]["number"])
+                            .cloned()
+                            .unwrap_or_default()
                     }
                     _ => return Ok(missing()),
                 }

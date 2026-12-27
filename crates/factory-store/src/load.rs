@@ -791,6 +791,7 @@ impl AppState {
                 work_queue_unmatched_expanded: false,
                 syncing: BTreeSet::new(),
                 discarded_syncs: BTreeSet::new(),
+                start_checks: BTreeMap::new(),
             },
             dashboard,
             inbox: Inbox {

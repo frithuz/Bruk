@@ -521,6 +521,15 @@ pub struct ProjectWorkQueue {
     /// visible during a sync or lookup failure, but cannot start automatically.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     verified_work: BTreeSet<WorkKey>,
+    /// What the last sync's searches said of each issue, by the intake they were for: whether it
+    /// passes the filters only its source can check. An intake is left out when no search
+    /// answered for it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    source_matches: BTreeMap<WorkKey, BTreeMap<IntakeId, bool>>,
+    /// Sources whose lookup before an automatic start failed. Nothing of theirs starts by itself
+    /// until they sync again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    paused_sources: BTreeSet<ProjectSourceId>,
     /// How far each source and kind's checks of older closed work have come. Saved with the
     /// queue, so short sessions still reach all of it and a new choice of what counts as done
     /// isn't forgotten when Bruk quits before the next sync.
@@ -660,6 +669,8 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            source_matches: BTreeMap::new(),
+            paused_sources: BTreeSet::new(),
             closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
         }
@@ -932,6 +943,8 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            source_matches: BTreeMap::new(),
+            paused_sources: BTreeSet::new(),
             closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
             sync_backlog: vec![
@@ -1086,6 +1099,8 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            source_matches: BTreeMap::new(),
+            paused_sources: BTreeSet::new(),
             closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
         }
@@ -1193,6 +1208,8 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            source_matches: BTreeMap::new(),
+            paused_sources: BTreeSet::new(),
             closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
         }
@@ -1262,6 +1279,8 @@ impl ProjectWorkQueue {
             skipped_work: BTreeSet::new(),
             manually_queued_work: BTreeSet::new(),
             verified_work: BTreeSet::new(),
+            source_matches: BTreeMap::new(),
+            paused_sources: BTreeSet::new(),
             closed_checks: BTreeMap::new(),
             source_rules: BTreeMap::new(),
         }
@@ -1766,6 +1785,9 @@ impl ProjectWorkQueue {
         if item.workflow_name == "Unassigned" {
             return Some("unassigned");
         }
+        if self.paused_sources.contains(&key.source_id) {
+            return Some("source_paused");
+        }
         if !self.verified_work.contains(key) {
             return Some("not_verified");
         }
@@ -1784,8 +1806,102 @@ impl ProjectWorkQueue {
         if !self.can_start_item(item) {
             return Some("closed");
         }
-        self.author_failure(key, issue)
-            .map(|_| "author_not_trusted")
+        if self.author_failure(key, issue).is_some() {
+            return Some("author_not_trusted");
+        }
+        // An issue queued by hand stays in Ready whatever the intakes say of it.
+        match self.intake_winners.get(key) {
+            Some(IntakeWinner::Verified(winner)) if *winner != Some(row.id) => {
+                Some("intake_mismatch")
+            }
+            _ => None,
+        }
+    }
+
+    /// Nothing from `source` starts by itself until it syncs again: a lookup before a start failed.
+    pub fn pause_source_until_sync(&mut self, source: &ProjectSourceId) {
+        self.paused_sources.insert(source.clone());
+    }
+
+    /// The source no longer has `key`, so it waits where it is until a sync returns it.
+    pub fn mark_unverified(&mut self, key: &WorkKey) {
+        self.verified_work.remove(key);
+    }
+
+    /// Applies what `key`'s source says of it now, as a sync would, leaving the rest of the queue
+    /// alone. Filters only the source can check keep the last sync's answer. Call it with the item
+    /// back in Ready for agents. Gives why the issue can't start by itself, if it can't.
+    pub fn apply_looked_up_issue(
+        &mut self,
+        key: &WorkKey,
+        tracker_name: &str,
+        issue: &Issue,
+        busy: &BTreeSet<WorkKey>,
+    ) -> Option<&'static str> {
+        let known = self.source_matches.get(key);
+        let answers = |id| known.and_then(|known| known.get(&id)).copied();
+        let untrusted = self.author_failure(key, issue).is_some();
+        let closed = self.disposition(
+            key,
+            issue,
+            tracker_name,
+            factory_types::current_unix_millis(),
+        );
+        let route = |unknown: bool| {
+            self.intakes.route_with(
+                &key.source_id,
+                issue,
+                |row| Self::intake_eligible(closed.as_ref(), row),
+                |id, _| answers(id).unwrap_or(unknown),
+            )
+        };
+        if !untrusted && route(false) != route(true) {
+            // The issue changed so that an intake now depends on a search no sync has made.
+            self.mark_unverified(key);
+            return Some("source_filters_unknown");
+        }
+        let matches = known
+            .into_iter()
+            .flatten()
+            .filter(|(_, passes)| **passes)
+            .map(|(id, _)| (*id, key.number))
+            .collect();
+        if key.kind == WorkKind::PullRequest
+            && self.merges.sources.contains_key(&key.source_id)
+            && !self.merges.observe(issue, "")
+        {
+            self.merges.sources.insert(key.source_id.clone(), false);
+        }
+        // The queue goes on naming the source that synced last.
+        let shown = std::mem::replace(&mut self.tracker_name, tracker_name.to_owned());
+        self.apply_issues_internal(
+            ListingScope {
+                source_id: &key.source_id,
+                kind: key.kind,
+            },
+            "",
+            std::slice::from_ref(issue),
+            &matches,
+            busy,
+        );
+        self.tracker_name = shown;
+
+        let Some(IntakeWinner::Verified(Some(_))) = self.intake_winners.get(key) else {
+            return Some(if self.closed_work.contains_key(key) {
+                "closed"
+            } else if untrusted {
+                "author_not_trusted"
+            } else {
+                "filter_mismatch"
+            });
+        };
+        if untrusted {
+            return Some("author_not_trusted");
+        }
+        match self.work_item(key) {
+            Some(item) => self.automatic_start_blocker(item),
+            None => Some("not_queued"),
+        }
     }
 
     /// Include work outside discovery windows, even completed items that may reopen.
@@ -1989,13 +2105,43 @@ impl ProjectWorkQueue {
         if !tracker.is_empty() {
             self.tracker_name = tracker.to_owned();
         }
-        self.apply_issues_internal(
-            ListingScope { source_id, kind },
-            &list.source_label,
-            &list.issues,
-            matches,
-            busy,
-        )
+        self.paused_sources.remove(source_id);
+        let scope = ListingScope { source_id, kind };
+        self.verified_work.retain(|key| !scope.contains(key));
+        self.keep_source_matches(scope, &list.issues, matches);
+        self.apply_issues_internal(scope, &list.source_label, &list.issues, matches, busy)
+    }
+
+    /// Remember what the searches of this sync said of `issues`. A miss only counts for an issue
+    /// that passed everything Bruk can check: another may have missed for that alone.
+    fn keep_source_matches(
+        &mut self,
+        scope: ListingScope<'_>,
+        issues: &[Issue],
+        matches: &ProviderMatches,
+    ) {
+        let rows: Vec<_> = self
+            .intakes
+            .iter()
+            .filter(|row| {
+                row.enabled && &row.source_id == scope.source_id && row.kind == scope.kind
+            })
+            .collect();
+        for issue in issues {
+            let answers: BTreeMap<_, _> = rows
+                .iter()
+                .filter_map(|row| {
+                    let hit = matches.contains(row.id, issue.number);
+                    (hit || row.needs_source(issue)).then_some((row.id, hit))
+                })
+                .collect();
+            let key = scope.key(issue.number);
+            if answers.is_empty() {
+                self.source_matches.remove(&key);
+            } else {
+                self.source_matches.insert(key, answers);
+            }
+        }
     }
 
     /// Classify the fresh observation against prior completion history without recording it.
@@ -2054,11 +2200,13 @@ impl ProjectWorkQueue {
     /// manual workflow overrides, and explicitly skipped work while reconciling
     /// `ReadyForAgents` and `unmatched_issues` against the ordered intakes.
     pub fn apply_issues(&mut self, source_label: &str, issues: &[Issue]) -> IntakeDiff {
+        let scope = ListingScope {
+            source_id: &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
+            kind: WorkKind::Issue,
+        };
+        self.verified_work.retain(|key| !scope.contains(key));
         self.apply_issues_internal(
-            ListingScope {
-                source_id: &ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
-                kind: WorkKind::Issue,
-            },
+            scope,
             source_label,
             issues,
             &ProviderMatches::default(),
@@ -2066,6 +2214,7 @@ impl ProjectWorkQueue {
         )
     }
 
+    /// The issues given become verified. A listing clears the marks of the rest first.
     fn apply_issues_internal(
         &mut self,
         scope: ListingScope<'_>,
@@ -2074,7 +2223,6 @@ impl ProjectWorkQueue {
         matches: &ProviderMatches,
         busy: &BTreeSet<WorkKey>,
     ) -> IntakeDiff {
-        self.verified_work.retain(|key| !scope.contains(key));
         self.verified_work
             .extend(issues.iter().map(|issue| scope.key(issue.number)));
         let label = source_label.trim();
@@ -2419,6 +2567,8 @@ impl ProjectWorkQueue {
             .collect();
         self.verified_work
             .retain(|key| !scope.contains(key) || in_sight.contains(key));
+        self.source_matches
+            .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.issue_labels
             .retain(|key, _| !scope.contains(key) || in_sight.contains(key));
         self.closed_work
@@ -3030,6 +3180,12 @@ impl ProjectWorkQueue {
             let scope = ListingScope { source_id, kind };
             self.clear_waiting_work(scope);
         }
+
+        // The searches were for the filters as they were.
+        self.source_matches.retain(|key, _| {
+            let pair = (&key.source_id, key.kind);
+            before.get(&pair) == after.get(&pair)
+        });
 
         // Include hand-queued and unmatched work so a run started before
         // the next sync also observes the edited settings.

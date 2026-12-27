@@ -1,6 +1,10 @@
 //! One offline project across launches. Only the remote services and the agent
 //! are stand-ins. Bruk loads its own modules, workflows, runner and worktrees.
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use factory_config::{ProjectSettings, ProjectSource};
 use factory_core::{
@@ -37,6 +41,56 @@ struct Fixture {
     db_path: PathBuf,
     secrets: Arc<MemoryStore>,
     plan: Arc<FakePlan>,
+}
+
+/// Points project `project` at the fake It's a Plan, with a key of its own. Gives the store that
+/// holds the key, for the app to start with.
+pub(super) fn connect_plan(db: &ProjectDatabase, db_path: &Path, project: u64) -> Arc<MemoryStore> {
+    let secrets = Arc::new(MemoryStore::new());
+    let resolver = factory_core::secrets::SecretResolver::new(
+        secrets.clone(),
+        db.build_secrets_metadata_snapshot(&factory_core::AppPreferences::empty())
+            .unwrap(),
+    );
+    let key = db
+        .create_managed(
+            &resolver,
+            SecretRecord::new_keychain(
+                "PLAN_KEY",
+                SecretKind::Env {
+                    scope: EnvScope::App {
+                        shared_with: Sharing::AllProjects,
+                    },
+                    exposure: Exposure::AgentAndSteps,
+                },
+                100,
+            ),
+            &resolver.destinations()[0],
+            &PROJECT_KEY.to_owned().into(),
+            None,
+        )
+        .unwrap();
+    let store = SqliteSettings::open(db_path).unwrap();
+    let module = ModuleId::from_static(factory_module_itsaplan::MODULE_ID);
+    let scope = SettingsScope::Project(project);
+    let reference = key.id.to_string();
+    store
+        .save(
+            &module,
+            scope,
+            &[
+                ("server".into(), json!(SERVER)),
+                ("project".into(), json!("acme.MKT")),
+                ("api_key".into(), json!(reference)),
+            ]
+            .into(),
+        )
+        .unwrap();
+    // This fixture skips the picker UI. Seed its project-scoped selection separately.
+    store
+        .set_picked_secret(&module, scope, "issues/itsaplan/api_key/", Some(&reference))
+        .unwrap();
+    secrets
 }
 
 impl Fixture {
@@ -123,50 +177,7 @@ states:
 
         let db = ProjectDatabase::open(&db_path).unwrap();
         let project = db.register_project(name, &repo, "main", "").unwrap();
-        let secrets = Arc::new(MemoryStore::new());
-        let resolver = factory_core::secrets::SecretResolver::new(
-            secrets.clone(),
-            db.build_secrets_metadata_snapshot(&factory_core::AppPreferences::empty())
-                .unwrap(),
-        );
-        let key = db
-            .create_managed(
-                &resolver,
-                SecretRecord::new_keychain(
-                    "PLAN_KEY",
-                    SecretKind::Env {
-                        scope: EnvScope::App {
-                            shared_with: Sharing::AllProjects,
-                        },
-                        exposure: Exposure::AgentAndSteps,
-                    },
-                    100,
-                ),
-                &resolver.destinations()[0],
-                &PROJECT_KEY.to_owned().into(),
-                None,
-            )
-            .unwrap();
-        let store = SqliteSettings::open(&db_path).unwrap();
-        let module = ModuleId::from_static(factory_module_itsaplan::MODULE_ID);
-        let scope = SettingsScope::Project(project.id);
-        let reference = key.id.to_string();
-        store
-            .save(
-                &module,
-                scope,
-                &[
-                    ("server".into(), json!(SERVER)),
-                    ("project".into(), json!("acme.MKT")),
-                    ("api_key".into(), json!(reference)),
-                ]
-                .into(),
-            )
-            .unwrap();
-        // This fixture skips the picker UI. Seed its project-scoped selection separately.
-        store
-            .set_picked_secret(&module, scope, "issues/itsaplan/api_key/", Some(&reference))
-            .unwrap();
+        let secrets = connect_plan(&db, &db_path, project.id);
 
         let mut settings = ProjectSettings::empty(name, repo.to_str().unwrap(), "main");
         settings.default_provider = BuiltinAgent::Codex.provider_id();
@@ -300,6 +311,10 @@ case "$*" in
   "pr edit 48 --remove-label review --add-label reviewed")
     sed 's/"name":"review"/"name":"reviewed"/' "$root/pull.json" > "$root/pull.tmp"
     mv "$root/pull.tmp" "$root/pull.json" ;;
+  api*repos/REPOSITORY/pulls/48)
+    pull="$root/pull.json"
+    test -f "$pull" || pull="$root/merged.json"
+    sed -e 's/^\[//' -e 's/\]$//' "$pull" ;;
   api*state=closed*)
     if test -f "$root/merged.json"; then cat "$root/merged.json"; else echo '[]'; fi ;;
   api*repos/REPOSITORY/pulls*)

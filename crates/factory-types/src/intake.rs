@@ -122,6 +122,19 @@ impl ProjectIntake {
         })
     }
 
+    /// Whether only the source can say if `issue` passes: every clause Bruk can check does.
+    pub fn needs_source(&self, issue: &Issue) -> bool {
+        let mut unknown = false;
+        for clause in &self.filters {
+            match clause.matches(issue) {
+                Some(false) => return false,
+                Some(true) => {}
+                None => unknown = true,
+            }
+        }
+        unknown
+    }
+
     pub fn assigned_workflow(&self) -> Option<&str> {
         self.workflow_name
             .as_deref()
@@ -177,6 +190,16 @@ impl ProviderMatches {
     }
 }
 
+impl FromIterator<(IntakeId, u32)> for ProviderMatches {
+    fn from_iter<T: IntoIterator<Item = (IntakeId, u32)>>(hits: T) -> Self {
+        let mut matches = Self::default();
+        for (id, number) in hits {
+            matches.0.entry(id).or_default().insert(number);
+        }
+        matches
+    }
+}
+
 impl IntakeListing {
     /// Read a pair atomically. A failed search must never look like zero hits
     /// and hand work to an intake further down the list.
@@ -213,7 +236,7 @@ impl IntakeListing {
         let mut uncertain = Vec::new();
         for row in rows {
             if row.filters.is_empty()
-                || (list.complete && !list.issues.iter().any(|issue| needs_source(row, issue)))
+                || (list.complete && !list.issues.iter().any(|issue| row.needs_source(issue)))
             {
                 continue;
             }
@@ -239,7 +262,7 @@ impl IntakeListing {
             if list
                 .issues
                 .iter()
-                .any(|issue| needs_source(row, issue) && !matches.contains(row.id, issue.number))
+                .any(|issue| row.needs_source(issue) && !matches.contains(row.id, issue.number))
             {
                 return Err(format!(
                     "Could not verify all matches for intake '{}'",
@@ -249,18 +272,6 @@ impl IntakeListing {
         }
         Ok(Self { list, matches })
     }
-}
-
-fn needs_source(row: &ProjectIntake, issue: &Issue) -> bool {
-    let mut unknown = false;
-    for clause in &row.filters {
-        match clause.matches(issue) {
-            Some(false) => return false,
-            Some(true) => {}
-            None => unknown = true,
-        }
-    }
-    unknown
 }
 
 /// Validates saved rows and edits identically. Only the collection can change order.
