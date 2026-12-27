@@ -3882,8 +3882,11 @@ fn lookups_never_share_access_across_servers_keys_projects_or_trust_settings() {
     }
 }
 
-#[test]
-fn a_slow_read_never_replaces_the_access_that_a_newer_one_kept() {
+/// A project that trusts only owners, and a lookup of issue 12 that has read the project and waits
+/// to read its members while `meanwhile` happens. The lookup then goes on, and trusts Ada.
+fn while_a_lookup_reads<T>(
+    meanwhile: impl FnOnce(&Fixture, &IssueProject) -> T,
+) -> (Fixture, IssueProject, T) {
     let mut f = Fixture::new();
     // A rate-limited request meets the test here twice: when it starts to wait, and to go on.
     let gate = Arc::new(Barrier::new(2));
@@ -3903,29 +3906,71 @@ fn a_slow_read_never_replaces_the_access_that_a_newer_one_kept() {
         HttpFixture::status(429).with_header("Retry-After", "1"),
     );
     f.respond(&details_url(12), found(12, 4, json!([])));
+    let p = project(json!({ "project": "acme.MKT", "trust_roles": ["owner"] }));
+    // Checks wait until the lookup has ended: a panic before that would leave it waiting.
+    let (looked_up, given) = std::thread::scope(|scope| {
+        let lookup = scope.spawn(|| look_up(&f, &p, 12));
+        gate.wait();
+        f.respond(&members_url(1), members_page(ada_and_grace(), 1, 2));
+        let given = meanwhile(&f, &p);
+        gate.wait();
+        (lookup.join().unwrap(), given)
+    });
+    let trusted = looked_up.unwrap().author_trusted;
+    assert!(trusted, "it read the project first");
+    (f, p, given)
+}
+
+#[test]
+fn a_slow_read_never_replaces_the_access_that_a_newer_one_kept() {
     let mut without_ada: Value =
         serde_json::from_slice(&board_answer(members_permission()).body).unwrap();
     without_ada["assignees"].as_array_mut().unwrap().remove(0);
-    let p = project(json!({ "project": "acme.MKT", "trust_roles": ["owner"] }));
+    // Both reads can begin in the same second.
+    for later in [5, 0] {
+        let (f, p, list) = while_a_lookup_reads(|f, p| {
+            // Ada leaves, and a whole list goes by.
+            f.advance(later);
+            f.respond(PROJECT, HttpFixture::json(&without_ada));
+            serve_done(f, "", vec![]);
+            f.list(p, &[])
+        });
+        list.unwrap();
+        let before = f.urls().len();
+        assert!(!look_up(&f, &p, 12).unwrap().author_trusted);
+        assert_eq!(f.urls()[before..], [details_url(12)], "the list's access");
+    }
+}
 
-    let (older, newer) = std::thread::scope(|scope| {
-        let older = scope.spawn(|| look_up(&f, &p, 12));
-        gate.wait();
-        // Ada leaves after the lookup read the project, and a whole list goes by before it ends.
-        f.advance(5);
-        f.respond(PROJECT, HttpFixture::json(&without_ada));
-        f.respond(&members_url(1), members_page(ada_and_grace(), 1, 2));
-        serve_done(&f, "", vec![]);
-        let newer = f.list(&p, &[]);
-        gate.wait();
-        (older.join().unwrap(), newer)
-    });
-    newer.unwrap();
-    assert!(older.unwrap().author_trusted, "it read the project first");
-
-    let before = f.urls().len();
-    assert!(!look_up(&f, &p, 12).unwrap().author_trusted);
-    assert_eq!(f.urls()[before..], [details_url(12)], "the list's access");
+#[test]
+fn a_slow_read_never_brings_back_access_refused_while_it_went_on() {
+    let read_only = json!({ "work_items": { "read": true, "edit": false } });
+    for (url, refusal) in [
+        (PROJECT.to_owned(), HttpFixture::status(403)),
+        (PROJECT.to_owned(), board_answer(read_only)),
+        (members_url(1), HttpFixture::status(403)),
+        (open_url(1), HttpFixture::status(401)),
+    ] {
+        let (f, p, list) = while_a_lookup_reads(|f, p| {
+            f.respond(&url, refusal);
+            let list = f.list(p, &[]);
+            f.respond(&members_url(1), members_page(ada_and_grace(), 1, 2));
+            list
+        });
+        list.unwrap_err();
+        f.respond(PROJECT, board_answer(members_permission()));
+        let before = f.urls().len();
+        look_up(&f, &p, 12).unwrap();
+        assert_eq!(
+            f.urls()[before..],
+            [PROJECT.to_owned(), members_url(1), details_url(12)],
+            "after {url} was refused"
+        );
+        // What that lookup read is kept as usual.
+        let before = f.urls().len();
+        look_up(&f, &p, 12).unwrap();
+        assert_eq!(f.urls()[before..], [details_url(12)]);
+    }
 }
 
 #[test]
