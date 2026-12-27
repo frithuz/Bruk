@@ -608,6 +608,15 @@ impl RunControlHandle {
     /// Takes the steering notes queued for this handle's step: those for it, and those for any
     /// step.
     fn drain_steering(&self) -> Vec<String> {
+        self.take_steering()
+            .into_iter()
+            .map(|note| note.text)
+            .collect()
+    }
+
+    /// [`Self::drain_steering`], each note with the step it's for, so that
+    /// [`Self::requeue_steering`] can put it back for the same one.
+    fn take_steering(&self) -> Vec<SteeringNote> {
         let mut q = self
             .shared
             .steering_queue
@@ -618,23 +627,19 @@ impl RunControlHandle {
             .into_iter()
             .partition(|note| step.is_none() || note.step.is_none() || note.step == step);
         *q = rest;
-        mine.into_iter().map(|note| note.text).collect()
+        mine
     }
 
-    /// Puts notes the running turn couldn't take back at the front of the queue, for the next
-    /// agent step.
-    fn requeue_steering(&self, notes: Vec<String>) {
+    /// Puts notes that weren't used back at the front of the queue, each for the step it names, or
+    /// for any agent step when it names none.
+    fn requeue_steering(&self, notes: Vec<SteeringNote>) {
         let mut q = self
             .shared
             .steering_queue
             .lock()
             .expect("steering mutex poisoned");
         let later = std::mem::take(&mut *q);
-        q.extend(
-            notes
-                .into_iter()
-                .map(|text| SteeringNote { step: None, text }),
-        );
+        q.extend(notes);
         q.extend(later);
     }
 
