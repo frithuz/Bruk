@@ -137,8 +137,8 @@ pub fn install_menubar_and_attention_surfaces() {
     // Clicking any OS notification opens the separate Inbox window directly on that request.
     spawn(async move {
         loop {
-            let pressed_id = next_notification_press().await;
-            if let Some(id) = store::pressed_notification(&pressed_id) {
+            let pressed = next_notification_press().await;
+            if let Some(id) = store::pressed_notification(&pressed.id) {
                 store::open_inbox_for_request(id);
             }
         }

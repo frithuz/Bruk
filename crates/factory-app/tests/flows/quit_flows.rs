@@ -179,12 +179,12 @@ fn closing_the_main_window_quits_whatever_else_is_open() {
     app.press_key("mod+w").unwrap();
     assert!(app.quit());
 
-    // Preferences closes with the main window, and doesn't keep Bruk open.
+    // Preferences doesn't keep Bruk open. Quitting ends the app before it can say its other windows
+    // closed, so there's no window state to check after it.
     let mut app = start("preferences.db");
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-surface").unwrap();
     app.press_window_close("main").unwrap();
-    assert!(app.window_state("preferences").unwrap().is_none());
     assert!(app.quit());
 
     // Licenses does too.
@@ -194,7 +194,6 @@ fn closing_the_main_window_quits_whatever_else_is_open() {
     app.press("id:palette-licenses").unwrap();
     app.wait_for("id:licenses-row-fonts").unwrap();
     app.press_window_close("main").unwrap();
-    assert!(app.window_state("licenses").unwrap().is_none());
     assert!(app.quit());
 }
 

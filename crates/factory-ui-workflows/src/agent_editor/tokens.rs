@@ -10,8 +10,8 @@ use factory_store::agent_editor::Tokenized;
 use factory_ui_common::{context::grouped_tokens, controls::button};
 use factory_ui_kit::{icons, long_text::TextInRow, palette};
 use nsh_base::editor::{
-    Editor, EditorApi, EditorDecoration, EditorEvent, EditorGutterMark, EditorPosition,
-    EditorRange, EditorScrollBeyond, EditorSelection, editor,
+    Editor, EditorApi, EditorChange, EditorDecoration, EditorEvent, EditorGutterMark,
+    EditorPosition, EditorRange, EditorScrollBeyond, EditorSelection, editor,
 };
 use nsh_core::{
     element::{KeyOptions, on_key_with},
@@ -428,7 +428,7 @@ impl TokenText {
             .on_focus(move || focused.set(true))
             .on_blur(move || focused.set(false));
         if let Some(on_change) = on_change {
-            field = field.on_change(move |next: &SharedString| on_change(next));
+            field = field.on_change(move |change: &EditorChange| on_change(&change.value));
         }
         let mut frame = view()
             .test_id(id)

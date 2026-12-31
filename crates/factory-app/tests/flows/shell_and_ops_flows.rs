@@ -2364,11 +2364,8 @@ fn inbox_split_supports_drag_and_keyboard_limits_without_stealing_navigation() {
     app.press_key("mod+i").unwrap();
     let width = |app: &App| Layout::of(app.screen()).edges("id:inbox-list").width();
     assert_eq!(width(&app), 326.0);
-    assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
-    let handle = app
-        .screen()
-        .id("role:adjustable[Inbox list width]")
-        .unwrap();
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 1);
+    let handle = app.screen().id("role:splitter[Inbox list width]").unwrap();
     app.engine().control().dispatch_event(
         handle,
         nsh_core::EventKind::AccessibilityAction,
@@ -2379,11 +2376,8 @@ fn inbox_split_supports_drag_and_keyboard_limits_without_stealing_navigation() {
     );
     app.settle();
     assert_eq!(width(&app), 336.0);
-    app.drag(
-        "role:adjustable[Inbox list width]",
-        point(px(20.0), px(0.0)),
-    )
-    .unwrap();
+    app.drag("role:splitter[Inbox list width]", point(px(20.0), px(0.0)))
+        .unwrap();
     assert_eq!(width(&app), 356.0);
     assert!(
         app.screen()
@@ -2431,7 +2425,7 @@ fn chat_split_and_work_queue_inspector_keep_their_sizes_while_open() {
     app.press("id:sidebar-chats-1").unwrap();
     assert!(
         app.screen()
-            .matches("role:adjustable[Chat history width]")
+            .matches("role:splitter[Chat history width]")
             .unwrap()
     );
     app.tab_to("id:split-Chat history width");
@@ -2457,7 +2451,7 @@ fn chat_split_and_work_queue_inspector_keep_their_sizes_while_open() {
     app.press_key("alt+mod+i").unwrap();
     assert!(
         !app.screen()
-            .matches("role:adjustable[Work Queue inspector divider]")
+            .matches("role:splitter[Work Queue inspector divider]")
             .unwrap()
     );
     app.press_key("alt+mod+i").unwrap();

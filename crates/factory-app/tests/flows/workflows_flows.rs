@@ -3530,7 +3530,7 @@ fn workflow_inspectors_resize_with_the_keyboard_and_keep_their_width_when_hidden
         app.wait_for(panel).unwrap();
         let width = |app: &App| Layout::of(app.screen()).edges(panel).width();
         assert_eq!(width(&app), default);
-        let handle = format!("role:adjustable[{label}]");
+        let handle = format!("role:splitter[{label}]");
         assert!(app.screen().matches(&handle).unwrap());
         app.tab_to(&format!("id:split-{label}"));
         app.press_key("left").unwrap();
@@ -3549,7 +3549,7 @@ fn workflow_inspectors_resize_with_the_keyboard_and_keep_their_width_when_hidden
 }
 
 /// The Run page's divider between the workflow diagram and the tabs below it (BRUK-915).
-const RUN_DIVIDER_HANDLE: &str = "role:adjustable[Run diagram divider]";
+const RUN_DIVIDER_HANDLE: &str = "role:splitter[Run diagram divider]";
 /// The divider's keyboard grip, the Tab stop the split helpers give each divider.
 const RUN_DIVIDER_GRIP: &str = "id:split-Run diagram divider";
 /// The panel above the divider, holding the workflow diagram.

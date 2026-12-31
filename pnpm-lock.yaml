@@ -235,8 +235,8 @@ importers:
         specifier: runtime:24.24.0
         version: runtime:24.24.0
       nsh:
-        specifier: gh-release:longbridge/nsh@0.11.0
-        version: gh-release:longbridge/nsh@0.11.0
+        specifier: gh-release:longbridge/nsh@0.12.0
+        version: gh-release:longbridge/nsh@0.12.0
       otelcol-contrib:
         specifier: gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0
         version: gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0
@@ -762,7 +762,7 @@ packages:
     version: 24.24.0
     hasBin: true
 
-  nsh@gh-release:longbridge/nsh@0.11.0:
+  nsh@gh-release:longbridge/nsh@0.12.0:
     resolution:
       type: variations
       variants:
@@ -770,9 +770,9 @@ packages:
             archive: tarball
             bin:
               nsh: bin/nsh
-            integrity: sha256-UYyFNs6cS7z0e1gnr3BAQCeiu30ofAXxU30Nu91Nwoc=
+            integrity: sha256-Ub+sGtSgzaZZFCqnhvuQ3i8UHvJsjJNXE0jBOpppPLA=
             type: binary
-            url: https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-linux-x86_64.tar.gz
+            url: https://github.com/longbridge/nsh/releases/download/v0.12.0/nsh-linux-x86_64.tar.gz
           targets:
             - cpu: x64
               os: linux
@@ -783,9 +783,9 @@ packages:
             archive: tarball
             bin:
               nsh: bin/nsh
-            integrity: sha256-wrdb25HufrZa90sm8qdPfkRuc8ZnXvfblmbK6htwQN4=
+            integrity: sha256-+USwcjghTR5iXUnd56FWUtg491nkRST75io6m6DTy/M=
             type: binary
-            url: https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-linux-arm64.tar.gz
+            url: https://github.com/longbridge/nsh/releases/download/v0.12.0/nsh-linux-arm64.tar.gz
           targets:
             - cpu: arm64
               os: linux
@@ -796,9 +796,9 @@ packages:
             archive: tarball
             bin:
               nsh: bin/nsh
-            integrity: sha256-3qNQZUKZyBv7ryv7rUqbvIcOVl2kmzJ/jkic04wDcLI=
+            integrity: sha256-yRasjuN1n34A21G3t0PkrMNn1jc2MvN+YdmwGdV4oQ8=
             type: binary
-            url: https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-macos-x86_64.tar.gz
+            url: https://github.com/longbridge/nsh/releases/download/v0.12.0/nsh-macos-x86_64.tar.gz
           targets:
             - cpu: x64
               os: darwin
@@ -806,13 +806,13 @@ packages:
             archive: tarball
             bin:
               nsh: bin/nsh
-            integrity: sha256-CiJsAvX+2fIlk5T4qr0P+1u9vfImcR6kvkKWOcqRdhw=
+            integrity: sha256-Ywvxn1pcBWApo9bYcFO6NDJ3Ow1avJNmY8iTLdde1bI=
             type: binary
-            url: https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-macos-arm64.tar.gz
+            url: https://github.com/longbridge/nsh/releases/download/v0.12.0/nsh-macos-arm64.tar.gz
           targets:
             - cpu: arm64
               os: darwin
-    version: 0.11.0
+    version: 0.12.0
     hasBin: true
 
   otelcol-contrib@gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0:
@@ -1046,7 +1046,7 @@ snapshots:
 
   node@runtime:24.24.0: {}
 
-  nsh@gh-release:longbridge/nsh@0.11.0: {}
+  nsh@gh-release:longbridge/nsh@0.12.0: {}
 
   otelcol-contrib@gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0: {}
 
