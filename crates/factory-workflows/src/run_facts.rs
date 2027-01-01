@@ -40,6 +40,9 @@ pub struct TryRecord {
     pub row: usize,
     pub path: NodePath,
     pub ordinal: usize,
+    /// Length of the observed transition log before this dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_start: Option<usize>,
     pub title: String,
     pub kind: String,
     pub lanes: Vec<NodePath>,
@@ -251,6 +254,7 @@ impl RunFacts {
                         row: *row,
                         path: step.node_path.clone(),
                         ordinal,
+                        route_start: Some(self.route.taken.len()),
                         title: step.title.clone(),
                         kind: step.step_kind.clone(),
                         lanes: lanes.clone(),

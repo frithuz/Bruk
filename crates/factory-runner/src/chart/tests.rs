@@ -733,6 +733,19 @@ states:
         let visits: Vec<_> = view.facts.tries.iter().filter(|t| t.row == 1).collect();
         assert_eq!(visits.len(), attempts.len());
         assert_eq!(visits.last().unwrap().ordinal, visits.len());
+        let description = factory_workflows::run_description::Description::from_view(&view);
+        let checks = description
+            .visits
+            .iter()
+            .filter(|v| v.row == 1)
+            .collect::<Vec<_>>();
+        assert_eq!(checks.len(), attempts.len());
+        for (n, check) in checks.iter().enumerate() {
+            assert_eq!(check.record(&view), Some(visits[n]));
+            assert_eq!(check.actor.as_deref(), Some("This Mac"));
+            assert_eq!(check.calls, 1);
+            assert_eq!(check.label(), if n < 2 { "Didn’t pass" } else { "Done" });
+        }
         assert!(visits.iter().all(|t| attempts.contains(&t.id)));
         assert_eq!(host.workflow_logs.as_ref().unwrap().metadata, records[0]);
         if attempt < 2 {
@@ -1324,6 +1337,8 @@ states:
         run_view_from_history("app", "test", 1, &events).facts
     );
     let attempt = &view.facts.tries[0];
+    let description = factory_workflows::run_description::Description::from_view(&view);
+    assert_eq!(description.visits[0].actor.as_deref(), Some("You"));
     assert_eq!(attempt.path.to_string(), "gate/confirm");
     assert_eq!(attempt.kind, "approval_gate");
     assert!(attempt.first_wait_ms.is_some() && attempt.ended_ms.is_some());
