@@ -144,6 +144,11 @@ impl Request {
 /// The implementation must reject a stale revision, persist checkpoint and
 /// events together, and return success only after the transaction commits.
 pub trait Store: Send + Sync {
+    /// A desktop profile owns the on-demand results. A simulation can omit storage.
+    fn output(&self, _run: &str) -> Option<std::sync::Arc<dyn factory_workflows::output::Sink>> {
+        None
+    }
+
     /// Only a current, dispatched occurrence can accept an approval.
     /// Implementations re-read its required files from the same profile.
     fn verify_review(&self, _work: &WorkId) -> bool {

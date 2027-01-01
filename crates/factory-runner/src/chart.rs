@@ -117,6 +117,7 @@ impl<'a> Driver<'a> {
                 }
             }
         }
+        self.host.storage = self.env.control.storage_pause();
         self.record_route()?;
         self.host.steering = self
             .env
@@ -151,8 +152,20 @@ impl<'a> Driver<'a> {
     fn save(&mut self, phase: Phase) -> Result<(), String> {
         self.snapshot_lanes()?;
         self.flush_events()?;
-        self.journal
-            .commit(&self.session, &self.host, phase, self.store, &self.batch)?;
+        if let Err(error) =
+            self.journal
+                .commit(&self.session, &self.host, phase, self.store, &self.batch)
+        {
+            if phase == Phase::Running
+                && self.host.storage.is_some()
+                && !self.env.control.is_stopped()
+            {
+                // The run cannot dispatch while paused. Keep the uncommitted
+                // batch, let active workers drain, then require a final commit.
+                return Ok(());
+            }
+            return Err(error);
+        }
         self.committed();
         self.batch.clear();
         Ok(())

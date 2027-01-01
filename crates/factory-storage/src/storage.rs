@@ -51,6 +51,7 @@ pub use audit::AuditStatus;
 pub use delivery::AuditPreferences;
 pub mod inspection;
 mod journal;
+mod output;
 mod project_records;
 pub use project_records::ProjectRemovalImpact;
 pub(crate) mod requests;
@@ -328,6 +329,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_run_account_summary,
     ProjectDatabase::start_provider_bindings,
     ProjectDatabase::index_request_events,
+    ProjectDatabase::keep_tool_output,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -398,6 +400,7 @@ impl StorageError {
 
 /// Persistent SQLite store for tracking registered projects on this machine.
 pub struct ProjectDatabase {
+    output: output::Buffers,
     conn: Connection,
     artifact_ready: Option<artifacts::Ready>,
     audit_key: std::cell::RefCell<Option<std::sync::Arc<audit::Key>>>,
@@ -437,6 +440,7 @@ impl ProjectDatabase {
         }
         let conn = Connection::open(&path)?;
         let db = Self {
+            output: Default::default(),
             conn,
             artifact_ready: None,
             path: Some(path.clone()),
@@ -460,6 +464,7 @@ impl ProjectDatabase {
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
         let db = Self {
+            output: Default::default(),
             conn,
             artifact_ready: None,
             path: None,
@@ -4509,6 +4514,7 @@ mod tests {
             Err(StorageError::Secret("stopped".to_owned()))
         }
         let db = ProjectDatabase {
+            output: Default::default(),
             artifact_ready: None,
             conn: Connection::open_in_memory().unwrap(),
             path: None,
@@ -5484,7 +5490,7 @@ mod tests {
     }
 
     /// The record of run `id` of `project`, run number 1, as saved when it ended.
-    fn run_record(id: &str, project: &Project) -> PersistedWorkflowRun {
+    pub(super) fn run_record(id: &str, project: &Project) -> PersistedWorkflowRun {
         PersistedWorkflowRun {
             id: id.to_owned(),
             project_id: project.id,

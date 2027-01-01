@@ -58,7 +58,9 @@ pub(super) fn spawn_with_control(
                         cost_is_estimate: false,
                         estimated_cost_micros: 0,
                         cost_unreported: false,
-                        summary: if worker.is_paused() {
+                        summary: if let Some(pause)=worker.storage_pause() {
+                            format!("{} Bruk couldn’t save the checkpoint. Recovery is required. Check the work before retrying.",pause.message())
+                        } else if worker.is_paused() {
                             format!("Pause could not be saved. Review the run before continuing. {message}")
                         } else { message.clone() },
                         error: Some(message),
@@ -234,6 +236,26 @@ fn execute(
         "workflow.machine.launch run_id={} mode={mode} revision={}",
         request.run_id.escape_debug(), journal.revision());
     let (tx, events) = crate::recording::EventSender::channel(journal.revision());
+    if let Some(pause) = host.storage {
+        let retry = store
+            .output(&request.run_id)
+            .ok_or(factory_workflows::output::Failure::Unavailable)
+            .and_then(|sink| sink.retry(&request.run_id));
+        match retry {
+            Ok(()) => {
+                host.storage = None;
+                let _ = tx.send(RunnerEvent::Recorded {
+                    fact: Box::new(factory_workflows::run_facts::RunFact::StorageV1 {
+                        pause: None,
+                    }),
+                });
+            }
+            Err(reason) => control.pause_for_storage(
+                &tx,
+                factory_workflows::output::StoragePause { reason, ..pause },
+            ),
+        }
+    }
     let root = request.runtime_root();
     fs::create_dir_all(&root).map_err(|e| format!("Cannot access the run directory: {e}"))?;
     let mut held = controls::preflight(&request, &session, &host)?;
@@ -532,7 +554,10 @@ impl Driver<'_> {
             (
                 Phase::Paused,
                 RunStatusEvent::Held(RunHold::Operator),
-                "Paused. This run is saved and can resume after you quit Bruk.".into(),
+                self.host.storage.map_or_else(
+                    || "Paused. This run is saved and can resume after you quit Bruk.".into(),
+                    |pause| format!("Paused. {}", pause.message()),
+                ),
             )
         } else if self.session.execution.status() == Status::Done && error.is_none() {
             (Phase::Completed, RunStatusEvent::Succeeded, {

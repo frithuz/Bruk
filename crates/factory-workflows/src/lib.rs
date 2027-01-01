@@ -16,6 +16,7 @@ pub mod included_files;
 pub mod instructions;
 pub mod machine;
 pub mod node_path;
+pub mod output;
 pub mod projection;
 pub mod registry;
 pub mod repository_deny_rules;

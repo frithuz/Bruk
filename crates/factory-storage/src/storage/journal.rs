@@ -49,6 +49,23 @@ impl JournalStore {
 }
 
 impl Store for JournalStore {
+    fn output(&self, run: &str) -> Option<Arc<dyn factory_workflows::output::Sink>> {
+        // Headless journal users may have no run history. An actual write
+        // still revalidates the profile and owner under the database lock.
+        if self.initial.is_none()
+            && self
+                .db
+                .lock()
+                .is_ok_and(|db| db.has_output_owner(self.project_id, run) == Ok(false))
+        {
+            return None;
+        }
+        Some(Arc::new(super::output::Results::new(
+            self.db.clone(),
+            self.project_id,
+        )))
+    }
+
     fn verify_review(&self, work: &factory_workflows::machine::WorkId) -> bool {
         let Ok(db) = self.db.lock() else { return false };
         let Ok(Some(journal)) = db.workflow_journal(self.project_id, &work.run_id) else {
@@ -243,6 +260,7 @@ impl ProjectDatabase {
             }
             self.record_artifact_attempts(project, prior.as_ref(), journal)?;
             self.insert_run_events(id, project, current_unix_millis(), events)?;
+            self.confirm_output(id,project,events)?;
             self.journal_evidence(project, prior.as_ref(), journal, events, trigger)
         }).inspect_err(|e| {
             if !matches!(e, StorageError::Journal(_)) {

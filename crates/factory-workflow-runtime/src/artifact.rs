@@ -88,7 +88,11 @@ impl Directory {
             .ok_or("Required artifact is missing")
     }
 
-    fn open_regular(&self, name: &str) -> Result<Option<(File, std::fs::Metadata)>, &'static str> {
+    fn open_regular(
+        &self,
+        name: &str,
+        write: bool,
+    ) -> Result<Option<(File, std::fs::Metadata)>, &'static str> {
         const INVALID: &str = "Artifact must be a regular, unlinked file";
         const READ: &str = "Cannot read artifact";
         let name = filename(name).map_err(|_| INVALID)?;
@@ -101,6 +105,7 @@ impl Directory {
         let mut options = at::OpenOptions::new();
         options
             .read(true)
+            .write(write)
             ._cap_fs_ext_follow(at::FollowSymlinks::No);
         #[cfg(unix)]
         at::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
@@ -119,11 +124,29 @@ impl Directory {
         Ok(Some((file, meta)))
     }
 
+    /// Seek within a profile-owned result without following a symlink, opening
+    /// a device, or allowing writes to a second hard link.
+    pub fn result_file(&self, name: &str, write: bool, create: bool) -> io::Result<File> {
+        if let Some((file, _)) = self.open_regular(name, write).map_err(io::Error::other)? {
+            return Ok(file);
+        }
+        if !write || !create {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut options = at::OpenOptions::new();
+        options.write(true).read(true).create_new(true);
+        #[cfg(unix)]
+        at::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = at::open(&self.file, filename(name)?, &options)?;
+        self.sync()?;
+        Ok(file)
+    }
+
     /// Compare a package entry against the verified source bytes, including
     /// manifests that may exceed the size limit for one workflow file.
     pub fn verify_copy(&self, name: &str, expected: &[u8]) -> Result<(), &'static str> {
         const INVALID: &str = "Cannot verify the saved copy. Export stopped.";
-        let (mut file, meta) = self.open_regular(name)?.ok_or(INVALID)?;
+        let (mut file, meta) = self.open_regular(name, false)?.ok_or(INVALID)?;
         if meta.len() != expected.len() as u64 {
             return Err(INVALID);
         }
@@ -145,7 +168,7 @@ impl Directory {
     pub fn read_optional(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, &'static str> {
         const LARGE: &str = "Artifact exceeds its size limit";
         const READ: &str = "Cannot read artifact";
-        let Some((file, meta)) = self.open_regular(name)? else {
+        let Some((file, meta)) = self.open_regular(name, false)? else {
             return Ok(None);
         };
         if meta.len() > limit || limit > MAX_BYTES {

@@ -153,12 +153,26 @@ fn run_canvas(
         })
     });
     let failed = computed(store::active_failed_run_banner);
+    let storage = computed(move || run.with(WorkflowRunViewData::output_warning));
     let header = view()
         .flex_shrink_0()
         .px(px(22.0))
         .pt(px(18.0))
         .gap(px(14.0))
         .child(run_header(run))
+        .child(dynamic(move || {
+            storage.get().filter(|_| held.get().is_none()).map(|pause| {
+                view()
+                    .test_id("wf-output-pause")
+                    .p(px(10.0))
+                    .bg(palette::pill_warning_bg())
+                    .child(
+                        text(pause)
+                            .text_color(palette::pill_warning_text())
+                            .selectable(true),
+                    )
+            })
+        }))
         .child(dynamic(move || recovery.get().map(recovery_banner)))
         .child(dynamic(move || {
             held.get().map(|(banner, offers)| {

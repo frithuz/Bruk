@@ -7,6 +7,7 @@ use super::{
 use factory_workflows::transcript::{EntryId, EntryRecord};
 
 pub(super) struct Operation {
+    capture: std::sync::Mutex<Option<factory_workflows::output::Writer>>,
     record: EntryRecord,
     step_index: usize,
     path: NodePath,
@@ -17,7 +18,8 @@ impl Operation {
     pub fn start(env: &StepEnv<'_>, input: &StepInput<'_>, target: &str) -> Self {
         let mut record = EntryRecord::new(EntryId::new_v4());
         record.started_ms = Some(env.tx.now().unix_ms);
-        let operation = Self {
+        let mut operation = Self {
+            capture: Default::default(),
             record,
             step_index: input.index,
             path: input.path.clone(),
@@ -28,6 +30,13 @@ impl Operation {
             node_path: input.path.clone(),
             entry: operation.entry("running", ToolStatusTone::Running, vec![]),
         });
+        if let Some(mut writer) = super::output::start(env, input.index, operation.record.id) {
+            use factory_workflows::output::Stream;
+            writer.replace(Stream::Target, target);
+            writer.replace(Stream::Folder, &env.working_dir.to_string_lossy());
+            writer.flush();
+            operation.capture = std::sync::Mutex::new(Some(writer));
+        }
         operation
     }
 
@@ -54,6 +63,15 @@ impl Operation {
         mut entry: StepTranscriptEntry,
         exit_code: Option<i32>,
     ) {
+        if let Some(writer) = self
+            .capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            // A target alone is not a complete process result.
+            super::output::finish(env, writer, false);
+        }
         let mut record = self.record.clone();
         record.ended_ms = Some(env.tx.now().unix_ms);
         record.exit_code = exit_code;

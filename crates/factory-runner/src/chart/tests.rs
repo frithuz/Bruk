@@ -1,4 +1,5 @@
 use super::*;
+mod output;
 mod workflow_events;
 use factory_module_api::definitions::DefinitionBundle;
 use factory_modules::testing::OtlpReceiver;

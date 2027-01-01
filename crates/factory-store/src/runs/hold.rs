@@ -283,7 +283,11 @@ impl HeldRun {
             None if self.saved.status == RunExecutionState::Paused => HeldRunBanner {
                 run_id: self.saved.id.clone(),
                 state: self.saved.status,
-                message: self.saved.summary.clone(),
+                message: self
+                    .saved
+                    .view
+                    .output_warning()
+                    .unwrap_or_else(|| self.saved.summary.clone()),
                 action: None,
                 can_resume: true,
                 offers_restart_fresh: false,

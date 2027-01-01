@@ -56,6 +56,9 @@ pub struct OperationObservation {
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostState {
+    /// Set before pausing for storage. Verify and drain pending results before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<factory_workflows::output::StoragePause>,
     /// Absent in old checkpoints. Omit when absent to preserve their checksum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<factory_workflows::run_accounts::RunAccounts>,

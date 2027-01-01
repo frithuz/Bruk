@@ -268,6 +268,7 @@ struct QuestionSlot {
 }
 
 struct ControlShared {
+    storage: Mutex<Option<factory_workflows::output::StoragePause>>,
     // Publish cancellation and its cause together. Only an operator Stop
     // may discard pending work from the recovery checkpoint.
     stop: OnceLock<RunStop>,
@@ -402,6 +403,7 @@ impl RunControlHandle {
             #[cfg(test)]
             test_hooks: TestHooks::default(),
             shared: Arc::new(ControlShared {
+                storage: Default::default(),
                 stop: OnceLock::new(),
                 paused: OnceLock::new(),
                 pause_signal: CancelToken::new(),

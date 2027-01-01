@@ -85,6 +85,12 @@ pub enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum RunFact {
+    OutputV1 {
+        seal: crate::output::Seal,
+    },
+    StorageV1 {
+        pause: Option<crate::output::StoragePause>,
+    },
     FinalMessageV1 {
         attempt: String,
         text: String,
@@ -113,6 +119,7 @@ pub enum RunFact {
 #[serde(default)]
 pub struct RunFacts {
     pub sequence: u64,
+    pub storage: Option<crate::output::StoragePause>,
     pub tries: Vec<TryRecord>,
     pub route: crate::route::Route,
     pub changes: crate::changes::Changes,
@@ -191,6 +198,8 @@ impl RunFacts {
         self.sequence += 1;
         let sequence = self.sequence;
         match fact {
+            RunFact::OutputV1 { .. } => {}
+            RunFact::StorageV1 { pause } => self.storage = *pause,
             RunFact::FinalMessageV1 { attempt, text } => {
                 if let Some(record) = self.tries.iter_mut().rev().find(|t| t.id == *attempt) {
                     record.final_message.get_or_insert_with(|| text.clone());
