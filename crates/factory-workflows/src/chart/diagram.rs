@@ -18,6 +18,10 @@ pub struct Diagram {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
+    #[serde(default, skip_serializing_if = "Story::is_empty")]
+    pub story: Story,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub path: NodePath,
     pub title: String,
     pub kind: String,
@@ -25,6 +29,24 @@ pub struct Card {
     pub lane: bool,
     pub invocations: Vec<Call>,
     pub edges: Vec<Edge>,
+}
+
+/// Optional, literal words from the workflow at launch. Old diagrams have none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Story {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+impl Story {
+    fn is_empty(&self) -> bool {
+        self.doing.is_none() && self.done.is_none() && self.next.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +114,14 @@ impl Diagram {
                     StateKind::Final => "Final",
                 };
                 Card {
+                    story: doc
+                        .authored()
+                        .pointer(&format!("{}/meta/bruk/story", state.pointer))
+                        .and_then(|raw| Story::deserialize(raw).ok())
+                        .unwrap_or_default(),
+                    description: doc
+                        .description(&state.pointer)
+                        .map(|(text, _)| text.to_owned()),
                     title: title.into(),
                     kind: kind.into(),
                     entry: enclosing.and_then(|p| p.initial.as_ref()) == Some(&path),

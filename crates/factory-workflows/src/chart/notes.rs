@@ -68,6 +68,28 @@ impl Document {
             }
         }
         let Value::Object(fields) = node else { return };
+        if matches!(role, Role::State)
+            && !pointer.is_empty()
+            && let Some(meta) = fields.get_mut("meta").and_then(Value::as_object_mut)
+            && let Some(bruk) = meta.get_mut("bruk").and_then(Value::as_object_mut)
+        {
+            // Only state metadata is presentation. In input, context and
+            // transition payloads these names are ordinary application data.
+            let base = format!("{pointer}/meta/bruk");
+            let mut projected = false;
+            if let Some(story) = bruk.shift_remove("story") {
+                projected = true;
+                self.validate_story(&child(&base, "story"), &story);
+            }
+            // A first phrase must not add empty objects to the execution digest.
+            // Leave pre-existing metadata in place, in its original order.
+            if projected && bruk.is_empty() {
+                meta.shift_remove("bruk");
+                if meta.is_empty() {
+                    fields.shift_remove("meta");
+                }
+            }
+        }
         // Rebuild in source order, including escaped keys. Swap-removing a
         // note here would silently change transition or region priority.
         for (mut key, mut value) in std::mem::take(fields) {
@@ -104,6 +126,37 @@ impl Document {
             self.diagnostics.push(self.diagnostic(
                 &child(pointer, "initial"),
                 "an initial target needs a child state",
+            ));
+        }
+    }
+
+    fn validate_story(&mut self, path: &str, story: &Value) {
+        let Some(words) = story.as_object() else {
+            self.diagnostics
+                .push(self.diagnostic(path, "story must be a mapping of doing, done and next"));
+            return;
+        };
+        for (key, value) in words {
+            let field = child(path, key);
+            if matches!(key.as_str(), "doing" | "done" | "next") {
+                self.validate_phrase(&field, value, 120);
+            } else {
+                self.diagnostics.push(self.diagnostic(
+                    &field,
+                    format!("unknown story field '{key}', expected doing, done or next"),
+                ));
+            }
+        }
+    }
+
+    fn validate_phrase(&mut self, path: &str, value: &Value, limit: usize) {
+        if !value
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= limit)
+        {
+            self.diagnostics.push(self.diagnostic(
+                path,
+                format!("expected nonempty text of at most {limit} characters"),
             ));
         }
     }

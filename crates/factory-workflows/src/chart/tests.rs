@@ -544,3 +544,72 @@ fn a_multiline_prompt_can_change_without_affecting_the_next_key() {
     assert!(altered.source().contains("- guard: {type: fast}"));
     assert!(altered.source().contains("# Preferred"));
 }
+
+#[test]
+fn state_story_is_literal_and_does_not_change_execution() {
+    let plain = SIMPLE.replace(
+        "command: 'cargo check'",
+        "command: 'cargo check', story: {done: data}",
+    );
+    let words = "    meta: {bruk: {story: {doing: compiling, done: compiled, next: compile}}}\n";
+    let annotated = plain.replace(
+        "    invoke:",
+        &format!("{words}    description: Why compile\n    invoke:"),
+    );
+    let original = Document::parse(&plain).unwrap();
+    let doc = Document::parse(&annotated).unwrap();
+    assert_eq!(doc.digest(), original.digest());
+    assert_eq!(doc.machine(), original.machine());
+    assert_eq!(
+        doc.machine()["states"]["check"]["invoke"]["input"]["story"]["done"],
+        "data"
+    );
+    let removed = Document::parse(&annotated.replace(words, "")).unwrap();
+    assert_eq!(removed.digest(), original.digest());
+    let projection =
+        crate::projection::Projection::build(&doc, &crate::registry::Registry::default());
+    let diagram = diagram::Diagram::build(&doc, &projection);
+    let saved: diagram::Diagram = serde_json::from_value(json!(diagram)).unwrap();
+    let card = saved
+        .cards
+        .iter()
+        .find(|c| c.path.id() == Some("check"))
+        .unwrap();
+    assert_eq!(card.description.as_deref(), Some("Why compile"));
+    assert_eq!(card.story.doing.as_deref(), Some("compiling"));
+    assert_eq!(card.story.done.as_deref(), Some("compiled"));
+    assert_eq!(card.story.next.as_deref(), Some("compile"));
+    let other = SIMPLE.replace(
+        "    invoke:",
+        "    meta: {owner: team, bruk: {name: Build}, priority: low}\n    invoke:",
+    );
+    let more = other.replace("name: Build", "story: {doing: compiling}, name: Build");
+    assert_eq!(
+        Document::parse(&other).unwrap().digest(),
+        Document::parse(&more).unwrap().digest()
+    );
+}
+
+#[test]
+fn story_diagnostics_point_to_the_offending_field() {
+    for bad in [
+        "doing: '  '",
+        "done: 20",
+        "next: null",
+        "typo: text",
+        &format!("doing: {}", "é".repeat(121)),
+    ] {
+        let source = format!(
+            "id: a\ninitial: b\nstates:\n  b:\n    meta:\n      bruk:\n        story:\n          {bad}\n"
+        );
+        let err = Document::parse(&source).unwrap_err();
+        assert_eq!(err.line, 8, "{err}");
+        assert_eq!(
+            err.pointer,
+            format!(
+                "/states/b/meta/bruk/story/{}",
+                bad.split(':').next().unwrap()
+            )
+        );
+    }
+}

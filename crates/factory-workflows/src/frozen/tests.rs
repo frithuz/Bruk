@@ -204,3 +204,38 @@ fn recursive_missing_and_untrusted_calls_fail_before_launch() {
         assert!(err.contains(reason), "{err}");
     }
 }
+
+#[test]
+fn frozen_composite_keeps_its_own_words_and_source_checks() {
+    let legacy = load(ROOT, OUTER, INNER).freeze("build").unwrap();
+    let annotated = INNER.replace(
+        "  work:\n",
+        "  work:\n    meta: {bruk: {story: {doing: checking}}}\n",
+    );
+    let mut frozen = load(ROOT, OUTER, &annotated).freeze("build").unwrap();
+    assert_eq!(legacy.digest, frozen.digest);
+    let old = legacy
+        .composites
+        .values()
+        .find(|d| d.source == INNER)
+        .unwrap();
+    assert!(
+        old.document()
+            .unwrap()
+            .authored()
+            .pointer("/states/work/meta")
+            .is_none()
+    );
+    let child = frozen
+        .composites
+        .values_mut()
+        .find(|d| d.source == annotated)
+        .unwrap();
+    assert_ne!(old.revision, child.revision);
+    assert_eq!(
+        child.document().unwrap().authored()["states"]["work"]["meta"]["bruk"]["story"]["doing"],
+        "checking"
+    );
+    child.source = child.source.replace("checking", "rewritten");
+    assert!(child.document().is_err());
+}

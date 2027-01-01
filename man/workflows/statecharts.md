@@ -531,6 +531,29 @@ whole object and a field inside it also overlaps. Joining the data doesn't selec
 Pass the kept lanes as typed data to `bruk.merge` using `lanes: "{{ context.results.kept }}"`.
 See [Parallel blocks](README.md#parallel-blocks) for workspace choices.
 
+## Words for a run
+
+Give a state up to three short phrases under `meta.bruk.story`. Write what someone is
+doing now, what they did and what they will do next. Leave out the person's name.
+For example, Bruk can put “Claude is” before “writing tests that fail”.
+
+```yaml
+red:
+  description: Check that a test catches the reported bug before changing the code.
+  meta:
+    bruk:
+      name: Write failing tests
+      story:
+        doing: writing tests that fail
+        done: wrote tests that fail
+        next: write tests that fail
+```
+
+Each phrase is optional. Supply between 1 and 120 characters of text for each one
+you use. Bruk can use the step name wherever a phrase is missing. The words and
+the state's description stay with the run that started with them. They do not
+change what runs or get sent as instructions to an agent.
+
 ## Notes and payloads
 
 A YAML comment can sit beside any line. A multiline `description` on an invocation travels with
