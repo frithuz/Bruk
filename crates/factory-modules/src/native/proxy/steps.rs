@@ -271,6 +271,37 @@ mod tests {
     }
 
     #[test]
+    fn step_log_can_span_many_valid_frames() {
+        let (read, write) = io::pipe().unwrap();
+        let peer = Peer::start(read, write, move |peer, method, params, cancel| {
+            if method == STEP_LOG {
+                return peer.callbacks().dispatch(method, params);
+            }
+            let handle = params["log"].as_u64().unwrap();
+            for i in 0..10 {
+                let entry = StepLogEntry::info(format!("{i}{}", "a".repeat(1024 * 1024)));
+                peer.call(
+                    STEP_LOG,
+                    json!({"handle":handle,"value":entry}),
+                    cancel,
+                    SHORT_TIMEOUT,
+                )?;
+            }
+            Ok(json!({"status":"succeeded"}))
+        });
+        let lines = Mutex::new(0);
+        let sink = |entry: StepLogEntry| {
+            let mut next = lines.lock().unwrap();
+            assert_eq!(entry.message.len(), 1024 * 1024 + 1);
+            assert!(entry.message.starts_with(&next.to_string()));
+            *next += 1;
+        };
+        let response = execute(&peer, json!({}), &sink, &CancelToken::new()).unwrap();
+        assert_eq!(response["status"], "succeeded");
+        assert_eq!(lines.into_inner().unwrap(), 10);
+    }
+
+    #[test]
     fn hands_off_logs_in_order_and_retires_the_handle_on_reply_or_stop() {
         let (read, write) = io::pipe().unwrap();
         let (send, handles) = mpsc::channel();

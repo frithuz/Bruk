@@ -524,35 +524,31 @@ const RUN_ENTRY_STDOUT_LINES: usize = 80;
 const RUN_ENTRY_STDERR_LINES: usize = 40;
 
 /// Keep the command's opening context and final diagnostics within the stream's line budget.
-fn append_stream(
-    output: &mut Vec<TerminalLine>,
-    lines: &[String],
-    limit: usize,
-    badge: Option<&str>,
-) {
+fn append_stream(output: &mut Vec<TerminalLine>, lines: &str, limit: usize, badge: Option<&str>) {
     let line = |text: &str| TerminalLine {
         badge: badge.map(str::to_owned),
         badge_tone: TerminalBadgeTone::Info,
         text: operation::preview(text, 1024),
         muted_suffix: None,
     };
-    if lines.len() <= limit {
-        output.extend(lines.iter().map(|text| line(text)));
+    let total = lines.lines().count();
+    if total <= limit {
+        output.extend(lines.lines().map(line));
         return;
     }
     let head = limit / 2;
-    let omitted = lines.len() - limit + 1; // The marker takes one line.
-    output.extend(lines[..head].iter().map(|text| line(text)));
+    let omitted = total - limit + 1;
+    output.extend(lines.lines().take(head).map(line));
     output.push(line(&format!("… {omitted} lines omitted …")));
-    output.extend(lines[head + omitted..].iter().map(|text| line(text)));
+    output.extend(lines.lines().skip(head + omitted).map(line));
 }
 
 /// The caller redacts both streams. The exit code determines the command's status.
 pub(crate) fn run_entry(
     target: String,
     exit_code: Option<i32>,
-    stdout: &[String],
-    stderr: &[String],
+    stdout: &str,
+    stderr: &str,
 ) -> StepTranscriptEntry {
     let mut output_lines = Vec::new();
     append_stream(&mut output_lines, stdout, RUN_ENTRY_STDOUT_LINES, None);
@@ -575,15 +571,6 @@ pub(crate) fn run_entry(
         output_lines,
         expanded: exit_code != Some(0),
     }
-}
-
-/// A finished child's output as lines, with bytes that aren't UTF-8 replaced rather than ending
-/// the output there.
-pub(crate) fn output_lines(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .map(str::to_owned)
-        .collect()
 }
 
 pub(crate) fn truncate_for_prompt(raw: &str, max_chars: usize) -> String {

@@ -100,6 +100,7 @@ pub struct ChildCommand {
     env_clear: bool,
     env_remove: BTreeSet<OsString>,
     env_remove_prefixes: Vec<String>,
+    tap: Option<Tap>,
     stdin_bytes: Option<Vec<u8>>,
     timeout: Option<Duration>,
     grace: Duration,
@@ -123,6 +124,7 @@ impl ChildCommand {
             env_clear: false,
             env_remove: BTreeSet::new(),
             env_remove_prefixes: Vec::new(),
+            tap: None,
             stdin_bytes: None,
             timeout: None,
             grace: DEFAULT_GRACE,
@@ -133,6 +135,14 @@ impl ChildCommand {
             #[cfg(any(test, feature = "testing"))]
             timeout_armed_by: None,
         }
+    }
+
+    /// Observe reads before any decoding. Runs on the pipe readers and can
+    /// slow the producer. The callbacks for different pipes can overlap.
+    /// They have all finished when run returns, even on cancellation.
+    pub fn on_output(mut self, tap: impl Fn(Pipe, &[u8]) + Send + Sync + 'static) -> Self {
+        self.tap = Some(Arc::new(tap));
+        self
     }
 
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
@@ -315,7 +325,8 @@ impl ChildCommand {
                 let _ = stdin.write_all(&bytes);
             });
         }
-        let collector = Collector::start(child.stdout.take(), child.stderr.take());
+        let collector =
+            Collector::start(child.stdout.take(), child.stderr.take(), self.tap.clone());
         let poll = cancel.poll();
         let token = cancel.token();
         // Cancelling the token wakes whichever of the waits below is under way.
@@ -347,17 +358,21 @@ impl ChildCommand {
             source,
         })?;
 
-        let drained_by = Instant::now().checked_add(self.drain_timeout);
+        let since = collector.drain_clock();
+        let remaining = || {
+            self.drain_timeout
+                .saturating_sub(collector.drain_clock().saturating_sub(since))
+        };
         let complete = loop {
             let step = poll.map(|poll| Instant::now() + poll);
-            let until = match (drained_by, step) {
+            let until = match (Instant::now().checked_add(remaining()), step) {
                 (Some(drained_by), Some(step)) => Some(drained_by.min(step)),
                 (drained_by, step) => drained_by.or(step),
             };
             if collector.wait_closed(until, token) {
                 break true;
             }
-            if drained_by.is_some_and(|drained_by| Instant::now() >= drained_by) {
+            if remaining().is_zero() {
                 break false;
             }
             if cancel.is_cancelled() {
@@ -365,12 +380,12 @@ impl ChildCommand {
                 return Err(ChildError::Cancelled);
             }
         };
-        let (stdout, stderr) = collector.finish();
+        let (stdout, stderr, failed) = collector.finish();
         Ok(ChildOutput {
             status,
             stdout,
             stderr,
-            output_incomplete: !complete,
+            output_incomplete: !complete || failed,
         })
     }
 
@@ -737,6 +752,11 @@ struct Collected {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     open: usize,
+    failed: bool,
+    tap: Option<Tap>,
+    writing: usize,
+    idle_since: Instant,
+    idle: Duration,
     /// Cleared once the caller has taken the output; later reads are thrown away.
     keep: bool,
     /// Runs in [`Collector::wait_closed`] just before it waits, with the state locked, so a test
@@ -745,14 +765,17 @@ struct Collected {
     on_wait: Option<Box<dyn Fn() + Send>>,
 }
 
-#[derive(Clone, Copy)]
-enum Stream {
+type Tap = Arc<dyn Fn(Pipe, &[u8]) + Send + Sync>;
+
+/// Source pipe for ChildCommand::on_output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pipe {
     Stdout,
     Stderr,
 }
 
 impl Collector {
-    fn start(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>) -> Self {
+    fn start(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>, tap: Option<Tap>) -> Self {
         let collector = Self {
             shared: Arc::new((
                 Mutex::new(Collected {
@@ -760,6 +783,11 @@ impl Collector {
                     stderr: Vec::new(),
                     open: usize::from(stdout.is_some()) + usize::from(stderr.is_some()),
                     keep: true,
+                    tap,
+                    failed: false,
+                    writing: 0,
+                    idle_since: Instant::now(),
+                    idle: Duration::ZERO,
                     #[cfg(test)]
                     on_wait: None,
                 }),
@@ -767,15 +795,15 @@ impl Collector {
             )),
         };
         if let Some(stdout) = stdout {
-            collector.read_in_background(stdout, Stream::Stdout);
+            collector.read_in_background(stdout, Pipe::Stdout);
         }
         if let Some(stderr) = stderr {
-            collector.read_in_background(stderr, Stream::Stderr);
+            collector.read_in_background(stderr, Pipe::Stderr);
         }
         collector
     }
 
-    fn read_in_background(&self, mut pipe: impl Read + Send + 'static, stream: Stream) {
+    fn read_in_background(&self, mut pipe: impl Read + Send + 'static, stream: Pipe) {
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
             let (collected, closed) = &*shared;
@@ -784,20 +812,41 @@ impl Collector {
                 match pipe.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(read) => {
-                        let mut collected = lock(collected);
-                        if collected.keep {
+                        let mut state = lock(collected);
+                        if state.keep {
                             match stream {
-                                Stream::Stdout => {
-                                    collected.stdout.extend_from_slice(&chunk[..read])
+                                Pipe::Stdout => state.stdout.extend_from_slice(&chunk[..read]),
+                                Pipe::Stderr => state.stderr.extend_from_slice(&chunk[..read]),
+                            }
+                            if let Some(tap) = state.tap.clone() {
+                                if state.writing == 0 {
+                                    let elapsed = state.idle_since.elapsed();
+                                    state.idle += elapsed;
                                 }
-                                Stream::Stderr => {
-                                    collected.stderr.extend_from_slice(&chunk[..read])
+                                state.writing += 1;
+                                // Cancellation also takes the state lock. Never hold
+                                // it while waiting for a storage device.
+                                drop(state);
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        tap(stream, &chunk[..read])
+                                    }));
+                                let mut state = lock(collected);
+                                state.writing -= 1;
+                                state.idle_since = Instant::now();
+                                if result.is_err() {
+                                    state.failed = true;
+                                    state.tap = None;
                                 }
+                                closed.notify_all();
                             }
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+                    Err(_) => {
+                        lock(collected).failed = true;
+                        break;
+                    }
                 }
             }
             lock(collected).open -= 1;
@@ -847,14 +896,45 @@ impl Collector {
         shared.1.notify_all();
     }
 
+    /// Only count drain time outside the callbacks. A slow receiver
+    /// must not trigger the timeout for an inherited pipe.
+    fn drain_clock(&self) -> Duration {
+        let state = lock(&self.shared.0);
+        if state.writing == 0 {
+            state.idle + state.idle_since.elapsed()
+        } else {
+            state.idle
+        }
+    }
+
+    fn detach(&self) -> MutexGuard<'_, Collected> {
+        let mut state = lock(&self.shared.0);
+        state.keep = false;
+        state.tap = None;
+        while state.writing != 0 {
+            state = self
+                .shared
+                .1
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state
+    }
+
     /// Takes what was read so far; anything read later is thrown away.
-    fn finish(self) -> (Vec<u8>, Vec<u8>) {
-        let mut collected = lock(&self.shared.0);
-        collected.keep = false;
+    fn finish(self) -> (Vec<u8>, Vec<u8>, bool) {
+        let mut collected = self.detach();
         (
             std::mem::take(&mut collected.stdout),
             std::mem::take(&mut collected.stderr),
+            collected.failed,
         )
+    }
+}
+
+impl Drop for Collector {
+    fn drop(&mut self) {
+        drop(self.detach());
     }
 }
 

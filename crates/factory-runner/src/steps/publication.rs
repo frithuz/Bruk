@@ -303,6 +303,7 @@ pub(super) fn publish(
     shell: &ChildCommand,
     script: &Script,
     audit: &Audit,
+    operation: &super::operation::Operation,
 ) -> Result<Output, RunnerError> {
     let cmd = Commands {
         shell,
@@ -316,7 +317,9 @@ pub(super) fn publish(
     // Preserve stdout as the single PR URL and collect all diagnostics
     // for the ordinary (redacted) step transcript only.
     let mut run = |body: &str| {
-        let mut out = cmd.command(body).run_with_cancel(cmd.cancel)?;
+        let mut out = operation
+            .observe(cmd.command(body))
+            .run_with_cancel(cmd.cancel)?;
         diagnostics.append(&mut out.stderr);
         out.stderr.clone_from(&diagnostics);
         incomplete |= out.output_incomplete;
@@ -404,8 +407,8 @@ pub(super) fn publish(
         run(&format!("url=''\n{}{}", script.create, script.print))
     } else {
         // The value is data, not a fragment of shell code.
-        let mut printed = cmd
-            .command(&script.print)
+        let mut printed = operation
+            .observe(cmd.command(&script.print))
             .env("url", out.stdout_text().as_ref())
             .run_with_cancel(cmd.cancel);
         if let Ok(out) = &mut printed {

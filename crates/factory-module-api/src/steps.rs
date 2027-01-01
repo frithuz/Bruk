@@ -889,8 +889,8 @@ pub trait ModelRequest {
     );
 }
 
-/// Where a running step's log lines go. Bruk redacts each line on its own, so don't split a
-/// value across lines. Closures `Fn(StepLogEntry)` are sinks too.
+/// Where a running step's log lines go. Bruk checks adjacent messages for
+/// split secrets before forwarding them. Closures `Fn(StepLogEntry)` are sinks too.
 pub trait StepLogSink: Send + Sync {
     /// Start only for an actual model invocation. Ordinary log sinks and
     /// calls without an approved operation context remain uninstrumented.

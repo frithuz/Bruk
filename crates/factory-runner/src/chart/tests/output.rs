@@ -25,6 +25,7 @@ struct Faults {
     checkpoint: AtomicBool,
     slow: AtomicBool,
     seen: Mutex<usize>,
+    received: Mutex<Vec<Chunk>>,
 }
 
 impl Sink for Faults {
@@ -32,7 +33,8 @@ impl Sink for Faults {
         clippy::disallowed_methods,
         reason = "simulate slow synchronous disk writes"
     )]
-    fn write(&self, _: &str, _: Chunk) -> Result<(), Failure> {
+    fn write(&self, _: &str, chunk: Chunk) -> Result<(), Failure> {
+        self.received.lock().unwrap().push(chunk);
         *self.seen.lock().unwrap() += 1;
         if self.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(40));
@@ -149,5 +151,39 @@ fn slow_writes_slow_the_worker_without_pausing() {
             .unwrap()
             .iter()
             .all(|j| j.phase() != Phase::Paused)
+    );
+}
+
+#[test]
+fn a_signal_retains_bytes_without_a_successful_seal() {
+    use factory_workflows::{output::Stream, run_facts::RunFact};
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Arc::new(Profile::default());
+    let yaml = COMMANDS.replace(
+        "printf x >> published; printf ok",
+        "printf before; kill -TERM $$",
+    );
+    let (req, mut launch) = launch_for(dir.path(), &yaml, &profile.store);
+    launch.store = profile.clone();
+    let events = launch_events(req, launch);
+    let result = events
+        .iter()
+        .find_map(|event| match event {
+            RunnerEvent::Recorded { fact } => match &**fact {
+                RunFact::OutputV1 { seal } => Some(*seal),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert!(!result.complete);
+    assert!(
+        profile
+            .faults
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.entry == result.entry && c.stream == Stream::Stdout && c.text() == "before")
     );
 }

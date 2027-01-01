@@ -18,8 +18,8 @@ use factory_workflows::{
 
 use super::{
     PathSource, Step, StepEnv, StepInput, StepOutput, StepOutputCapture, StepResult,
-    current_git_info, emit_live_diffs, output_lines, report_command_path_problem,
-    report_secret_problem, run_entry, step_outputs, truncate_for_prompt,
+    current_git_info, emit_live_diffs, report_command_path_problem, report_secret_problem,
+    run_entry, step_outputs, truncate_for_prompt,
 };
 use crate::{RunnerError, RunnerEvent};
 
@@ -215,12 +215,12 @@ fn run_shell_step(
     }
     let operation = super::operation::Operation::start(env, input, &rendered_cmd);
     let result = match (&audit, super::publication::script(&rendered_cmd)) {
-        (Some(audit), Some(script)) if !run_branch.is_empty() => {
-            super::publication::publish(env, &command, script, audit).inspect_err(|error| {
-                operation.failed(env, &error.to_string(), env.control.is_stopped())
-            })?
-        }
-        _ => command
+        (Some(audit), Some(script)) if !run_branch.is_empty() => super::publication::publish(
+            env, &command, script, audit, &operation,
+        )
+        .inspect_err(|error| operation.failed(env, &error.to_string(), env.control.is_stopped()))?,
+        _ => operation
+            .observe(command)
             .arg(&rendered_cmd)
             .run_with_cancel(env.control.agent_cancel()),
     };
@@ -241,38 +241,30 @@ fn run_shell_step(
     };
     if output.output_incomplete {
         log::warn!(target: "bruk::workflow",
-            "workflow.step.shell_output_incomplete run_id={} step_index={} invoke_id={} reason=pipes_held_open_after_exit",
+            "workflow.step.shell_output_incomplete run_id={} step_index={} invoke_id={} reason=pipe_drain_incomplete",
             env.request.run_id,
             step_index,
             step.id,
         );
     }
     let mut duration_ms = started.elapsed().as_millis() as u64;
-    let stdout_lines = output_lines(&output.stdout);
-    let stderr_lines = output_lines(&output.stderr);
 
     let exit_code = output.status.code().unwrap_or(-1);
-    let redacted_stdout_lines: Vec<String> = stdout_lines
-        .iter()
-        .map(|l| env.redactor.redact(l))
-        .collect();
-    let redacted_stderr_lines: Vec<String> = stderr_lines
-        .iter()
-        .map(|l| env.redactor.redact(l))
-        .collect();
-    let stdout_str = redacted_stdout_lines.join("\n");
-    let stderr_str = redacted_stderr_lines.join("\n");
-
+    let stdout = env
+        .redactor
+        .redact(&String::from_utf8_lossy(&output.stdout));
+    let stderr = env
+        .redactor
+        .redact(&String::from_utf8_lossy(&output.stderr));
+    let successful = output.success();
+    drop(output.stdout);
+    drop(output.stderr);
     let observed_code = output.status.code().filter(|_| !env.control.is_stopped());
     operation.finish(
         env,
-        run_entry(
-            operation.target.clone(),
-            observed_code,
-            &redacted_stdout_lines,
-            &redacted_stderr_lines,
-        ),
+        run_entry(operation.target.clone(), observed_code, &stdout, &stderr),
         observed_code,
+        observed_code.is_some() && !output.output_incomplete,
     );
     // 127 is the shell's "command not found": say which PATH it looked on.
     if exit_code == COMMAND_NOT_FOUND {
@@ -296,6 +288,23 @@ fn run_shell_step(
         });
     }
 
+    // Preserve the execution contract of lines().join("\\n") without
+    // allocating one string per line in either the preview or result.
+    let normalize = |mut text: String| {
+        if text.ends_with('\n') {
+            text.pop();
+            if text.ends_with('\r') {
+                text.pop();
+            }
+        }
+        if text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text
+        }
+    };
+    let stdout_str = normalize(stdout);
+    let stderr_str = normalize(stderr);
     let combined = if stderr_str.is_empty() {
         stdout_str.clone()
     } else if stdout_str.is_empty() {
@@ -307,11 +316,7 @@ fn run_shell_step(
         let mut fact = Observation::new(
             "shell.result",
             "shell",
-            if output.success() {
-                "confirmed"
-            } else {
-                "failed"
-            },
+            if successful { "confirmed" } else { "failed" },
         );
         if let Some(code) = observed_code {
             fact = fact.field("exit_code", code.to_string());

@@ -54,6 +54,7 @@ enum Behaviour {
     },
     Fail,
     LeakKey,
+    LongLog,
     ProviderError,
     WaitForStop,
     /// Answers having used 1,100 tokens of `acme/swift-1`, billed at $3.00.
@@ -133,6 +134,15 @@ impl WorkflowStepHandler for FakePost {
                 Err(ModuleError::invalid_input(format!(
                     "Private diagnostic body {message} from {key}"
                 )))
+            }
+            Behaviour::LongLog => {
+                log.info(&API_KEY[..10]);
+                log.warning(&API_KEY[10..]);
+                for i in 0..245 {
+                    log.info(&format!("entry {i}"));
+                }
+                log.error("end of log");
+                Ok(StepExecOutcome::succeeded("complete").with_output("message_id", "saved"))
             }
             Behaviour::LeakKey => {
                 let env = ctx.environment().agent_env(&request.env_token)?;
@@ -1041,4 +1051,141 @@ fn pausing_after_a_write_with_a_lost_reply_requires_an_explicit_retry() {
         .confirm_retry(operation, registry, &access, &store)
         .unwrap();
     assert_eq!(lock(&post.requests).len(), 1);
+}
+
+#[test]
+fn reopen_complete_module_and_shell_results_after_a_long_command() {
+    use factory_storage::{JournalStore, PersistedWorkflowRun, ProjectDatabase};
+    use factory_workflows::output::{State, Stream};
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, _post) = chat_host(temp.path(), Behaviour::LongLog);
+    let path = temp.path().join("profile.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db
+        .register_project("repo", repo.to_str().unwrap(), "main", "")
+        .unwrap();
+    assert_eq!(project.id, 1);
+    let mut req = request(
+        &repo,
+        vec![
+            post_step("log", "large", json!({"channel":"#work"})),
+            shell_with_env(
+                "large",
+                "last",
+                r#"printf '%s\r\n\n' "$RECEIPT"
+cat payload
+printf '\r\n%s' "$API_KEY"
+printf 'failed\r\n\nlast' >&2
+exit 9"#,
+                &[("RECEIPT", "{{ steps.log.message_id }}")],
+            ),
+            shell_with_env("last", "done", "printf done; printf error >&2", &[]),
+        ],
+        temp.path().join("rt"),
+        &host,
+    );
+    let block = "北".repeat(3_500_000);
+    let data = format!("{block}middle{block}");
+    fs::write(repo.join("payload"), &data).unwrap();
+    let (_store, resolver) = crate::tests::api_key_resolver(API_KEY);
+    req.secret_resolver = Some(resolver);
+    req.project_id = project.id;
+    let run = req.run_id.clone();
+    let saved = PersistedWorkflowRun {
+        id: run.clone(),
+        project_id: project.id,
+        project_name: "repo".into(),
+        workflow_id: "notify".into(),
+        workflow_name: "Notify".into(),
+        run_number: 1,
+        status: RunExecutionState::Running,
+        provider: "agent".into(),
+        work_key: req.work_key.clone(),
+        branch_name: "main".into(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 0,
+        summary: String::new(),
+        view: WorkflowRunViewData::empty("repo", "Notify"),
+        started_at: 1,
+        finished_at: None,
+    };
+    let launch = crate::chart::Launch {
+        frozen: req.catalog.charts.freeze_document(&req.workflow).unwrap(),
+        registry: req.catalog.charts.registry.clone(),
+        journal: None,
+        store: Arc::new(
+            JournalStore::new(Arc::new(Mutex::new(db)), project.id).with_initial(saved),
+        ),
+        task: "notify".into(),
+        input_keys: vec![],
+    };
+    let (_control, rx) = crate::chart::spawn(req, launch);
+    let mut calls = vec![];
+    loop {
+        let event = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+        match event {
+            RunnerEvent::TranscriptReplaced {
+                entry:
+                    StepTranscriptEntry::ToolCall {
+                        record: Some(record),
+                        output_lines,
+                        ..
+                    },
+                ..
+            } => {
+                assert!(output_lines.len() <= 120);
+                assert!(
+                    output_lines
+                        .iter()
+                        .all(|line| line.text.len() <= 1024 && !line.text.contains(&API_KEY[..10]))
+                );
+                calls.push(*record);
+            }
+            RunnerEvent::RunFinished {
+                status, summary, ..
+            } => {
+                assert_eq!(status, RunExecutionState::Succeeded, "{summary}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].exit_code, Some(9));
+    let db = ProjectDatabase::open(&path).unwrap();
+    let read = |i: usize| {
+        let mut cursor = None;
+        let mut fields = BTreeMap::<Stream, String>::new();
+        loop {
+            let page = db.tool_output(project.id, &run, calls[i].id, cursor);
+            assert_eq!(page.state, State::Complete);
+            for part in page.parts {
+                assert!(!part.text.contains(&API_KEY[..10]));
+                fields.entry(part.stream).or_default().push_str(&part.text);
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        fields
+    };
+    let module = read(0);
+    let mut log = String::from("Info  [secret:API_KEY]\nWarning  \n");
+    for i in 0..245 {
+        log.push_str(&format!("Info  entry {i}\n"));
+    }
+    log.push_str("Error  end of log\n");
+    assert_eq!(module[&Stream::Log], log);
+    assert_eq!(module[&Stream::Summary], "complete");
+    assert_eq!(module[&Stream::Values], "message_id = saved\n");
+    let large = read(1);
+    assert_eq!(large[&Stream::Stderr], "failed\r\n\nlast");
+    assert!(large[&Stream::Stdout] == format!("saved\r\n\n{data}\r\n[secret:API_KEY]"));
+    let last = read(2);
+    assert_eq!(last[&Stream::Stdout], "done");
+    assert_eq!(last[&Stream::Stderr], "error");
 }

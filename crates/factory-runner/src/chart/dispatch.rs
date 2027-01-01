@@ -94,8 +94,8 @@ pub(super) fn completed(
             );
         }
         Operation::Shell => {
-            result["stdout"] = json!(capture.stdout);
-            result["stderr"] = json!(capture.stderr);
+            result["stdout"] = Value::String(capture.stdout);
+            result["stderr"] = Value::String(capture.stderr);
         }
         Operation::Gate => {
             result["choice"] = json!(

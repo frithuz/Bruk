@@ -10,7 +10,11 @@
 //! line, the outcome and the error. Usage a step reports is passed on as it is: a step that
 //! reports tokens but no cost keeps no cost, as an agent's turn does.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use factory_module_api::{
     CancelToken, ModuleError, ModuleId, StepTypeId,
@@ -184,6 +188,7 @@ impl StepRunRequest {
 
 /// Passes a step's log lines on with every live secret removed.
 struct RedactingLog<'a> {
+    pending: Mutex<VecDeque<StepLogEntry>>,
     telemetry: Option<&'a Context>,
     provider: &'a str,
     sink: &'a dyn StepLogSink,
@@ -237,7 +242,57 @@ impl StepLogSink for RedactingLog<'_> {
 
     fn log(&self, mut entry: StepLogEntry) {
         entry.message = self.redactors.redact(&entry.message);
-        self.sink.log(entry);
+        self.accept(Some(entry));
+    }
+}
+
+impl RedactingLog<'_> {
+    // Delay at most one record and a secret's worth of lookahead. A
+    // blank line is a record boundary. Log labels never enter the matcher.
+    fn accept(&self, next: Option<StepLogEntry>) {
+        let mut pending = crate::lock(&self.pending);
+        let flush = next.as_ref().is_none_or(|e| e.message.is_empty());
+        pending.extend(next);
+        let live = self.redactors.current();
+        let needed = live.iter().map(|r| r.max_pattern_len()).max().unwrap_or(0);
+        while let Some(head) = pending.front() {
+            let mut lookahead = String::new();
+            if !head.message.is_empty() {
+                for entry in pending.iter().skip(1) {
+                    if lookahead.len() >= needed {
+                        break;
+                    }
+                    let n = entry
+                        .message
+                        .ceil_char_boundary((needed - lookahead.len()).min(entry.message.len()));
+                    lookahead.push_str(&entry.message[..n]);
+                }
+                if !flush
+                    && lookahead.len() < needed
+                    && live
+                        .iter()
+                        .any(|r| r.needs_lookahead(&head.message, &lookahead))
+                {
+                    break;
+                }
+            }
+            let mut entry = pending.pop_front().expect("front");
+            let mut cut = 0;
+            for redactor in &live {
+                cut = cut.max(redactor.redact_record(&mut entry.message, &lookahead));
+            }
+            for tail in pending.iter_mut() {
+                if cut == 0 {
+                    break;
+                }
+                let take = cut.min(tail.message.len());
+                tail.message.drain(..take);
+                cut -= take;
+            }
+            // Short credentials can also match at an individual line end.
+            entry.message = self.redactors.redact(&entry.message);
+            self.sink.log(entry);
+        }
     }
 }
 
@@ -390,6 +445,7 @@ impl ModuleHost {
             exec = exec.with_attempt(attempt);
         }
         let redacting = RedactingLog {
+            pending: Default::default(),
             telemetry: request
                 .telemetry
                 .as_ref()
@@ -414,6 +470,7 @@ impl ModuleHost {
                 cancel,
             )
         });
+        redacting.accept(None);
         let mut outcome = match outcome {
             Ok(outcome) => self.shared.redactors.step_outcome(outcome),
             Err(err) => {
@@ -453,6 +510,7 @@ impl ModuleHost {
                 loaded.descriptor.title
             ));
         }
+        redacting.accept(None);
         let (tokens, cost_micros) = outcome
             .usage
             .as_ref()

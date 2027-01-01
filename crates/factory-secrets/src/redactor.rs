@@ -139,6 +139,37 @@ impl SecretRedactor {
         self.prefix(text, text.len(), false).0
     }
 
+    /// Could a secret starting in this record still be completed by a
+    /// future record? An ordinary complete line need not be delayed.
+    pub fn needs_lookahead(&self, text: &str, following: &str) -> bool {
+        self.entries.iter().any(|(pattern, _)| {
+            let start = text
+                .len()
+                .saturating_sub(pattern.len().saturating_sub(following.len() + 1));
+            let suffix = &text[text.ceil_char_boundary(start)..];
+            suffix.char_indices().any(|(at, _)| {
+                pattern
+                    .strip_prefix(&suffix[at..])
+                    .is_some_and(|rest| rest.starts_with(following))
+            })
+        })
+    }
+
+    /// Redact one labeled record with lookahead into later records.
+    /// Returns the number of bytes consumed from the following records,
+    /// which keep their own labels. Supply up to max_pattern_len bytes of
+    /// lookahead (rounded up to a character boundary) or the entire tail.
+    pub fn redact_record(&self, text: &mut String, following: &str) -> usize {
+        if self.is_empty() || text.is_empty() {
+            return 0;
+        }
+        let size = text.len();
+        text.push_str(following);
+        let (safe, cut) = self.prefix(text, size, false);
+        *text = safe;
+        cut - size
+    }
+
     /// Redact a whole source file in one pass. Preserve the coordinates
     /// of later lines even when a match spans several lines.
     pub fn redact_lines(&self, text: &str) -> String {

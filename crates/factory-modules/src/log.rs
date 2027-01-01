@@ -166,6 +166,30 @@ impl ActiveRedactors {
                 .any(|(_, r)| r.matches_bytes(bytes))
     }
 
+    /// Take references only. A blocked step log must never hold a lock
+    /// needed to start another session or record a credential.
+    pub(crate) fn current(&self) -> Vec<Arc<SecretRedactor>> {
+        let mut list = Vec::new();
+        list.extend(
+            self.app
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        );
+        if let Some(values) = self
+            .handled
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            list.push(values.redactor());
+        }
+        list.push(self.module_values.redactor());
+        list.extend(lock(&self.sessions).iter().map(|(_, r)| r.clone()));
+        list.retain(|r| !r.is_empty());
+        list
+    }
+
     pub(crate) fn redact(&self, text: &str) -> String {
         let mut out = match &*self
             .app

@@ -225,8 +225,8 @@ fn shell_stderr_labels_the_stream_and_exit_status_reports_failure() {
         } = super::run_entry(
             "publish".into(),
             Some(code),
-            &["PR URL".into()],
-            &["Checking crates".into(), "warning: unused".into()],
+            "PR URL",
+            "Checking crates\nwarning: unused",
         )
         else {
             panic!("expected a command");
@@ -246,9 +246,12 @@ fn shell_stderr_labels_the_stream_and_exit_status_reports_failure() {
 #[test]
 fn long_shell_output_keeps_each_streams_start_and_end_and_counts_omissions() {
     let lines = (1..=90).map(|n| n.to_string()).collect::<Vec<_>>();
-    let StepTranscriptEntry::ToolCall { output_lines, .. } =
-        super::run_entry("check".into(), Some(0), &lines, &lines[..41])
-    else {
+    let StepTranscriptEntry::ToolCall { output_lines, .. } = super::run_entry(
+        "check".into(),
+        Some(0),
+        &lines.join("\n"),
+        &lines[..41].join("\n"),
+    ) else {
         panic!("expected a command");
     };
     assert_eq!(output_lines.len(), 120);

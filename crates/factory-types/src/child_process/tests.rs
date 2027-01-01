@@ -332,7 +332,7 @@ fn cancelling_wakes_a_wait_for_the_pipes_to_close() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let collector = Collector::start(holder.stdout.take(), holder.stderr.take());
+    let collector = Collector::start(holder.stdout.take(), holder.stderr.take(), None);
     let cancel = CancelToken::new();
     let _wake = {
         let collected = Arc::clone(&collector.shared);
@@ -669,4 +669,69 @@ fn the_shell_retains_its_attempt_lock_after_the_launcher_drops_it() {
     writeln!(child.stdin.as_mut().unwrap(), "exit").unwrap();
     assert!(child.wait_timeout(PROMPTLY).unwrap().unwrap().success());
     other.try_lock().unwrap();
+}
+
+#[test]
+fn a_slow_receiver_does_not_spend_the_drain_budget() {
+    let (started, observed) = mpsc::channel();
+    let (release, slow) = mpsc::channel();
+    let slow = Mutex::new(slow);
+    let run = thread::spawn(move || {
+        sh("printf 'hello'; printf 'world' >&2")
+            .drain_timeout(Duration::from_millis(100))
+            .on_output(move |source, bytes| {
+                started.send((source, bytes.to_vec())).unwrap();
+                slow.lock().unwrap().recv_timeout(PROMPTLY).unwrap();
+            })
+            .run()
+            .unwrap()
+    });
+    let a = observed.recv_timeout(PROMPTLY).unwrap();
+    let b = observed.recv_timeout(PROMPTLY).unwrap();
+    assert_ne!(a.0, b.0);
+    // The child has already exited. Keep both readers in their callbacks
+    // past the ordinary deadline while checking for additional writes.
+    assert!(matches!(
+        observed.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let out = run.join().unwrap();
+    assert!(!out.output_incomplete);
+    for (source, bytes) in [a, b] {
+        assert_eq!(
+            bytes,
+            match source {
+                Pipe::Stdout => &out.stdout,
+                Pipe::Stderr => &out.stderr,
+            }
+            .as_slice()
+        );
+    }
+}
+
+#[test]
+fn cancellation_during_drain_keeps_received_bytes_and_releases_the_receiver() {
+    let (send, recv) = mpsc::channel();
+    let cancel = CancelToken::new();
+    let stop = cancel.clone();
+    let run = thread::spawn(move || {
+        sh("sleep 20 & echo $!")
+            .drain_timeout(Duration::from_secs(15))
+            .on_output(move |source, bytes| send.send((source, bytes.to_vec())).unwrap())
+            .run_with_cancel(&stop)
+    });
+    let (pipe, pid) = recv.recv_timeout(PROMPTLY).unwrap();
+    assert_eq!(pipe, Pipe::Stdout);
+    let pid = String::from_utf8(pid).unwrap().trim().parse().unwrap();
+    cancel.cancel();
+    assert!(matches!(run.join().unwrap(), Err(ChildError::Cancelled)));
+    if alive(pid) {
+        kill_stray(pid)
+    }
+    assert!(matches!(
+        recv.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
 }

@@ -10,6 +10,7 @@ use factory_modules::{SessionEnvironment, StepRunRequest};
 use factory_secrets::SecretRedactor;
 use factory_workflows::{
     definitions::ModuleStepDef,
+    output::Stream,
     workflow_run::{
         RunStepStatus, StepAgentInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
     },
@@ -191,12 +192,19 @@ fn run_module_step(
     let environment = exchange.environment(environment);
     let lines: Arc<Mutex<Vec<TerminalLine>>> = Arc::default();
     let log = {
+        let operation = &operation;
         let lines = Arc::clone(&lines);
         let redactor = env.redactor.clone();
         move |entry: StepLogEntry| {
             let mut lines = lines
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let level = match entry.level {
+                StepLogLevel::Error => "Error",
+                StepLogLevel::Warning => "Warning",
+                _ => "Info",
+            };
+            operation.write(Stream::Log, &[level, "  ", &entry.message, "\n"]);
             if lines.len() < 120 {
                 lines.push(module_step_log_line(entry, &redactor));
             }
@@ -271,6 +279,7 @@ fn run_module_step(
                 text: super::operation::preview(&message, 2048),
                 muted_suffix: None,
             });
+            operation.write(Stream::Result, &[&message]);
             operation.result(env, "error", None, lines);
             log::debug!(
                 "workflow.step.module_failed run_id={} step_index={step_index} invoke_id={} uses={uses} code=module_execution",
@@ -284,6 +293,10 @@ fn run_module_step(
     let succeeded = outcome.is_success();
     let exit_code = i32::from(!succeeded);
     let summary = env.redactor.redact(&outcome.summary);
+    operation.write(Stream::Summary, &[&summary]);
+    for (name, value) in &outcome.outputs {
+        operation.write(Stream::Values, &[name, " = ", value, "\n"]);
+    }
     if env.control.is_stopped() {
         operation.result(env, "stopped", None, lines);
     } else {
