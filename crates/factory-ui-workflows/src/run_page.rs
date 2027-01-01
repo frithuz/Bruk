@@ -11,6 +11,8 @@ use nsh_core::{element::desktop::MenuItem, prelude::*};
 use std::sync::Arc;
 
 mod header;
+mod inspector;
+mod review;
 
 #[derive(Clone, Copy)]
 struct Page {
@@ -18,6 +20,7 @@ struct Page {
     run: Memo<WorkflowRunViewData>,
     description: Memo<Arc<Description>>,
     screen: Memo<Screen>,
+    selection: Memo<Option<nav::Selection>>,
 }
 impl Page {
     fn new() -> Self {
@@ -29,6 +32,7 @@ impl Page {
             run,
             description,
             screen: computed(nav::screen),
+            selection: computed(nav::selection),
         }
     }
 }
@@ -42,7 +46,64 @@ pub fn run_page_view() -> impl IntoElement {
         .min_w(px(0.))
         .bg(palette::canvas_bg())
         .child(header::toolbar(page))
-        .child(content(page))
+        .child(panes(page))
+}
+
+fn panes(page: Page) -> impl IntoElement {
+    use factory_ui_common::split;
+    let narrow = signal(false);
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .on_layout(move |b: &Bounds<Points>| narrow.set(b.size.width.0 < 660.))
+        .child(dynamic(move || {
+            let id = page.id.get();
+            let visible = store::workflow_run_inspector_visible;
+            if narrow.get() {
+                if visible() {
+                    split::stacked(
+                        "Step inspector divider",
+                        content(page),
+                        inspector::panel(page, &id),
+                        310.,
+                        136.,
+                        125.,
+                    )
+                    .into_element()
+                } else {
+                    content(page).into_element()
+                }
+            } else {
+                split::with_inspector(
+                    "Step inspector divider",
+                    content(page),
+                    when(visible, move || inspector::panel(page, &id)),
+                    294.,
+                    376.,
+                    242.,
+                    visible,
+                )
+                .into_element()
+            }
+        }))
+}
+
+fn remembered_scroll(id: &str, pane: &'static str) -> Scroll {
+    let offset = nav::recall(id, |memory| {
+        memory.scroll.get(pane).copied().unwrap_or_default()
+    });
+    let id = id.to_owned();
+    scroll()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .content_offset(offset)
+        .on_scroll(move |event: &ScrollEvent| {
+            nav::remember(&id, |memory| {
+                memory.scroll.insert(pane.to_owned(), event.offset);
+            })
+        })
 }
 
 fn content(page: Page) -> impl IntoElement {
@@ -51,6 +112,7 @@ fn content(page: Page) -> impl IntoElement {
         .min_h(px(0.))
         .min_w(px(0.))
         .child(header::heading(page))
+        .child(inspector::requests(page))
         .child(dynamic(move || {
             let screen = page.screen.get();
             let mut area = view()

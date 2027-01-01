@@ -1734,7 +1734,7 @@ fn transcript_entry_view(
 
 /// Under a step that waits at a review gate: Approve, or the gate's own `choices` (BRUK-171),
 /// with what each keeps for a gate that offers a parallel block's lanes (BRUK-178).
-fn review_gate_answers(
+pub(super) fn review_gate_answers(
     step_index: usize,
     gate: Option<String>,
     choices: &[GateChoice],
@@ -1865,7 +1865,7 @@ fn gate_answer_button(
         )
 }
 
-fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
+pub(super) fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
     let step_index = gate.step_index;
     let agent = store::agent_label(&gate.provider);
     let quoted = |servers: &[String]| -> String {
@@ -2955,7 +2955,7 @@ impl RunDetailsShown {
 
 /// The run's details (`wf-run-details`), whichever of its steps is selected: its issue and branch,
 /// its accounts and its trace viewers (BRUK-918).
-fn run_details_section(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
+pub(super) fn run_details_section(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
     let shown = computed(move || run.with(RunDetailsShown::of));
     view()
         .test_id("wf-run-details")
@@ -3098,7 +3098,7 @@ fn step_inspector_panel(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
         )
 }
 
-fn inspector_agent_section(
+pub(super) fn inspector_agent_section(
     step: &RunStepDetail,
     run: &WorkflowRunViewData,
     row: usize,
@@ -3166,7 +3166,7 @@ fn inspector_agent_section(
         ))
 }
 
-fn inspector_git_section(step: &RunStepDetail) -> impl IntoElement {
+pub(super) fn inspector_git_section(step: &RunStepDetail) -> impl IntoElement {
     view()
         .gap(px(7.0))
         .pb(px(12.0))
@@ -3219,7 +3219,7 @@ fn inspector_git_section(step: &RunStepDetail) -> impl IntoElement {
         ))
 }
 
-fn inspector_progress_section(step: &RunStepDetail) -> impl IntoElement {
+pub(super) fn inspector_progress_section(step: &RunStepDetail) -> impl IntoElement {
     let mut col = view()
         .gap(px(7.0))
         .pb(px(12.0))
@@ -3271,7 +3271,7 @@ fn inspector_progress_section(step: &RunStepDetail) -> impl IntoElement {
 
 /// Each subagent the step's agent started (BRUK-113), with how it stands, how long it ran, and
 /// what it used and cost. The step's totals above include them.
-fn inspector_subagents_section(step: &RunStepDetail) -> AnyElement {
+pub(super) fn inspector_subagents_section(step: &RunStepDetail) -> AnyElement {
     let runs: Vec<&StepSubagentRun> = step.subagents().collect();
     if runs.is_empty() {
         return view().into_element();
@@ -3338,7 +3338,7 @@ fn inspector_subagents_section(step: &RunStepDetail) -> AnyElement {
     col.into_element()
 }
 
-fn inspector_inputs_section(step: &RunStepDetail) -> impl IntoElement {
+pub(super) fn inspector_inputs_section(step: &RunStepDetail) -> impl IntoElement {
     let mut section = view().gap(px(5.0)).child(
         text("Inputs")
             .text_size(px(11.5))
@@ -3381,7 +3381,7 @@ fn inspector_inputs_section(step: &RunStepDetail) -> impl IntoElement {
     section
 }
 
-fn inspector_outputs_section(step: &RunStepDetail) -> impl IntoElement {
+pub(super) fn inspector_outputs_section(step: &RunStepDetail) -> impl IntoElement {
     let mut chips = view().flex_row().flex_wrap().gap(px(6.0));
     for output in &step.outputs {
         let label = if output.pending {
@@ -3428,7 +3428,7 @@ fn inspector_outputs_section(step: &RunStepDetail) -> impl IntoElement {
 /// What the run has used: its tokens, its steps' subagents' included, and what its steps' agents
 /// and services reported it cost. Bruk keeps no price list, so the card says when some of that
 /// cost is an agent's own estimate and when it covers only the steps that reported one.
-fn run_usage_card(run: &WorkflowRunViewData) -> impl IntoElement {
+pub(super) fn run_usage_card(run: &WorkflowRunViewData) -> impl IntoElement {
     let usage = &run.usage;
     let mut card = view()
         .p(px(12.0))
@@ -3476,7 +3476,7 @@ fn run_usage_card(run: &WorkflowRunViewData) -> impl IntoElement {
     card
 }
 
-fn next_callout_card(title: &str, body: &str) -> impl IntoElement {
+pub(super) fn next_callout_card(title: &str, body: &str) -> impl IntoElement {
     view()
         .p(px(12.0))
         .rounded(px(9.0))
@@ -3500,7 +3500,14 @@ fn next_callout_card(title: &str, body: &str) -> impl IntoElement {
 /// A step inspector row of `label` and its `value`, in the app's monospace font when `monospace`.
 /// A value too long for the room beside the label wraps there, inside the sidebar, instead of
 /// running past its edge (BRUK-230).
-fn inspector_kv_row(label: &'static str, value: String, monospace: bool) -> impl IntoElement {
+fn inspector_kv_row(
+    label: &'static str,
+    value: String,
+    monospace: bool,
+) -> Option<impl IntoElement> {
+    if value.trim().is_empty() {
+        return None;
+    }
     let row = label_value_row(label, text(value));
-    if monospace { row.mono() } else { row }
+    Some(if monospace { row.mono() } else { row })
 }

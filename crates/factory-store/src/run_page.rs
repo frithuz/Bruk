@@ -137,6 +137,16 @@ pub fn select(what: Option<Selection>) {
         nav().update(|n| n.select(id, what));
     }
 }
+/// Reveal an inspector from a step or request link even when hidden.
+pub fn inspect(what: Selection) {
+    batch(|| {
+        select(Some(what));
+        if !crate::workflow_run_inspector_visible() {
+            crate::toggle_workflow_run_inspector();
+        }
+    });
+}
+
 pub fn switch(main: Main) {
     nav().update(|n| {
         n.main = main;

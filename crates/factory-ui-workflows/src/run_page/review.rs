@@ -1,0 +1,121 @@
+//! A request is addressed by the waiting row and the original gate,
+//! independent of the active job and tab.
+use super::*;
+use crate::workflow_run as legacy;
+use factory_types::GateChoice;
+use factory_workflows::RunStepStatus;
+
+#[derive(Clone, PartialEq)]
+struct Review {
+    run: String,
+    row: usize,
+    pending: bool,
+    gate: Option<String>,
+    choices: Vec<GateChoice>,
+    snapshot: bool,
+    changed: bool,
+}
+
+impl Review {
+    fn new(page: Page, row: usize) -> Option<Self> {
+        page.run.with(|run| {
+            let step = run.steps.get(row)?;
+            let state = run.execution_state;
+            let pending = step.status == RunStepStatus::NeedsApproval
+                && !state.is_terminal()
+                && state != RunExecutionState::Interrupted
+                && (!state.is_held() || store::workflow_run_waiting_review_steps().contains(&row));
+            let changes = &run.facts.changes;
+            let snapshot = step.gate_id.as_ref().and_then(|key| changes.gates.get(key));
+            let changed = snapshot.is_some_and(|s| {
+                let latest = match &s.lane {
+                    Some(path) => changes.lanes.get(path),
+                    None => changes.latest.as_ref(),
+                };
+                latest.is_some_and(|latest| latest.key != s.key)
+            });
+            Some(Self {
+                run: page.id.get(),
+                row,
+                pending,
+                gate: step.gate_id.clone(),
+                choices: step.gate_choices.clone(),
+                snapshot: snapshot.is_some(),
+                changed,
+            })
+        })
+    }
+
+    fn render(self) -> AnyElement {
+        let blocked = signal(true);
+        let mut area = view().gap(px(8.)).min_w(px(0.));
+        if self.pending {
+            area = area.child(inspector::label("Your review is needed"));
+        }
+        if self.snapshot {
+            let gate = self.gate.clone();
+            area = area.child(
+                inspector::link("Look at the change", move || {
+                    nav::open(Screen::Changes(gate.clone()))
+                })
+                .test_id("rp-look"),
+            );
+            if self.changed {
+                area = area
+                    .child(inspector::body(
+                        "Work continued after this review was requested.",
+                    ))
+                    .child(inspector::link("See later changes", || {
+                        nav::open(Screen::Changes(None))
+                    }));
+            }
+        }
+        area = area.child(factory_ui_common::artifacts::panel(
+            store::artifacts::Source::Step {
+                run: self.run,
+                row: self.row,
+                gate: self.gate.clone().filter(|_| self.pending),
+            },
+            blocked,
+        ));
+        if self.pending {
+            area = area.child(legacy::review_gate_answers(
+                self.row,
+                self.gate,
+                &self.choices,
+                blocked,
+            ));
+        }
+        area.into_element()
+    }
+}
+
+pub(super) fn requests(page: Page, row: Memo<Option<usize>>) -> impl IntoElement {
+    let review = computed(move || Review::new(page, row.get()?));
+    let start = computed(move || {
+        let row = row.get()?;
+        if page.run.with(|run| run.execution_state.is_terminal()) {
+            None
+        } else {
+            store::active_run_start_gate(row)
+        }
+    });
+    let callout = computed(move || {
+        page.run
+            .with(|run| run.steps.get(row.get()?)?.next_callout.clone())
+    });
+    view()
+        .gap(px(8.))
+        .child(dynamic(move || {
+            start.with(|gate| {
+                gate.as_ref()
+                    .map(|g| legacy::start_gate_card(g).into_element())
+            })
+        }))
+        .child(dynamic(move || {
+            callout
+                .get()
+                .map(|(title, message)| legacy::next_callout_card(&title, &message).into_element())
+        }))
+        .child(dynamic(move || review.get().map(Review::render)))
+}

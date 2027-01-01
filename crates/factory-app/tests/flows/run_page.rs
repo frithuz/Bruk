@@ -22,6 +22,11 @@ use tempfile::TempDir;
 fn RunWindow() -> impl IntoElement {
     effect(|| {
         let mut commands = view_menu_items(true);
+        commands.push(
+            MenuItem::new("Inspector")
+                .shortcut("alt+mod+i")
+                .on_select(store::toggle_workflow_run_inspector),
+        );
         commands.push(find_menu_item(matches!(nav::screen(), Screen::Activity(_))));
         set_application_menu(vec![MenuItem::submenu("View", commands)]);
     });
@@ -61,9 +66,9 @@ fn RunWindow() -> impl IntoElement {
                     nsh_base::button()
                         .test_id("fixture-future")
                         .on_press(|| {
-                            nav::select(Some(Selection::Step(StepKey::Path(
+                            nav::inspect(Selection::Step(StepKey::Path(
                                 "future/job".parse().unwrap(),
-                            ))))
+                            )))
                         })
                         .child(text("Future")),
                 )
@@ -243,4 +248,154 @@ fn header_wraps_and_exposes_the_complete_title() {
             .unwrap()
             .disabled
     );
+}
+
+fn tool(name: &str) -> factory_workflows::StepTranscriptEntry {
+    factory_workflows::StepTranscriptEntry::ToolCall {
+        record: None,
+        verb: "Ran".into(),
+        target: name.into(),
+        status_text: "finished".into(),
+        status_tone: factory_workflows::ToolStatusTone::Success,
+        output_lines: vec![],
+        expanded: false,
+    }
+}
+
+#[test]
+fn inspector_tracks_the_selected_try_and_only_its_evidence() {
+    let mut run = fixture(1);
+    run.steps[0].status = RunStepStatus::Failed;
+    run.steps[0].agent.model = "first-model".into();
+    run.steps[0].transcript = vec![tool("removed"), tool("second"), tool("third")];
+    let mut last = run.steps[0].clone();
+    last.number = 2;
+    last.agent.model = "last-model".into();
+    last.transcript.clear();
+    last.status = RunStepStatus::Done;
+    run.steps.push(last);
+    run.active_step_index = 1;
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.wait_for("id:rp-try-1 >> text:Selected · Try 2 · Done")
+        .unwrap();
+    assert!(!app.screen().matches("id:wf-run-details").unwrap());
+    app.tab_to("id:rp-try-0");
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-try-0 >> text:Selected · Try 1 · Failed")
+        .unwrap();
+    app.wait_for("id:rp-all-calls >> text:Show all 3 tool calls")
+        .unwrap();
+    app.wait_for("id:rp-latest >> text:Ran third  finished")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:rp-latest >> text:Ran removed  finished")
+            .unwrap()
+    );
+    app.press("id:rp-technical").unwrap();
+    app.wait_for("id:wf-inspector-panel >> text:first-model")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:wf-inspector-panel >> text:Inputs")
+            .unwrap()
+    );
+    app.press("id:rp-all-calls").unwrap();
+    app.wait_for("id:rp-back").unwrap();
+    app.press("id:rp-back").unwrap();
+    app.press_key("mod+3").unwrap();
+    app.press_key("alt+mod+i").unwrap();
+    assert!(!app.screen().matches("id:wf-inspector-panel").unwrap());
+    app.press_key("alt+mod+i").unwrap();
+    app.wait_for("id:wf-inspector-panel >> text:first-model")
+        .unwrap();
+    app.press("id:rp-follow").unwrap();
+    app.wait_for("id:wf-inspector-panel >> text:last-model")
+        .unwrap();
+}
+#[test]
+fn hidden_panel_does_not_hide_parallel_requests() {
+    let mut run = fixture(1);
+    run.execution_state = RunExecutionState::NeedsApproval;
+    run.steps.clear();
+    for i in 0..2 {
+        run.steps.push(RunStepDetail {
+            number: i + 1,
+            node_path: format!("gate{i}/review").parse().unwrap(),
+            title: format!("Review {i}"),
+            status: RunStepStatus::NeedsApproval,
+            gate_id: Some(format!("original-{i}")),
+            ..Default::default()
+        });
+    }
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.press_key("alt+mod+i").unwrap();
+    app.wait_for("id:rp-request-0").unwrap();
+    app.press("id:rp-request-1").unwrap();
+    app.wait_for("id:rp-explanation >> text:Review 1").unwrap();
+    app.press("id:rp-request-0").unwrap();
+    app.wait_for("id:rp-explanation >> text:Review 0").unwrap();
+}
+
+#[test]
+fn future_stop_uses_frozen_words_and_keeps_raw_conditions_closed() {
+    use factory_workflows::chart::diagram::{Call, Card, Diagram, Edge};
+    let mut run = fixture(1);
+    let card = Card {
+        part: None,
+        story: Default::default(),
+        description: Some("Verify the account totals.".into()),
+        path: "future".parse().unwrap(),
+        title: "Check totals".into(),
+        kind: "atomic".into(),
+        entry: true,
+        lane: false,
+        invocations: vec![Call {
+            id: "job".into(),
+            src: "shell_command".into(),
+        }],
+        edges: vec![Edge {
+            note: Some("When the totals agree".into()),
+            condition: None,
+            index: Some(0),
+            counter: None,
+            join: None,
+            guard_type: None,
+            trigger: "onDone".into(),
+            invoke_id: Some("job".into()),
+            guard: Some("event.result == 0".into()),
+            targets: vec!["report".parse().unwrap()],
+        }],
+    };
+    let target = Card {
+        title: "Report".into(),
+        path: "report".parse().unwrap(),
+        entry: false,
+        invocations: vec![],
+        edges: vec![],
+        ..card.clone()
+    };
+    run.chart = Some(Diagram {
+        cards: vec![card, target],
+        ..Default::default()
+    });
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.press("id:fixture-future").unwrap();
+    app.wait_for("id:rp-explanation >> text:Not started")
+        .unwrap();
+    app.wait_for("id:rp-explanation >> text:Verify the account totals.")
+        .unwrap();
+    app.wait_for("id:rp-explanation >> text:When the totals agree → Report")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:wf-inspector-panel >> text:onDone · event.result == 0 → Report")
+            .unwrap()
+    );
+    app.press("id:rp-technical").unwrap();
+    app.wait_for("id:wf-inspector-panel >> text:onDone · event.result == 0 → Report")
+        .unwrap();
 }
