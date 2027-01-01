@@ -1,7 +1,7 @@
 //! Bruk's executors take bound arguments and return raw results. The
 //! chart driver owns work identities, accounting, controls and dispatch.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -53,7 +53,7 @@ pub(crate) struct StepEnv<'a> {
     /// the run's control (BRUK-175), which the run's Stop stops too.
     pub(crate) control: RunControlHandle,
     /// Where the steps' events go.
-    pub(crate) tx: &'a mpsc::Sender<RunnerEvent>,
+    pub(crate) tx: &'a crate::recording::EventSender,
     /// The run's own worktree, or the project's checkout; for a step in a writing lane of a
     /// parallel block, its lane's copy of it (BRUK-176).
     pub(crate) working_dir: PathBuf,

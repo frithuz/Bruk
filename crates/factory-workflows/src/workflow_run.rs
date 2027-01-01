@@ -642,6 +642,8 @@ pub struct WorkflowRunViewData {
     /// never changes the diagram saved with this run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chart: Option<crate::chart::diagram::Diagram>,
+    #[serde(skip_serializing_if = "crate::run_facts::RunFacts::is_empty")]
+    pub facts: crate::run_facts::RunFacts,
     pub diffs: Vec<DiffFileChange>,
     /// What each writing lane of the run's parallel blocks changed in its copy of the run's files
     /// (BRUK-176), from where its block started, in the order they first changed something. Kept
@@ -704,6 +706,7 @@ impl WorkflowRunViewData {
             active_modules_count: 0,
             steps: Vec::new(),
             chart: None,
+            facts: Default::default(),
             diffs: Vec::new(),
             lane_diffs: Vec::new(),
             usage: RunUsage::default(),
@@ -1248,6 +1251,7 @@ impl WorkflowRunViewData {
             steps,
             // Drawn as its steps in a row, as a run an older Bruk saved is.
             chart: None,
+            facts: Default::default(),
             diffs,
             lane_diffs: Vec::new(),
             usage: RunUsage {

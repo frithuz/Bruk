@@ -83,6 +83,7 @@ pub fn run_view_from_history<'e>(
 /// Applies a [`RunnerEvent`] directly onto a [`WorkflowRunViewData`] model for live UI rendering.
 pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &RunnerEvent) {
     match event {
+        RunnerEvent::Recorded { fact } => view.facts.apply(&view.steps, fact),
         RunnerEvent::ChartStarted { diagram } => view.chart = Some(diagram.clone()),
         RunnerEvent::RunStarted {
             run_number,

@@ -233,7 +233,7 @@ fn execute(
     log::info!(target:"bruk::workflow",
         "workflow.machine.launch run_id={} mode={mode} revision={}",
         request.run_id.escape_debug(), journal.revision());
-    let (tx, events) = mpsc::channel();
+    let (tx, events) = crate::recording::EventSender::channel(journal.revision());
     let root = request.runtime_root();
     fs::create_dir_all(&root).map_err(|e| format!("Cannot access the run directory: {e}"))?;
     let mut held = controls::preflight(&request, &session, &host)?;
@@ -414,6 +414,7 @@ fn execute(
         live,
         batch: vec![],
         after_commit: vec![],
+        recording: Default::default(),
         waiting_reviews: Default::default(),
         running: BTreeMap::new(),
         started,
@@ -566,10 +567,20 @@ impl Driver<'_> {
             Phase::Failed if self.session.execution.status() == Status::Error => "machine_error",
             _ => "preflight_error",
         };
+        let status = end_status(self.env.request, event);
+        let segment = RunnerEvent::Recorded {
+            fact: Box::new(factory_workflows::run_facts::RunFact::SegmentEndV1 {
+                at: self.env.tx.now(),
+                status,
+            }),
+        };
+        self.batch
+            .push(segment.to_history_json().map_err(|e| e.to_string())?);
+        self.after_commit.push(segment);
         let end = RunnerEvent::RunFinished {
             workflow_started: started,
             failed_step_index: self.failed_step_index.filter(|_| phase == Phase::Failed),
-            status: end_status(self.env.request, event),
+            status,
             total_duration_ms: self.host.elapsed_ms,
             total_tokens: usage.tokens,
             total_cost_micros: usage.spent_micros,

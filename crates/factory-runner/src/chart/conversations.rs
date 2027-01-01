@@ -89,6 +89,7 @@ impl Driver<'_> {
             // Keep claims exclusive during the write, without holding the
             // control lock across storage. Publish only after the commit.
             for receipt in &receipts {
+                self.record_question_time(receipt)?;
                 self.batch
                     .push(receipt.to_history_json().map_err(|e| e.to_string())?);
             }
@@ -100,6 +101,18 @@ impl Driver<'_> {
                 }
                 let _ = self.live.send(receipt);
             }
+        }
+        Ok(())
+    }
+
+    fn record_question_time(&mut self, event: &RunnerEvent) -> Result<(), String> {
+        if let Some(fact) = self
+            .recording
+            .observe(&self.host.rows, self.env.tx.now(), event)
+        {
+            self.batch
+                .push(fact.to_history_json().map_err(|e| e.to_string())?);
+            self.after_commit.push(fact);
         }
         Ok(())
     }
@@ -133,6 +146,7 @@ impl Driver<'_> {
             self.journal.undispatched(&work.id);
             self.flush_events()?;
             let event = self.question_event(row);
+            self.record_question_time(&event)?;
             self.batch
                 .push(event.to_history_json().map_err(|e| e.to_string())?);
             self.save(Phase::Running)?;

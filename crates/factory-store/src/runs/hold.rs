@@ -1712,6 +1712,17 @@ fn end_saved_run(
         summary: summary.clone(),
         error: None,
     };
+    let boundary = RunnerEvent::Recorded {
+        fact: Box::new(factory_workflows::run_facts::RunFact::SegmentEndV1 {
+            at: factory_workflows::run_facts::Moment {
+                unix_ms: factory_types::current_unix_millis(),
+                segment: u64::MAX,
+                tick_ms: 0,
+            },
+            status: RunExecutionState::Stopped,
+        }),
+    };
+    apply_runner_event_to_view_data(&mut saved.view, &boundary);
     apply_runner_event_to_view_data(&mut saved.view, &end);
     // Stopped, as that end left its view.
     saved.status = saved.view.execution_state;
@@ -1719,7 +1730,10 @@ fn end_saved_run(
     saved.finished_at = Some(current_unix_seconds());
     if let Some(db) = core().with_untracked(|c| c.db.clone()) {
         let result = (|| -> Result<(), String> {
-            let history = [end.to_history_json().map_err(|e| e.to_string())?];
+            let history = [
+                boundary.to_history_json().map_err(|e| e.to_string())?,
+                end.to_history_json().map_err(|e| e.to_string())?,
+            ];
             if let SavedRun::Interrupted(item) = run {
                 if let Some(journal) = &item.journal {
                     let store = factory_storage::JournalStore::new(db, saved.project_id);
@@ -1734,7 +1748,7 @@ fn end_saved_run(
                         .stop_unreadable_run(
                             &saved,
                             item.revision.ok_or("Reopen Bruk to check the saved run")?,
-                            &history[0],
+                            &history[1],
                         )
                         .map_err(|e| e.to_string())?;
                 }

@@ -6,12 +6,15 @@ use factory_workflows::events::{Data, Provenance};
 use factory_workflows::{catalog::Catalog, registry::Registry};
 
 #[derive(Default)]
-pub(crate) struct Memory(Mutex<Vec<Journal>>);
+pub(crate) struct Memory(Mutex<Vec<Journal>>, Mutex<Vec<RunnerEvent>>);
 impl Store for Memory {
     fn commit(&self, journal: &Journal, events: &[String]) -> Result<(), String> {
         journal.verify()?;
         for event in events {
-            RunnerEvent::from_history_json(event).unwrap();
+            self.1
+                .lock()
+                .unwrap()
+                .push(RunnerEvent::from_history_json(event).unwrap());
         }
         self.0.lock().unwrap().push(journal.clone());
         Ok(())
@@ -46,7 +49,7 @@ fn controlled(
     )
     .unwrap();
     let command_path = run_command_path(&request);
-    let (tx, events) = mpsc::channel();
+    let (tx, events) = crate::recording::EventSender::channel(0);
     let (live, rx) = mpsc::channel();
     let env = StepEnv {
         store: None,
@@ -86,6 +89,7 @@ fn controlled(
         live: &live,
         batch: vec![],
         after_commit: vec![],
+        recording: Default::default(),
         waiting_reviews: Default::default(),
         running: Default::default(),
         started: Instant::now(),
@@ -724,6 +728,11 @@ states:
                 .contains(OtlpReceiver::TRACES)
         );
         assert!(attempts.insert(host.rows[&1].attempt.clone()));
+        let view = run_view_from_history("app", "test", 1, store.1.lock().unwrap().iter());
+        let visits: Vec<_> = view.facts.tries.iter().filter(|t| t.row == 1).collect();
+        assert_eq!(visits.len(), attempts.len());
+        assert_eq!(visits.last().unwrap().ordinal, visits.len());
+        assert!(visits.iter().all(|t| attempts.contains(&t.id)));
         assert_eq!(host.workflow_logs.as_ref().unwrap().metadata, records[0]);
         if attempt < 2 {
             assert_eq!(saved.phase(), Phase::Failed, "{:?}", events.last());
@@ -1288,4 +1297,52 @@ fn stop_saved_is_committed_once_and_legacy_journals_stay_unobserved() {
     req.run_id.push_str("-rerun");
     trace::Trace::start(&req, None).finish(End::Success);
     assert_ne!(original, active.spans().last().unwrap().context.trace_id);
+}
+
+#[test]
+fn live_gate_times_and_saved_observations_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    let (req, launch) = launch_for(
+        dir.path(),
+        r#"
+id: test
+initial: gate
+states:
+  gate:
+    invoke: {id: confirm, src: bruk.gate, onDone: {target: done}}
+  done: {type: final}
+"#,
+        &store,
+    );
+    let events = launch_events(req, launch);
+    let persisted = store.1.lock().unwrap().clone();
+    let view = run_view_from_history("app", "test", 1, &persisted);
+    assert_eq!(
+        view.facts,
+        run_view_from_history("app", "test", 1, &events).facts
+    );
+    let attempt = &view.facts.tries[0];
+    assert_eq!(attempt.path.to_string(), "gate/confirm");
+    assert_eq!(attempt.kind, "approval_gate");
+    assert!(attempt.first_wait_ms.is_some() && attempt.ended_ms.is_some());
+    assert_eq!(attempt.outcome, Some(RunStepStatus::Done));
+    assert!(
+        attempt
+            .intervals
+            .iter()
+            .any(|i| i.wait == Some(factory_workflows::run_facts::WaitingFor::Review))
+    );
+    let original = &store
+        .0
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .checkpoint()
+        .host()
+        .rows[&0]
+        .attempt
+        .clone();
+    assert_eq!(&attempt.id, original);
 }

@@ -157,7 +157,7 @@ pub(super) fn session_environment(
 /// transcript that the step waits for one.
 #[derive(Clone)]
 struct StepPrompter {
-    tx: mpsc::Sender<RunnerEvent>,
+    tx: crate::recording::EventSender,
     step_index: usize,
     node_path: NodePath,
     step_title: String,
@@ -2085,6 +2085,18 @@ fn run_through_module(
     let host = modules.wait_for_host(
         &provider,
         || {
+            if let Some((work, _)) = input.machine {
+                let _ = env.tx.send(RunnerEvent::Recorded {
+                    fact: Box::new(factory_workflows::run_facts::RunFact::TimingV1 {
+                        at: env.tx.now(),
+                        attempt: work.id.attempt.clone(),
+                        row: step_index,
+                        change: factory_workflows::run_facts::Timing::Wait {
+                            reason: factory_workflows::run_facts::WaitingFor::Setup,
+                        },
+                    }),
+                });
+            }
             availability = env
                 .telemetry
                 .as_ref()

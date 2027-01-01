@@ -118,6 +118,7 @@ pub(super) fn discover(db: &ProjectDatabase, held: &mut HeldRuns) {
             .after(RunStatusEvent::Interrupted)
             .unwrap_or(RunExecutionState::Interrupted);
         saved.status = RunExecutionState::Interrupted;
+        saved.view.facts.interrupted();
         saved.finished_at = None;
         saved.summary = "Interrupted. Review the saved run before continuing.".into();
         if db.save_workflow_run(&saved).is_err() {

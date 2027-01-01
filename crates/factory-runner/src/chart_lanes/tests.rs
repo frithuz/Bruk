@@ -587,7 +587,7 @@ fn cancellation_acknowledgment_suppresses_partial_diff_and_precedes_merge() {
         )
         .replace("[left, right]", "[left]");
     let mut run = start(&yaml);
-    let (tx, events) = std::sync::mpsc::channel();
+    let (tx, events) = crate::recording::EventSender::channel(0);
     host.tx = Some(tx);
     let first = run.pending()[0].clone();
     let loser = run.pending()[1].clone();
@@ -607,7 +607,7 @@ fn cancellation_acknowledgment_suppresses_partial_diff_and_precedes_merge() {
     restored.acknowledged_after_recovery();
     assert!(restored.service(&run, wait).unwrap().is_some());
     host.stopped(&loser.id);
-    assert!(events.try_iter().any(|event|matches!(event,RunnerEvent::LaneDiffUpdated{lane,diffs,..} if lane=="right" && diffs.is_empty())));
+    assert!(events.try_iter().any(|(_,event)|matches!(event,RunnerEvent::LaneDiffUpdated{lane,diffs,..} if lane=="right" && diffs.is_empty())));
     let result = host.service(&run, wait).unwrap().unwrap();
     run.apply(Event::Completed(wait.id.clone(), result))
         .unwrap();

@@ -49,7 +49,7 @@ pub(crate) fn run_alone(
     mut on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
 ) -> (StepResult, RunUsageTotals, Vec<RunnerEvent>) {
     let control = RunControlHandle::new();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crate::recording::EventSender::channel(0);
     std::thread::scope(|scope| {
         let control = &control;
         let runner = scope.spawn(move || {
@@ -88,7 +88,7 @@ pub(crate) fn run_alone(
         // The step's thread owns the sender, so the channel disconnects once the step has ended.
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(event) => {
+                Ok((_, event)) => {
                     on_event(control, &event);
                     events.push(event);
                 }
@@ -102,7 +102,7 @@ pub(crate) fn run_alone(
             }
         }
         let (result, usage) = runner.join().expect("the step panicked");
-        events.extend(rx.try_iter());
+        events.extend(rx.try_iter().map(|(_, event)| event));
         for event in &events {
             if let Some(path) = event.node_path() {
                 assert_eq!(*path, alone_at(), "{event:?}");

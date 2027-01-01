@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::mpsc::Sender,
 };
 
 mod merge;
@@ -74,7 +73,7 @@ pub(crate) struct ChartLanes {
     #[serde(skip)]
     checks: BTreeMap<PathBuf, factory_modules::WorkspaceSnapshot>,
     #[serde(skip)]
-    tx: Option<Sender<RunnerEvent>>,
+    tx: Option<crate::recording::EventSender>,
     #[serde(skip, default = "SecretRedactor::empty")]
     redactor: SecretRedactor,
 }

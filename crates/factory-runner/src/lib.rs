@@ -46,6 +46,7 @@ mod machine_tests;
 mod module_step_tests;
 #[cfg(test)]
 mod parallel_tests;
+mod recording;
 pub mod recovery;
 mod steps;
 

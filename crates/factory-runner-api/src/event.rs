@@ -141,6 +141,10 @@ pub struct PlannedStepSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunnerEvent {
+    /// A versioned display observation, separate from execution inputs.
+    Recorded {
+        fact: Box<factory_workflows::run_facts::RunFact>,
+    },
     ChartStarted {
         diagram: factory_workflows::chart::diagram::Diagram,
     },
@@ -461,7 +465,8 @@ impl RunnerEvent {
             Self::SecretProblem { node_path, .. } => node_path.as_ref(),
             Self::RunHeld { report } => Some(&report.before.path),
             Self::RunFailedAtStep { report } => Some(&report.step.path),
-            Self::MachineWaiting { .. }
+            Self::Recorded { .. }
+            | Self::MachineWaiting { .. }
             | Self::MachineWaitOver
             | Self::ChartStarted { .. }
             | Self::RunStarted { .. }

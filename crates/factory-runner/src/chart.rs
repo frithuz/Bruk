@@ -63,7 +63,8 @@ struct Driver<'a> {
     host: HostState,
     journal: Journal,
     store: &'a dyn Store,
-    events: mpsc::Receiver<RunnerEvent>,
+    events: mpsc::Receiver<(factory_workflows::run_facts::Moment, RunnerEvent)>,
+    recording: crate::recording::Recorder,
     live: &'a mpsc::Sender<RunnerEvent>,
     batch: Vec<String>,
     /// Publish operator requests after their timestamp is durable. Keep subsequent
@@ -88,26 +89,28 @@ impl<'a> Driver<'a> {
     }
 
     fn flush_events(&mut self) -> Result<(), String> {
-        for event in self.events.try_iter() {
-            self.batch
-                .push(event.to_history_json().map_err(|e| e.to_string())?);
-            let request_changed = match &event {
-                RunnerEvent::ApprovalRequested { step_index, .. } => {
-                    self.waiting_reviews.insert(*step_index);
-                    true
+        for (at, event) in self.events.try_iter() {
+            let fact = self.recording.observe(&self.host.rows, at, &event);
+            for event in std::iter::once(event).chain(fact) {
+                self.batch
+                    .push(event.to_history_json().map_err(|e| e.to_string())?);
+                let request_changed = match &event {
+                    RunnerEvent::ApprovalRequested { step_index, .. } => {
+                        self.waiting_reviews.insert(*step_index);
+                        true
+                    }
+                    RunnerEvent::StepFinished { step_index, .. } => {
+                        self.waiting_reviews.remove(step_index)
+                    }
+                    RunnerEvent::PermissionRequested { .. }
+                    | RunnerEvent::PermissionSettled { .. } => true,
+                    _ => false,
+                };
+                if request_changed || !self.after_commit.is_empty() {
+                    self.after_commit.push(event);
+                } else {
+                    let _ = self.live.send(event);
                 }
-                RunnerEvent::StepFinished { step_index, .. } => {
-                    self.waiting_reviews.remove(step_index)
-                }
-                RunnerEvent::PermissionRequested { .. } | RunnerEvent::PermissionSettled { .. } => {
-                    true
-                }
-                _ => false,
-            };
-            if request_changed || !self.after_commit.is_empty() {
-                self.after_commit.push(event);
-            } else {
-                let _ = self.live.send(event);
             }
         }
         self.host.steering = self
@@ -577,6 +580,12 @@ impl<'a> Driver<'a> {
             work.id.run_id.escape_debug(), work.id.path.to_string().escape_debug(), work.src.escape_debug(),
             work.id.attempt.escape_debug(),
             lanes.as_ref().ok().and_then(|stack| stack.last()).map_or("-", |l| l.id.as_str()).escape_debug());
+        self.recording.dispatch(
+            index,
+            &work,
+            lanes.as_deref().unwrap_or_default(),
+            &self.env.redactor,
+        );
         let trace = self.trace.attempt(
             &work,
             &desc.operation,
@@ -743,6 +752,13 @@ impl<'a> Driver<'a> {
             trace.finish(End::Held);
             return self.save(Phase::Running);
         }
+        let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
+            step_index: index,
+            node_path: work.id.path.clone(),
+            planned: None,
+            status: RunStepStatus::Running,
+            output_preview: String::new(),
+        });
         let result = self.lanes.service(&self.session.execution, &work);
         if let Some(logs) = &mut self.logs
             && !matches!(result, Ok(None))
