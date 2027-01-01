@@ -230,6 +230,13 @@ stay available for pending decisions. [Local artifacts](#keeping-local-artifacts
 their own retention setting. Removing a project or [resetting Bruk](../projects/resetting.md)
 also removes its saved output and edits.
 
+To free space sooner, open **Settings › Advanced › Stored tool output** or choose
+**Manage stored tool output…** on a storage pause. Check the listed runs and bytes,
+then choose **Clean up…** and **Remove Output**. This permanently removes full results
+and edits for the listed runs, even recent ones. History, previews, final diffs, reviews,
+local artifacts and **Retry Step** stay. If the list changes, review it again. Once
+space is available, choose **Resume** on the paused run.
+
 For a run with agents, compare **Configured** at launch with **Used** for actual attempts.
 An account on a skipped path can be configured without being used. Check any
 [account changes](held-runs.md#account-changes) and select a step to see its **Account**

@@ -515,3 +515,156 @@ fn project_removal_forgets_queued_output_and_unlinks_partial_edits() {
         1
     );
 }
+
+#[test]
+fn output_preview_rechecks_eligibility_size_and_busy_readers_before_removal() {
+    let db = ProjectDatabase::open_in_memory().unwrap();
+    let project = setup(&db);
+    let (first, _) = capture(
+        &db,
+        project,
+        "one",
+        Stream::Result,
+        &"x".repeat(CHUNK_BYTES * 5),
+    );
+    let cursor = db.tool_output(project, "one", first, None).next.unwrap();
+    let (active, _) = capture(&db, project, "two", Stream::Edits, "protected");
+    let bytes = 5 * CHUNK_BYTES as u64;
+    status(&db, "one", Run::Failed, 5);
+    let usage = db.tool_output_usage().unwrap();
+    assert_eq!(usage.bytes, bytes + 9);
+    assert_eq!(usage.savings(), bytes);
+    assert_eq!(usage.affected.len(), 1);
+    status(&db, "one", Run::Paused, 5);
+    assert!(db.clean_tool_output(8, &usage).is_err());
+    status(&db, "one", Run::Failed, 5);
+    let reader = db.existing_output_dir().unwrap().unwrap();
+    reader.lock_for_access().unwrap();
+    assert!(db.clean_tool_output(8, &usage).is_err());
+    drop(reader);
+    assert_eq!(
+        db.tool_output(project, "one", first, Some(cursor)).state,
+        State::Complete
+    );
+    let name: String = db
+        .conn
+        .query_row(
+            "SELECT file_key FROM tool_outputs WHERE run_id='one'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let dir = db.existing_output_dir().unwrap().unwrap();
+    dir.result_file(&name, true, false)
+        .unwrap()
+        .set_len(bytes + 2)
+        .unwrap();
+    assert!(db.clean_tool_output(8, &usage).is_err());
+    let next = db.tool_output_usage().unwrap();
+    assert_eq!(db.clean_tool_output(10, &next).unwrap(), bytes + 2);
+    assert_eq!(
+        db.tool_output(project, "one", first, Some(cursor)).state,
+        State::Removed { at: 10 }
+    );
+    assert_eq!(
+        db.tool_output(project, "two", active, None).state,
+        State::Complete
+    );
+    assert_eq!(db.tool_output_usage().unwrap().bytes, 9);
+}
+
+#[test]
+fn full_sqlite_disk_reclaims_the_largest_approved_file_first_then_accepts_pending_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = setup(&db);
+    let (one, _) = capture(&db, project, "one", Stream::Edits, &"x".repeat(700_000));
+    let (two, _) = capture(&db, project, "one", Stream::Result, "small");
+    status(&db, "one", Run::Succeeded, 10);
+    let db = Arc::new(Mutex::new(db));
+    let sink = Arc::new(Results::new(db.clone(), project));
+    {
+        // Force SQLITE_FULL when a second receipt would precede reclaiming
+        // the first file. Never fill the machine's actual file system.
+        let db = db.lock().unwrap();
+        db.conn.execute_batch("CREATE TABLE fill_disk (payload BLOB);
+            CREATE TRIGGER full_tx BEFORE UPDATE OF removed_at ON tool_outputs
+              WHEN EXISTS (SELECT 1 FROM tool_outputs o JOIN tool_chunks c USING(run_id,entry) WHERE o.removed_at IS NOT NULL)
+              BEGIN INSERT INTO fill_disk VALUES(zeroblob(5000000)); END;
+            CREATE TRIGGER full_call BEFORE INSERT ON tool_chunks WHEN NEW.run_id='two'
+              BEGIN INSERT INTO fill_disk VALUES(zeroblob(5000000)); END;").unwrap();
+        let pages: i64 = db
+            .conn
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap();
+        db.conn
+            .pragma_update(None, "max_page_count", pages + 10)
+            .unwrap();
+    }
+    let paused = EntryId::new_v4();
+    let writer_sink = sink.clone();
+    let mut w = writer(paused, move |part| {
+        assert_eq!(writer_sink.write("two", part), Err(Failure::DiskFull))
+    });
+    w.push(Stream::Stdout, "pending");
+    let seal = w.finish(true);
+    {
+        let db = db.lock().unwrap();
+        confirm(&db, project, "two", seal);
+        let usage = db.tool_output_usage().unwrap();
+        assert_eq!(usage.savings(), 700005);
+        assert_eq!(db.clean_tool_output(12, &usage).unwrap(), 700005);
+        assert!(!db.output.has_reserve.get());
+        for id in [one, two] {
+            assert_eq!(
+                db.tool_output(project, "one", id, None).state,
+                State::Removed { at: 12 }
+            );
+        }
+        db.conn.execute_batch("DROP TRIGGER full_call").unwrap();
+    }
+    sink.retry("two").unwrap();
+    let page = db.lock().unwrap().tool_output(project, "two", paused, None);
+    assert_eq!(page.state, State::Complete);
+    assert_eq!(page.parts[0].text, "pending");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_failed_unlink_is_durable_and_never_touches_a_link_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = setup(&db);
+    let (entry, _) = capture(&db, project, "one", Stream::Edits, "removed");
+    status(&db, "one", Run::Stopped, 5);
+    let key: String = db
+        .conn
+        .query_row(
+            "SELECT file_key FROM tool_outputs WHERE run_id='one'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let file = tmp.path().join("tool-output").join(key);
+    let parked = tmp.path().join("parked");
+    db.in_transaction(|| db.retire_output("one", 8, None))
+        .unwrap();
+    std::fs::rename(&file, &parked).unwrap();
+    let unrelated = tmp.path().join("private");
+    std::fs::write(&unrelated, "untouched").unwrap();
+    std::os::unix::fs::symlink(&unrelated, &file).unwrap();
+    assert!(db.reconcile_output().is_err());
+    assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "untouched");
+    assert_eq!(
+        db.tool_output(project, "one", entry, None).state,
+        State::Removed { at: 8 }
+    );
+    drop(db);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::rename(&parked, &file).unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    assert!(!file.exists());
+    assert_eq!(db.tool_output_usage().unwrap().bytes, 0);
+}

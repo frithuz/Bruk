@@ -16,6 +16,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod cleanup;
+pub use cleanup::{OutputRemoval, OutputUsage};
 mod retention;
 pub(super) mod scrub;
 
@@ -25,6 +27,7 @@ const PAGE_PARTS: usize = 4;
 
 #[derive(Default)]
 pub(super) struct Buffers {
+    has_reserve: std::cell::Cell<bool>,
     temp: RefCell<Option<tempfile::TempDir>>,
     waiting: RefCell<BTreeMap<String, Pending>>,
 }
@@ -260,6 +263,11 @@ impl ProjectDatabase {
             // write remains associated with its owner for cleanup.
             self.reserve_output(project, run, &entry)
                 .map_err(sql_error)?;
+            if !self.output.has_reserve.get() && self.has_output_owner(project, run)? {
+                self.output
+                    .has_reserve
+                    .set(self.reserve_cleanup_space().is_ok());
+            }
         }
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
         let (key, bytes, count, expected,extra): (String, u64, u64, Option<u64>, u64) = tx.query_row(

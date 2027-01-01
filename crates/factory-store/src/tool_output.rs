@@ -12,7 +12,7 @@ pub fn revision() -> u64 {
     global::<Revision>().with(|r| r.0)
 }
 
-pub(crate) fn refresh() {
+pub fn refresh() {
     global::<Revision>().update(|r| r.0 = r.0.wrapping_add(1));
 }
 
@@ -47,4 +47,82 @@ pub fn watch_retention() {
             }
         });
     });
+}
+
+use crate::jobs::spawn_blocking_task;
+use factory_storage::{OutputUsage, ProjectDatabase, StorageError};
+use std::sync::{Arc, Mutex};
+
+const UNAVAILABLE: &str = "Cannot check tool output. Check storage and refresh.";
+
+#[derive(Clone)]
+pub struct CleanupPreview {
+    db: Arc<Mutex<ProjectDatabase>>,
+    pub usage: Arc<OutputUsage>,
+}
+
+fn explain(error: StorageError) -> &'static str {
+    match error {
+        StorageError::ToolOutput(message) => message,
+        _ => UNAVAILABLE,
+    }
+}
+
+pub async fn preview_cleanup() -> Result<CleanupPreview, &'static str> {
+    let db = database().ok_or("Cleanup is unavailable for this profile.")?;
+    let usage = spawn_blocking_task({
+        let db = db.clone();
+        move || {
+            db.lock()
+                .map_err(|_| UNAVAILABLE)?
+                .tool_output_usage()
+                .map_err(explain)
+        }
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)??;
+    Ok(CleanupPreview {
+        db,
+        usage: Arc::new(usage),
+    })
+}
+
+impl CleanupPreview {
+    pub fn clean(self, done: impl FnOnce(Result<u64, &'static str>) + 'static) {
+        if !database().is_some_and(|db| Arc::ptr_eq(&db, &self.db)) {
+            return done(Err("The profile changed. Refresh the cleanup preview."));
+        }
+        run_in_background(
+            "Removing stored tool output",
+            move || {
+                self.db
+                    .lock()
+                    .map_err(|_| UNAVAILABLE)?
+                    .clean_tool_output(current_unix_seconds(), &self.usage)
+                    .map_err(explain)
+            },
+            move |result| {
+                refresh();
+                done(result.unwrap_or(Err(UNAVAILABLE)));
+            },
+        );
+    }
+}
+
+#[derive(Clone, Default)]
+struct FocusCleanup(bool);
+
+pub fn open_cleanup() {
+    global::<FocusCleanup>().set(FocusCleanup(true));
+    crate::open_preferences_tab(factory_config::PreferencesTab::Advanced);
+    refresh();
+}
+
+pub fn take_cleanup_focus() -> bool {
+    let focus = global::<FocusCleanup>();
+    if !focus.get_untracked().0 {
+        return false;
+    }
+    focus.set(FocusCleanup(false));
+    true
 }

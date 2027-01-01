@@ -818,3 +818,104 @@ fn tool_output_expires_on_startup_during_a_session_and_after_changing_log_retent
         );
     }
 }
+
+#[test]
+fn manual_output_cleanup_confirms_the_current_runs_and_exact_bytes_only() {
+    use factory_workflows::{RunExecutionState, StepTranscriptEntry, output::State};
+    let temp = TempDir::new().unwrap();
+    let (mut app, db, id, artifact) = run_with_report(&temp);
+    let mut saved = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    let entry = saved
+        .view
+        .steps
+        .iter()
+        .flat_map(|step| step.transcript.iter())
+        .find_map(|e| match e {
+            StepTranscriptEntry::ToolCall { .. } => e.id(),
+            _ => None,
+        })
+        .unwrap();
+    let bytes = db.tool_output_usage().unwrap().savings();
+    assert!(bytes > 0);
+    let summary = format!("1 run · {bytes} bytes to free");
+    let state = || db.tool_output(1, &id, entry, None).state;
+    app.press_key("mod+,").unwrap();
+    app.press("id:prefs-tab-advanced").unwrap();
+    app.wait_for(&summary).unwrap();
+    app.wait_for(&format!("project #1 · Release · {bytes} bytes"))
+        .unwrap();
+    let clean = "id:prefs-output-clean";
+    app.open_alert(clean);
+    app.choose_alert("Cancel");
+    assert_eq!(state(), State::Complete);
+    app.open_alert(clean);
+    saved.status = RunExecutionState::Running;
+    db.save_workflow_run(&saved).unwrap();
+    app.choose_alert("Remove Output");
+    app.wait_for("The runs or their output changed. Review the refreshed list and try again.")
+        .unwrap();
+    assert_eq!(state(), State::Complete);
+    app.wait_until_idle().unwrap();
+    saved.status = RunExecutionState::Succeeded;
+    db.save_workflow_run(&saved).unwrap();
+    app.press("id:prefs-output-refresh").unwrap();
+    app.wait_for(&summary).unwrap();
+    app.open_alert(clean);
+    app.choose_alert("Remove Output");
+    app.wait_for(&format!("Freed {bytes} bytes of stored output."))
+        .unwrap();
+    assert_eq!(db.tool_output_usage().unwrap().bytes, 0);
+    assert!(matches!(state(),State::Removed{at} if at>0));
+    assert!(artifact.exists());
+    assert_eq!(
+        db.get_workflow_run_by_id(&id).unwrap().unwrap().view,
+        saved.view
+    );
+}
+
+#[test]
+fn storage_pause_links_to_advanced_and_recovers_the_pending_output() {
+    use factory_workflows::RunExecutionState;
+    use std::fs;
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("bruk.db");
+    let repo = temp.path().join("project");
+    let defs = repo.join(".agents/bruk/workflows");
+    fs::create_dir_all(&defs).unwrap();
+    fs::write(
+        defs.join("release.yaml"),
+        r#"id: release
+meta: {bruk: {name: Release}}
+initial: Report
+states:
+  Report:
+    invoke:
+      id: report
+      src: bruk.shell
+      input: {command: 'printf checked'}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    )
+    .unwrap();
+    let db = factory_core::ProjectDatabase::open(&path).unwrap();
+    db.register_project("project", &repo, "main", "").unwrap();
+    let output = temp.path().join("tool-output");
+    fs::write(&output, "unavailable").unwrap();
+    let mut app = start_with_db(path);
+    launch(&mut app, 1);
+    let id = wait_for_run_saved(&mut app, 1, RunExecutionState::Paused);
+    let paused = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    let entry = paused.view.facts.storage.unwrap().entry;
+    fs::remove_file(&output).unwrap();
+    app.wait_for("id:wf-output-cleanup").unwrap();
+    app.press("id:wf-output-cleanup").unwrap();
+    app.wait_for("id:prefs-output-refresh").unwrap();
+    assert!(!app.screen().matches("id:prefs-output-clean").unwrap());
+    app.press_key("mod+w").unwrap();
+    app.press("id:wf-header-pause").unwrap();
+    wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
+    let page = db.tool_output(1, &id, entry, None);
+    assert_eq!(page.state, factory_workflows::output::State::Complete);
+    assert!(page.parts.iter().any(|p| p.text == "checked"));
+}

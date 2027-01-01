@@ -3181,6 +3181,7 @@ fn slugify(value: &str) -> String {
 // --- Advanced Tab -----------------------------------------------------------------------
 
 mod artifacts;
+mod tool_output;
 
 fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
     let ssh_sock_draft = signal(store::preferences().advanced.ssh_auth_sock);
@@ -3263,6 +3264,7 @@ fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
                     ))
             )
             .child(artifacts::card())
+            .child(tool_output::card())
             // The message, such as what Reset deleted, wraps in the room Reset leaves it,
             // and Reset stays whole beside it.
             .child(

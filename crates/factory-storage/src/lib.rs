@@ -14,7 +14,7 @@ pub use storage::{
     ArchivedVersion, ArtifactAttempt, ArtifactOutcome, ArtifactProgress, ArtifactRecipient,
     ArtifactRemoval, ArtifactReview, ArtifactStepLink, ArtifactTransfer, ArtifactUsage,
     ArtifactVersion, AuditPreferences, AuditStatus, ChatUsageRecord, JournalStore,
-    MAX_PENDING_ARTIFACTS, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase,
-    SavedRunEvent, StorageError, TwoStoreSecrets, WorkflowRunFilter, WorkflowRunSummary,
-    WorkflowRunSummaryPage, run_matches_search,
+    MAX_PENDING_ARTIFACTS, OutputRemoval, OutputUsage, PersistedChatUsage, PersistedWorkflowRun,
+    ProjectDatabase, SavedRunEvent, StorageError, TwoStoreSecrets, WorkflowRunFilter,
+    WorkflowRunSummary, WorkflowRunSummaryPage, run_matches_search,
 };

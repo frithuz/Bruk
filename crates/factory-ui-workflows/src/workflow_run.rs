@@ -164,6 +164,8 @@ fn run_canvas(
             storage.get().filter(|_| held.get().is_none()).map(|pause| {
                 view()
                     .test_id("wf-output-pause")
+                    .gap(px(6.0))
+                    .items_start()
                     .p(px(10.0))
                     .bg(palette::pill_warning_bg())
                     .child(
@@ -171,12 +173,18 @@ fn run_canvas(
                             .text_color(palette::pill_warning_text())
                             .selectable(true),
                     )
+                    .child(output_cleanup_button())
             })
         }))
         .child(dynamic(move || recovery.get().map(recovery_banner)))
         .child(dynamic(move || {
             held.get().map(|(banner, offers)| {
-                held_run_banner(banner, offers, ui.collapsed_settings_files)
+                held_run_banner(
+                    banner,
+                    offers,
+                    ui.collapsed_settings_files,
+                    storage.get().is_some(),
+                )
             })
         }))
         .child(dynamic(move || failed.get().map(failed_run_banner)));
@@ -565,14 +573,26 @@ fn recovery_banner(banner: store::RecoveryBanner) -> impl IntoElement {
 /// changed and offers Keep and Undo in place of Resume. One held for a merge conflict (BRUK-176)
 /// names the files and lanes, and offers Keep <lane>'s version for each lane that changed one, and
 /// Resume for once people have resolved it themselves.
+fn output_cleanup_button() -> nsh_base::ButtonElement {
+    held_banner_button(
+        "wf-output-cleanup",
+        "Manage stored tool output…".into(),
+        store::tool_output::open_cleanup,
+    )
+}
+
 fn held_run_banner(
     banner: store::HeldRunBanner,
     offers: Vec<store::accounts::AccountChangeOffer>,
     collapsed_settings_files: Signal<BTreeSet<String>>,
+    storage: bool,
 ) -> impl IntoElement {
     // Buttons that don't fit on a line, as with a Keep <lane>'s version for each of three lanes,
     // go on to the next (BRUK-232).
     let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+    if storage {
+        actions = actions.child(output_cleanup_button());
+    }
     for lane in &banner.keep_lane_versions {
         let run_id = banner.run_id.clone();
         let kept = lane.clone();

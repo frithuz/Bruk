@@ -52,6 +52,7 @@ pub use delivery::AuditPreferences;
 pub mod inspection;
 mod journal;
 mod output;
+pub use output::{OutputRemoval, OutputUsage};
 mod project_records;
 pub use project_records::ProjectRemovalImpact;
 pub(crate) mod requests;

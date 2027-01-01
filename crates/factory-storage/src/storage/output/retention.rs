@@ -102,6 +102,11 @@ impl ProjectDatabase {
                 }
                 dir.sync().map_err(|_|UNAVAILABLE)?;
             }
+            // On a full disk we first commit a single receipt and
+            // reclaim its file before touching the larger chunk index.
+            self.conn.execute("DELETE FROM tool_chunks WHERE (run_id,entry) IN
+                (SELECT run_id,entry FROM tool_outputs WHERE removed_at IS NOT NULL
+                 AND file_key IN (SELECT file_key FROM tool_removals))",[])?;
             let mut remove = self.conn.prepare("DELETE FROM tool_removals WHERE file_key=?1")?;
             for key in keys { remove.execute([key])?; }
             Ok(())
@@ -157,6 +162,7 @@ impl ProjectDatabase {
     pub fn delete_tool_output_for_reset(&self) -> Result<(), StorageError> {
         self.conn.execute("DELETE FROM tool_outputs", [])?;
         self.output.waiting.borrow_mut().clear();
+        self.release_cleanup_space()?;
         self.reconcile_output()
     }
 }
