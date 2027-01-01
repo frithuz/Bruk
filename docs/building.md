@@ -214,8 +214,8 @@ Apple-issued signature, so a local build, signed ad hoc or with the self-signed 
 certificate, doesn't show it: check it on a prerelease or an Apple Development build.
 
 A host added to a built-in module's network capability, or to the updater's `NETWORK_HOSTS`, needs
-an entry in the policy, and a host they drop needs its entry removed. `pnpm exec cargo test -p
-factory-app --test flows internet_access_policy::` fails until the two agree. The agents, git and gh
+an entry in the policy, and a host they drop needs its entry removed. `pnpm test:ui
+internet_access_policy::` fails until the two agree. The agents, git and gh
 run as programs of their own, so their connections aren't Bruk's and the policy doesn't list them.
 
 ## Disk image
@@ -286,6 +286,10 @@ them all on for development.
 
 ## Tests
 
+Run the workspace with `pnpm test`. For one crate, use
+`pnpm exec cargo nextest run -p factory-manual`. The Rust test scripts use nextest so
+each test runs in its own process, including UI flows that change global state.
+
 Besides unit tests, `factory-app` has headless UI tests that drive the app without a window. Git in
 tests, and in anything a test starts, never reads your global or system git config; a test that
 needs a git setting sets it in its own repository. Headless tests don't start the system logger;
@@ -304,10 +308,17 @@ target through `--workspace`, and the job sets debug info on the dev profile, wh
 profile inherits. The build has the test hooks turned on. `pnpm -C scripts lint:desktop` checks the app
 without them.
 
-The macOS job uploads a `macos-test-timings-<attempt>` artifact to GitHub Actions.
-`cargo-timing.html` covers the workspace test build. `junit.xml` records individual
-test durations and skips. These exclude time waiting for pnpm's Cargo slot, which
-the registry's task durations include. A failed run can have a partial report.
+Download JUnit reports from the workflow run's artifacts. Each nextest invocation
+in a job uses a separate profile in `.config/nextest.toml` so the reports can coexist
+under `target/nextest/<profile>/junit.xml`. A failed run can have partial results.
+
+- `macos-test-timings-<attempt>` includes the workspace, headless help, desktop help
+  and native SDK archive delivery reports, plus `cargo-timing.html` for the workspace build.
+- `linux-test-timings-<attempt>` covers licenses, core telemetry, Langfuse and Langfuse S3.
+- `release-test-timings-<platform>-<attempt>` covers the verifier on each release platform.
+
+JUnit records individual test durations and skips. The registry's task durations
+also include time waiting for pnpm's Cargo slot.
 
 GitHub sometimes has no macOS runner to give a job and cancels it after about 15 minutes. The Retry
 macOS workflow asks again, up to five attempts in all, unless the branch has a newer run.

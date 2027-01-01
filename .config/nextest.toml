@@ -1,10 +1,20 @@
-# cargo-nextest settings, used by `pnpm test`, `pnpm test:core`, `pnpm test:ui`, `pnpm test:stress`
-# and CI (https://nexte.st/docs/configuration/).
+# cargo-nextest settings for the Rust test scripts and CI (https://nexte.st/docs/configuration/).
 #
 # A run lists only the tests that fail, with their output, and ends with a count of the rest.
 # The other profiles show more: `verbose` lists every test, and `debug` also prints what each
 # passing test wrote to stdout and stderr. Pick one with `--profile verbose` or
 # `NEXTEST_PROFILE=debug`, or through pnpm with `VERBOSE=1 pnpm test` or `DEBUG=1 pnpm test`.
+
+# Nextest writes to target/nextest/<profile>/junit.xml. Give each additional
+# invocation in the same job its own directory, even for the two help runs.
+[profile]
+ci-help-headless = { inherits = "ci" }
+ci-help-desktop = { inherits = "ci" }
+ci-archive = { inherits = "ci" }
+ci-licenses = { inherits = "ci" }
+ci-telemetry-core = { inherits = "ci" }
+ci-langfuse = { inherits = "ci" }
+ci-langfuse-s3 = { inherits = "ci" }
 
 [profile.default]
 status-level = "fail"
@@ -23,6 +33,10 @@ filter = '''
 | (package(factory-storage) & test(=native_and_builtin_with_one_profile_across_disconnects_and_restarts))
 '''
 test-group = 'cargo'
+
+# Finish the suite so one failure doesn't truncate its JUnit report.
+[profile.ci]
+fail-fast = false
 
 # Leave captured stdout and stderr in the job log when a test fails.
 [profile.ci.junit]

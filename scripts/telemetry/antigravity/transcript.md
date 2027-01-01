@@ -23,7 +23,7 @@ unknown. The event timestamp records observation time.
 
 ## Verification
 
-Run `cargo test --locked -p factory-modules --lib session::transcript`.
+Run `pnpm exec cargo nextest run --locked -p factory-modules --lib session::transcript`.
 The tests replay the [BRUK-552 comparison](https://plan.frithuz.dev/api/attachments/0d0815c1-7fd3-4860-a72b-be45a2e66cc4/raw)
 with synthetic content in place of private fields and recover 18 completed
 responses from 16 sessions. The 16 background requests are absent.

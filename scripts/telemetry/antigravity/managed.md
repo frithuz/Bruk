@@ -10,7 +10,7 @@ cost remain unknown. A selected model identifies only the configuration.
 
 ## Verification
 
-Run `cargo test --locked -p factory-modules managed_antigravity_acp_replay`
+Run `pnpm exec cargo nextest run --locked -p factory-modules managed_antigravity_acp_replay`
 to replay the [137 sanitized ACP records](https://plan.frithuz.dev/api/attachments/00ede415-b982-47b7-83af-7ecf4ca07a2d/raw)
 through the fake ACP transport. The capture groups 22 prompts in 19
 scenarios. The test reconstructs required tool titles from retained names.

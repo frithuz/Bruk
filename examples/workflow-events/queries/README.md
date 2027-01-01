@@ -45,7 +45,7 @@ database. A failed assertion names the case and exits with a nonzero status.
 
 In a development checkout, the Rust test `query_fixture_logs` also checks the
 sample against the event declarations. Run it from the repository root with
-`cargo test -p factory-workflows --test workflow_events query_fixture_logs`.
+`pnpm exec cargo nextest run -p factory-workflows --test workflow_events query_fixture_logs`.
 
 ## Use a Collector capture
 

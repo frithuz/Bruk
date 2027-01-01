@@ -2,8 +2,8 @@
   "name": "@bruk/langfuse",
   "private": true,
   "scripts": {
-    "test:telemetry": "cargo test --offline --locked",
-    "test:langfuse": "cargo test --frozen --lib",
+    "test:telemetry": "bash ../../scripts/nextest.sh --offline --locked",
+    "test:langfuse": "bash ../../scripts/nextest.sh --profile ci-langfuse --frozen --lib",
     "print": "cargo run --quiet --offline --locked --example langfuse --"
   }
 }

@@ -329,5 +329,5 @@ independent receivers were the refused wait, resume, final root, new
 project's recovery and post-disable cleanup. All three receivers agreed on **832 tokens**
 for the delivered usage. The test used in-memory credentials. Cloud
 regions, physical Keychain storage and live billing were outside the
-packaged check. The embedded manual's catalog and links were checked
-separately with `cargo test --locked -p factory-manual --lib`.
+packaged check. To check the embedded manual's catalog and links
+separately, run `pnpm exec cargo nextest run --locked -p factory-manual --lib`.

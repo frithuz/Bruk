@@ -8,7 +8,8 @@ setup() {
   mkdir "$BATS_TEST_TMPDIR/working dir"
   cd "$BATS_TEST_TMPDIR/working dir"
   mkdir scripts tools "custom target"
-  cp "$root/scripts/stage-verifier.sh" scripts/
+  cp "$root/scripts/"{stage-verifier,nextest}.sh scripts/
+  ln -s cargo tools/cargo-nextest
   ln -s "$root/node_modules/.bin/jq" tools/jq
   export PATH="$PWD/tools:/usr/bin:/bin"
   export RELEASE_TAG=v0.4.7-rc.2 VERIFIER_DIST="$PWD/release files"
@@ -34,7 +35,7 @@ case "$1" in
     jq -cn --arg exe "$PWD/custom target/bruk-verify" \
       '{reason:"compiler-artifact",target:{name:"bruk-verify"},executable:$exe}'
     ;;
-  test)
+  nextest)
     echo "$* ${BRUK_VERIFY_BIN##*/}" >> calls
     [[ -x "$BRUK_VERIFY_BIN" && "$(cat "$BRUK_VERIFY_BIN")" == "raw-$HOST_ARCH-stripped" ]]
     case "${FAIL:-}" in
@@ -82,7 +83,7 @@ download() {
   [[ $status -eq 0 ]]
   cat > expected <<EOF
 build --locked --offline --release --target $HOST_ARCH-unknown-linux-gnu -p factory-verify --bin bruk-verify --message-format=json-render-diagnostics
-test --locked --offline -p factory-verify --test command -- --test-threads=1 $name
+nextest run --profile ci --locked --offline -p factory-verify --test command --test-threads 1 $name
 EOF
   diff -u expected calls
   [[ "$(ls -A "$VERIFIER_DIST")" == "$name"$'\n'"$name.sha256" ]]
@@ -126,12 +127,12 @@ refused() {
   HOST_ARCH=aarch64 ELF_MACHINE=AArch64 INTERPRETER=/lib64/ld-linux-x86-64.so.2 refused
   SHARED_LIBRARY=libgtk-3.so.0 refused
   ADD_RUNPATH=1 refused
-  run grep '^test ' calls
+  run grep '^nextest run ' calls
   [[ $status == 1 ]]
 }
 
 @test "Linux staging refuses test failures and changes to the checked binary" {
   FAIL=tests refused
   FAIL=changed refused
-  [[ "$(grep -c '^test ' calls)" == 2 ]]
+  [[ "$(grep -c '^nextest run ' calls)" == 2 ]]
 }

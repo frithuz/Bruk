@@ -8,7 +8,7 @@ setup() {
   mkdir "$work"
   cd "$root"
   cp Cargo.toml Cargo.lock rust-toolchain.toml deny.toml nsh.json build-channel channels.json "$work"
-  cp -R .cargo assets crates man protocol scripts "$work"
+  cp -R .cargo .config assets crates man protocol scripts "$work"
   # The desktop embeds files from examples. Leave the standalone module's
   # build outputs and vendored dependencies in the original checkout.
   set -o pipefail
@@ -18,6 +18,7 @@ setup() {
   cd "$work"
   unset CARGO_BUILD_BUILD_DIR
   export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=3 CARGO_NET_OFFLINE=true
+  export NEXTEST_TEST_THREADS=1
   export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=none CARGO_TERM_COLOR=never
 }
 
@@ -26,18 +27,12 @@ stage() {
   echo "Checking $1"
 }
 
-# libtest returns success when even a misspelled selection runs zero cases.
-# Check that all requested tests actually passed.
 check_rust() {
   local crate=$1
   shift
   local suite=(--lib)
   if [[ "$crate" == factory-app ]]; then suite=(--test flows); fi
-  run cargo test --frozen -p "$crate" "${suite[@]}" -- --exact --test-threads=1 "$@"
-  if [[ "$status" != 0 || "$output" != *"test result: ok. $# passed;"* ]]; then
-    echo "$output" >&2
-    return 1
-  fi
+  bash scripts/nextest.sh --expect-count "$#" --frozen -p "$crate" "${suite[@]}" -- --exact "$@"
 }
 
 check() {

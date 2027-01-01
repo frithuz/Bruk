@@ -28,9 +28,9 @@ case "${0##*/}" in
           '{reason:"compiler-artifact",target:{name:"bruk-verify"},executable:$exe}'
         echo '{"reason":"build-finished","success":true}'
         ;;
-      test)
+      nextest)
         step tests
-        [[ "$*" == "test --locked --offline -p factory-verify --test command -- --test-threads=1" ]]
+        [[ "$*" == "nextest run --profile ci --locked --offline -p factory-verify --test command --test-threads 1" ]]
         [[ "$BRUK_VERIFY_BIN" == */"$NAME" && -x "$BRUK_VERIFY_BIN" ]]
         [[ "$(cat "$BRUK_VERIFY_BIN")" == "raw-stripped-signed" ]]
         case "${FAIL:-}" in

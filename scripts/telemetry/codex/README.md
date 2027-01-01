@@ -16,7 +16,7 @@ account or network connection.
 
 ```sh
 cargo run --offline --locked -q -p factory-module-codex --example verify_codex -- crates/factory-module-codex/tests/fixtures/codex
-cargo test --offline --locked -p factory-module-codex --test verify_codex
+pnpm exec cargo nextest run --offline --locked -p factory-module-codex --test verify_codex
 ```
 
 The example reports 27 spans, 10 primary or follow-up requests, three titles,

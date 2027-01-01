@@ -12,7 +12,8 @@ setup() {
   export NAME="bruk-verify-$RELEASE_TAG-macos-arm64"
   unset FAIL ARCHS LIB
   mkdir scripts tools "$RUNNER_TEMP" "$VERIFIER_DIST"
-  cp "$root/scripts/stage-verifier.sh" scripts/
+  cp "$root/scripts/"{stage-verifier,nextest}.sh scripts/
+  ln -s cargo tools/cargo-nextest
   cp "$root/channels.json" .
   for tool in codesign xcrun lipo otool uname cargo; do
     ln -s "$BATS_TEST_DIRNAME/fixtures/verifier-macos" "tools/$tool"

@@ -13,21 +13,19 @@ setup() {
   # Keeps modification times, so Cargo only rebuilds what changed.
   rsync -a --delete --exclude=target --exclude=.pnpm --exclude=node_modules --exclude=/build-channel \
     Cargo.toml Cargo.lock rust-toolchain.toml deny.toml nsh.json channels.json \
-    .cargo assets crates examples man protocol scripts "$work/"
+    .cargo .config assets crates examples man protocol scripts "$work/"
   ln -sfn "$root/.pnpm" "$work/.pnpm"
   ln -sfn "$root/node_modules" "$work/node_modules"
   cd "$work"
   if [[ "$(cat build-channel 2>/dev/null)" != release ]]; then echo release > build-channel; fi
   unset CARGO_BUILD_BUILD_DIR
   export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=3 CARGO_NET_OFFLINE=true
+  export NEXTEST_TEST_THREADS=2
   export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=none CARGO_TERM_COLOR=never
 }
 
 @test "Bruk upgrade updates a closed Release app and explains every refusal" {
   local expected
   expected="$(grep -c '^#\[test\]$' crates/factory-desktop/tests/upgrade.rs)"
-  run cargo test --frozen -p factory-desktop --test upgrade -- --ignored --test-threads=2
-  echo "$output"
-  # libtest succeeds even when it ran nothing.
-  [[ "$status" == 0 && "$output" == *"test result: ok. $expected passed; 0 failed; 0 ignored;"* ]]
+  bash scripts/nextest.sh --expect-count "$expected" --frozen -p factory-desktop --test upgrade --run-ignored only
 }

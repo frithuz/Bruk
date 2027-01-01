@@ -85,7 +85,7 @@ the comparison do not count toward the totals.
 
 The example reports 14 sessions, 28 model attempts, 12 Stop records and 1,792
 reported tokens across the 12 cases. A mismatch exits with a nonzero status.
-Run `cargo test --offline --locked -p factory-module-antigravity --test check_stop`
+Run `pnpm exec cargo nextest run --offline --locked -p factory-module-antigravity --test check_stop`
 to exercise failures, including reordered hooks and changed Stop records.
 
 The original [synthetic replay kit](https://plan.frithuz.dev/api/attachments/73351684-8c35-4cd9-9f14-a95dd822f21e/raw)

@@ -11,7 +11,7 @@ From a [configured checkout](../../docs/building.md) with dependencies already i
 run both the successful workflow and the missing and malformed output cases offline.
 
 ```sh
-cargo test --locked --offline -p factory-app --lib self_host::artifacts
+pnpm exec cargo nextest run --locked --offline -p factory-app --lib self_host::artifacts
 ```
 
 For the packaged check, use the Dev bundle for this checkout. Build once with

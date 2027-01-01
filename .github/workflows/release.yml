@@ -154,6 +154,14 @@ jobs:
           RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
         run: pnpm pipeline verifier --full --offline --no-cache --ignore-scripts
 
+      - name: Upload verifier JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-test-timings-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: error
+
       - name: Upload verifier and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -475,6 +483,14 @@ jobs:
           API_KEY_ID: ${{ vars.API_KEY_ID }}
           API_ISSUER_ID: ${{ vars.API_ISSUER_ID }}
         run: pnpm pipeline verifier --full --offline --no-cache --ignore-scripts
+
+      - name: Upload verifier JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-test-timings-macos-arm64-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: error
 
       - name: Generate Native Shell update manifest
         env:

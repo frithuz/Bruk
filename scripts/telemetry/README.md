@@ -11,9 +11,9 @@ with the Dev channel and the checkout's pinned dependencies installed.
 ```sh
 pnpm test:self-host --build --telemetry
 pnpm test:self-host --trace-links
-cargo test --locked -p factory-modules --no-default-features --lib telemetry::
-cargo test --locked -p factory-runner --test subagents a_recovered_workflow
-cargo test --locked -p factory-store --test telemetry_usage
+pnpm exec cargo nextest run --locked -p factory-modules --no-default-features --lib telemetry::
+pnpm exec cargo nextest run --locked -p factory-runner --test subagents a_recovered_workflow
+pnpm exec cargo nextest run --locked -p factory-store --test telemetry_usage
 ```
 
 The first command builds or replaces the local Dev output. The launcher

@@ -60,13 +60,12 @@ jobs:
         if: always() && env.RUSTC_WRAPPER != ''
         run: pnpm exec sccache --show-stats
 
-      - name: Upload Cargo build and nextest timings
+      - name: Upload Cargo timings and nextest JUnit reports
         if: ${{ !cancelled() }}
-        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-test-timings-${{ github.run_attempt }}
           path: |
             target/cargo-timings/cargo-timing.html
-            target/nextest/ci/junit.xml
-          if-no-files-found: warn
+            target/nextest/ci*/junit.xml
+          if-no-files-found: error

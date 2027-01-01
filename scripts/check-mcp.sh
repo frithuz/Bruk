@@ -15,17 +15,15 @@ if (($#)); then shift; fi
 cd "$(dirname "$0")/.."
 # Only factory-mcp has a test named help. Selecting it through the workspace keeps the features the
 # workspace's test build uses, so Cargo reuses that build.
-tests=(cargo test --frozen --workspace --test help -- --ignored --test-threads=1)
+export NEXTEST_TEST_THREADS=1
+tests=(--frozen --workspace --test help --run-ignored only)
 if (($#)); then
-  # libtest succeeds if a filter matches no tests. Check each name even when
-  # the rest of the selection is valid.
-  available="$("${tests[@]}" --list --format terse)"
   for name in "$@"; do
-    if [[ ! "$name" =~ ^[a-zA-Z0-9_:]+$ ]] || ! grep -Fxq -- "$name: test" <<< "$available"; then
-      echo "error: unknown help test $name" >&2
+    if [[ ! "$name" =~ ^[a-zA-Z0-9_:]+$ ]]; then
+      echo "error: invalid help test name $name" >&2
       exit 2
     fi
   done
-  exec "${tests[@]}" --exact "$@"
+  exec bash scripts/nextest.sh --expect-count "$#" "${tests[@]}" -- --exact "$@"
 fi
-exec "${tests[@]}" --skip fixture_
+exec bash scripts/nextest.sh "${tests[@]}" -- --skip fixture_

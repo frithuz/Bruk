@@ -23,8 +23,8 @@ been verified. Native delivery is best effort during the bounded drain.
 
 ## Verification
 
-Run `cargo test --locked -p factory-module-claude --lib` and
-`cargo test --locked -p factory-modules --lib telemetry::native`.
+Run `pnpm exec cargo nextest run --locked -p factory-module-claude --lib` and
+`pnpm exec cargo nextest run --locked -p factory-modules --lib telemetry::native`.
 The [BRUK-550 capture](https://plan.frithuz.dev/api/attachments/2a89c012-9f6c-452e-bb33-5383ee691a9f/raw)
 projection retains the parent edges, operation names and status fields
 from 108 spans in 33 cases. Of these, 99 reached the expected parent.
