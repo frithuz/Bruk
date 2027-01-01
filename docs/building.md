@@ -165,6 +165,11 @@ The default pipeline targets a macOS development checkout. CI also runs Linux ch
 selects a commit range and audits workflows with a GitHub token. Checks that need a
 packaged app, the Collector or a live service are opt-in.
 
+On pushes to `main`, `lint-checks` and `lint-linux` publish [pipeline runs](https://registry.frithuz.dev/-/pnpr/v0/pipeline)
+to the Frithuz registry using `PNPR_TOKEN` from the `CI Cache Write` environment. The summary
+and task events include failed checks. Pull requests skip reporting. A missing token on `main`
+or a failed upload produces a warning and leaves the pipeline exit status unchanged.
+
 `pnpm add rust@<version>` moves the Rust version, in `rust-toolchain.toml`. `pnpm outdated` lists
 the Rust release and the crates that have newer versions, and `pnpm update crate:<name>` updates a
 crate in `Cargo.lock`. Add a crate with `pnpm add crate:<name>` from inside the member crate's
