@@ -50,3 +50,38 @@ fn builtins_explain_each_operation_and_conditional_route() {
         }
     }
 }
+
+#[test]
+fn project_workflows_explain_the_limits_and_keep_the_authored_order() {
+    let catalog = factory_workflows::definitions::BrukCatalog::load_for_project(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    );
+    let charts = &catalog.charts;
+    for entry in [
+        charts.workflow("project/implement-feature").unwrap(),
+        charts.workflow("project/pr-mergeability").unwrap(),
+        charts.composite("project/mergeability").unwrap(),
+    ] {
+        let diagram = check_words(&entry.document, &charts.registry);
+        if entry.document.id() == "implement-feature" {
+            assert_eq!(
+                diagram.parts(),
+                [
+                    Some("Agree on what to build"),
+                    Some("Build it, tests first"),
+                    Some("Tidy it up"),
+                    Some("Check it’s ready to merge"),
+                    Some("Open the pull request"),
+                ]
+            );
+            let publish = &entry.document.machine()["states"]["publish"]["meta"]["bruk"];
+            // The original flow mapping has a comma. Both keys are executable metadata.
+            assert_eq!(publish["name"], "Commit");
+            assert!(
+                publish
+                    .get("push and verify the open pull request")
+                    .is_some()
+            );
+        }
+    }
+}

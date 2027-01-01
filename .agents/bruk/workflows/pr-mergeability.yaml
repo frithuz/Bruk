@@ -67,7 +67,13 @@ context:
 initial: pin
 states:
   pin:
-    meta: {bruk: {name: Capture the starting PR metadata}}
+    meta:
+      bruk:
+        name: Capture the starting PR metadata
+        story:
+          doing: "recording the pull request details"
+          done: "recorded the pull request details"
+          next: "record the pull request details"
     invoke:
       id: snapshot
       src: bruk.shell
@@ -103,17 +109,25 @@ states:
           outputs:
             snapshot: {path: snapshot.json, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.snapshot)"}}
+        - description: "The pull request details are recorded"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.snapshot)"}}
           meta:
             bruk:
               emit:
                 review.snapshot_captured:
                   snapshot: "{{ steps.snapshot.artifacts.snapshot }}"
           target: prepare
-        - target: unpinned
+        - description: "The details could not be recorded"
+          target: unpinned
       onError: {target: unpinned}
   prepare:
-    meta: {bruk: {name: Prepare the PR revision and merge-base diff}}
+    meta:
+      bruk:
+        name: Prepare the PR revision and merge-base diff
+        story:
+          doing: "preparing the revision and its changes for review"
+          done: "prepared the revision and its changes for review"
+          next: "prepare the revision and its changes for review"
     entry: {type: bruk.increment, params: {field: review_attempt}}
     invoke:
       id: prepare
@@ -174,11 +188,19 @@ states:
             revision: {path: revision.json, media_type: application/json}
             diff: {path: diff.txt, media_type: text/plain}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.revision) && exists(event.output.artifacts.diff)"}}
+        - description: "The revision and its changes are ready"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.revision) && exists(event.output.artifacts.diff)"}}
           target: reviews
-        - target: unpinned
+        - description: "The revision could not be prepared"
+          target: unpinned
       onError: {target: unpinned}
   unpinned:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that the revision could not be recorded"
+          done: "reported that the revision could not be recorded"
+          next: "report that the revision could not be recorded"
     invoke:
       id: no_snapshot
       src: bruk.fail
@@ -188,7 +210,13 @@ states:
           is open, GitHub is reachable, origin and both tips match, the checkout
           is clean and the Codex configuration is trusted.
   reviews:
-    meta: {bruk: {name: Assess the pinned PR revision}}
+    meta:
+      bruk:
+        name: Assess the pinned PR revision
+        story:
+          doing: "reviewing whether the pull request is ready to merge"
+          done: "reviewed whether the pull request is ready to merge"
+          next: "review whether the pull request is ready to merge"
     invoke:
       id: advice
       src: composite/mergeability
@@ -201,7 +229,13 @@ states:
             diff: {from: steps.prepare.artifacts.diff, media_type: text/plain}
       onDone: {target: publish}
   publish:
-    meta: {bruk: {name: Check the PR head and submit the GitHub comment review}}
+    meta:
+      bruk:
+        name: Check the PR head and submit the GitHub comment review
+        story:
+          doing: "checking the revision before posting the review"
+          done: "checked the revision before posting the review"
+          next: "check the revision before posting the review"
     invoke:
       id: publish
       src: bruk.shell
@@ -242,7 +276,8 @@ states:
             | ($url + "#pullrequestreview-") as $prefix
             | .html_url | select(startswith($prefix) and (ltrimstr($prefix) | test("^[1-9][0-9]*\\z")))' || exit 1
       onDone:
-        - guard:
+        - description: "The posted review is confirmed"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -252,19 +287,30 @@ states:
             - {type: bruk.assign, params: {field: review_url, value: "{{ trim(event.output.stdout) }}"}}
             - {type: bruk.assign, params: {field: review_status, value: submitted}}
           target: done
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 75 && len(trim(event.output.stdout ?? '')) == 40"}}
+        - description: "The pull request has a different revision"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 75 && len(trim(event.output.stdout ?? '')) == 40"}}
           actions: [{type: bruk.assign, params: {field: previous_head, value: "{{ trim(event.output.stdout) }}"}}]
           target: head_changed
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 74"}}
+        - description: "The latest revision is unavailable"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 74"}}
           target: head_unavailable
-        - target: publication_failed
+        - description: "The review could not be confirmed"
+          target: publication_failed
       onError: {target: publication_failed}
   head_changed:
     always:
-      - guard: {type: bruk.attempts_left, params: {field: review_attempt, limit: 3}}
+      - description: "A new review fits within the three attempts"
+        guard: {type: bruk.attempts_left, params: {field: review_attempt, limit: 3}}
         target: prepare
-      - target: unstable
+      - description: "All three attempts have been used"
+        target: unstable
   unstable:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that the revision kept changing"
+          done: "reported that the revision kept changing"
+          next: "report that the revision kept changing"
     invoke:
       id: unstable_head
       src: bruk.fail
@@ -273,6 +319,12 @@ states:
           The PR source commit changed during all three review attempts.
           No GitHub review submitted. Rerun when the PR branch is stable.
   head_unavailable:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that the latest revision could not be verified"
+          done: "reported that the latest revision could not be verified"
+          next: "report that the latest revision could not be verified"
     invoke:
       id: unverified_head
       src: bruk.fail
@@ -281,6 +333,12 @@ states:
           Could not verify the PR source commit. No GitHub review submitted.
           Check GitHub access before retrying.
   publication_failed:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that the review could not be confirmed"
+          done: "reported that the review could not be confirmed"
+          next: "report that the review could not be confirmed"
     invoke:
       id: unconfirmed_review
       src: bruk.fail

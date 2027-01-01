@@ -22,7 +22,14 @@ context:
 initial: prepare
 states:
   prepare:
-    meta: {bruk: {name: Install dependencies in the run worktree}}
+    meta:
+      bruk:
+        name: Install dependencies in the run worktree
+        part: "Agree on what to build"
+        story:
+          doing: "installing the project dependencies"
+          done: "installed the project dependencies"
+          next: "install the project dependencies"
     invoke:
       id: prepare
       src: bruk.shell
@@ -44,11 +51,20 @@ states:
           esac
           exec pnpm install --frozen-lockfile --ignore-scripts
       onDone:
-        - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
+        - description: "Setup succeeds"
+          guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
           target: challenge
-        - target: prepare_failed
+        - description: "Setup fails"
+          target: prepare_failed
       onError: {target: prepare_failed}
   prepare_failed:
+    meta:
+      bruk:
+        part: "Agree on what to build"
+        story:
+          doing: "reporting that setup failed"
+          done: "reported that setup failed"
+          next: "report that setup failed"
     invoke:
       id: prepare_failed
       src: bruk.fail
@@ -58,7 +74,14 @@ states:
           then retry pnpm install --frozen-lockfile --ignore-scripts.
           {{ event.error.message ?? event.output.output ?? event.output.stderr ?? event.output.stdout ?? '' }}
   challenge:
-    meta: {bruk: {name: Challenge the issue}}
+    meta:
+      bruk:
+        name: Challenge the issue
+        part: "Agree on what to build"
+        story:
+          doing: "checking whether the issue is ready to build"
+          done: "checked whether the issue is ready to build"
+          next: "check whether the issue is ready to build"
     invoke:
       id: challenge
       src: bruk.agent
@@ -88,7 +111,8 @@ states:
           NEEDS_REVIEW means the issue could not be verified or the intent
           or current behavior remains uncertain.
       onDone:
-        - guard:
+        - description: "The issue needs clarification and has questions and answers"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -96,24 +120,36 @@ states:
                 contains(event.output.output, '\nQ. ') &&
                 contains(event.output.output, '\nA. ')
           target: check_limit
-        - guard:
+        - description: "The issue is ready to build"
+          guard:
             type: bruk.when
             params:
               expr: ends_with(trim(event.output.output ?? ''), '\nREADY')
           target: red
-        - guard:
+        - description: "The issue needs no change"
+          guard:
             type: bruk.when
             params:
               expr: ends_with(trim(event.output.output ?? ''), '\nNO_CHANGE')
           target: record_no_change
-        - target: needs_review
+        - description: "The result needs human review"
+          target: needs_review
   check_limit:
     always:
-      - guard: {type: bruk.attempts_left, params: {field: refinements, limit: 3}}
+      - description: "Fewer than three refinements have been tried"
+        guard: {type: bruk.attempts_left, params: {field: refinements, limit: 3}}
         target: refine
-      - target: exhausted
+      - description: "All three refinements have been used"
+        target: exhausted
   refine:
-    meta: {bruk: {name: Refine the issue}}
+    meta:
+      bruk:
+        name: Refine the issue
+        part: "Agree on what to build"
+        story:
+          doing: "clarifying the issue using the answers"
+          done: "clarified the issue using the answers"
+          next: "clarify the issue using the answers"
     entry: {type: bruk.increment, params: {field: refinements}}
     invoke:
       id: refine
@@ -129,14 +165,23 @@ states:
           Challenge report
           {{ steps.challenge.output }}
       onDone:
-        - guard:
+        - description: "The revised issue is ready to check again"
+          guard:
             type: bruk.when
             params:
               expr: ends_with(trim(event.output.output ?? ''), '\nREADY')
           target: challenge
-        - target: needs_review
+        - description: "A person needs to review the issue"
+          target: needs_review
   record_no_change:
-    meta: {bruk: {name: Explain and cancel the issue}}
+    meta:
+      bruk:
+        name: Explain and cancel the issue
+        part: "Agree on what to build"
+        story:
+          doing: "explaining why the issue needs no change"
+          done: "explained why the issue needs no change"
+          next: "explain why the issue needs no change"
     invoke:
       id: record_no_change
       src: bruk.agent
@@ -152,13 +197,22 @@ states:
           Challenge report
           {{ steps.challenge.output }}
       onDone:
-        - guard:
+        - description: "Cancellation of this issue is confirmed"
+          guard:
             type: bruk.when
             params:
               expr: ends_with(trim(event.output.output ?? ''), '\nCANCELED ' + inputs.issue.key)
           target: no_change
-        - target: cancellation_failed
+        - description: "The cancellation is unconfirmed"
+          target: cancellation_failed
   cancellation_failed:
+    meta:
+      bruk:
+        part: "Agree on what to build"
+        story:
+          doing: "reporting that cancellation could not be confirmed"
+          done: "reported that cancellation could not be confirmed"
+          next: "report that cancellation could not be confirmed"
     invoke:
       id: cancellation_failed
       src: bruk.fail
@@ -168,6 +222,13 @@ states:
           {{ inputs.issue.key }}. Check the issue activity before retrying.
           {{ steps.record_no_change.output ?? '' }}
   exhausted:
+    meta:
+      bruk:
+        part: "Agree on what to build"
+        story:
+          doing: "reporting that the issue still needs clarification"
+          done: "reported that the issue still needs clarification"
+          next: "report that the issue still needs clarification"
     invoke:
       id: refinement_limit
       src: bruk.fail
@@ -176,7 +237,14 @@ states:
           The challenger requested another update to {{ inputs.issue.key }}
           after {{ context.refinements }} refinements. Review the latest assessment.
   red:
-    meta: {bruk: {name: Write failing tests}}
+    meta:
+      bruk:
+        name: Write failing tests
+        part: "Build it, tests first"
+        story:
+          doing: "writing tests that show what is missing"
+          done: "wrote tests that show what is missing"
+          next: "write tests that show what is missing"
     invoke:
       id: red
       src: bruk.agent
@@ -196,7 +264,8 @@ states:
           Challenge report
           {{ steps.challenge.output }}
       onDone:
-        - guard:
+        - description: "The focused tests fail as expected"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -204,8 +273,16 @@ states:
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED FAIL\r\nRED')
           actions: [{type: bruk.assign, params: {field: test_report, value: "{{ event.output.output }}"}}]
           target: green
-        - target: red_failed
+        - description: "The expected failure is unconfirmed"
+          target: red_failed
   red_failed:
+    meta:
+      bruk:
+        part: "Build it, tests first"
+        story:
+          doing: "reporting that the expected test failure was missing"
+          done: "reported that the expected test failure was missing"
+          next: "report that the expected test failure was missing"
     invoke:
       id: red_failed
       src: bruk.fail
@@ -214,7 +291,14 @@ states:
           Could not demonstrate the missing behavior in {{ inputs.issue.key }}
           with failing tests. {{ steps.red.output ?? '' }}
   green:
-    meta: {bruk: {name: Implement the feature and verify focused tests}}
+    meta:
+      bruk:
+        name: Implement the feature and verify focused tests
+        part: "Build it, tests first"
+        story:
+          doing: "building the feature against the new tests"
+          done: "built the feature against the new tests"
+          next: "build the feature against the new tests"
     invoke:
       id: green
       src: bruk.agent
@@ -243,25 +327,37 @@ states:
 
           {{ context.repair }}
       onDone:
-        - guard:
+        - description: "The focused tests pass"
+          guard:
             type: bruk.when
             params:
               expr: >-
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\nGREEN') ||
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\r\nGREEN')
           target: test_green
-        - guard:
+        - description: "A possible mistake in the tests is reported"
+          guard:
             type: bruk.when
             params:
               expr: ends_with(trim(event.output.output ?? ''), '\nTEST_DEFECT')
           target: check_test_limit
-        - target: green_failed
+        - description: "The implementation is unverified"
+          target: green_failed
   check_test_limit:
     always:
-      - guard: {type: bruk.attempts_left, params: {field: test_corrections, limit: 2}}
+      - description: "Fewer than two test corrections have been tried"
+        guard: {type: bruk.attempts_left, params: {field: test_corrections, limit: 2}}
         target: correct_tests
-      - target: test_correction_limit
+      - description: "Both test corrections have been used"
+        target: test_correction_limit
   test_correction_limit:
+    meta:
+      bruk:
+        part: "Build it, tests first"
+        story:
+          doing: "reporting that both test corrections have been used"
+          done: "reported that both test corrections have been used"
+          next: "report that both test corrections have been used"
     invoke:
       id: test_correction_limit
       src: bruk.fail
@@ -270,7 +366,14 @@ states:
           Green reported another test defect for {{ inputs.issue.key }} after {{ context.test_corrections }} corrections.
           {{ steps.green.output }}
   correct_tests:
-    meta: {bruk: {name: Check and correct the tests Green flagged}}
+    meta:
+      bruk:
+        name: Check and correct the tests Green flagged
+        part: "Build it, tests first"
+        story:
+          doing: "checking the tests for a reported mistake"
+          done: "checked the tests for a reported mistake"
+          next: "check the tests for a reported mistake"
     entry: {type: bruk.increment, params: {field: test_corrections}}
     invoke:
       id: correct_tests
@@ -306,7 +409,8 @@ states:
           Green's evidence
           {{ steps.green.output }}
       onDone:
-        - guard:
+        - description: "The test correction is confirmed"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -316,8 +420,16 @@ states:
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED FAIL\r\nCORRECTED')
           actions: [{type: bruk.assign, params: {field: test_report, value: "{{ event.output.output }}"}}]
           target: green
-        - target: correction_failed
+        - description: "The correction is unconfirmed"
+          target: correction_failed
   correction_failed:
+    meta:
+      bruk:
+        part: "Build it, tests first"
+        story:
+          doing: "reporting that the test correction was not verified"
+          done: "reported that the test correction was not verified"
+          next: "report that the test correction was not verified"
     invoke:
       id: correction_failed
       src: bruk.fail
@@ -326,6 +438,13 @@ states:
           Red could not verify a test correction for {{ inputs.issue.key }}.
           {{ steps.correct_tests.output ?? '' }}
   green_failed:
+    meta:
+      bruk:
+        part: "Build it, tests first"
+        story:
+          doing: "reporting that the feature did not pass its checks"
+          done: "reported that the feature did not pass its checks"
+          next: "report that the feature did not pass its checks"
     invoke:
       id: green_failed
       src: bruk.fail
@@ -337,7 +456,14 @@ states:
   # Keep the repair request until the phase passes. All other failures stop.
   # Keep builds bounded and let .config/nextest.toml size each test run.
   test_green:
-    meta: {bruk: {name: Lint and test the workspace after implementation}}
+    meta:
+      bruk:
+        name: Lint and test the workspace after implementation
+        part: "Build it, tests first"
+        story:
+          doing: "checking the whole project after implementation"
+          done: "checked the whole project after implementation"
+          next: "check the whole project after implementation"
     invoke:
       id: test_green
       src: bruk.shell
@@ -345,10 +471,12 @@ states:
         env: {CARGO_BUILD_JOBS: "3"}
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
-        - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
+        - description: "The project checks pass"
+          guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
           actions: [{type: bruk.assign, params: {field: repair, value: ""}}]
           target: refactor
-        - guard:
+        - description: "A check exits with 100 or 101 and no repair is in progress, allowing one repair"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -367,10 +495,18 @@ states:
                   Workspace verification exited {{ event.output.exit_code }}
                   {{ event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
           target: green
-        - target: suite_failed
+        - description: "The checks fail without another repair"
+          target: suite_failed
       onError: {target: suite_failed}
   refactor:
-    meta: {bruk: {name: Simplify and optimize the implementation}}
+    meta:
+      bruk:
+        name: Simplify and optimize the implementation
+        part: "Tidy it up"
+        story:
+          doing: "simplifying the working code"
+          done: "simplified the working code"
+          next: "simplify the working code"
     invoke:
       id: refactor
       src: bruk.agent
@@ -403,7 +539,8 @@ states:
 
           {{ context.repair }}
       onDone:
-        - guard:
+        - description: "The cleanup passes its focused tests or no change is needed on the first pass"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -413,8 +550,16 @@ states:
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\nREFACTORED') ||
                 ends_with(trim(event.output.output ?? ''), '\nFOCUSED PASS\r\nREFACTORED')
           target: test_refactor
-        - target: refactor_failed
+        - description: "The cleanup is unverified"
+          target: refactor_failed
   refactor_failed:
+    meta:
+      bruk:
+        part: "Tidy it up"
+        story:
+          doing: "reporting that the cleanup could not be verified"
+          done: "reported that the cleanup could not be verified"
+          next: "report that the cleanup could not be verified"
     invoke:
       id: refactor_failed
       src: bruk.fail
@@ -423,7 +568,14 @@ states:
           Could not verify the refactor for {{ inputs.issue.key }}.
           {{ steps.refactor.output ?? '' }}
   test_refactor:
-    meta: {bruk: {name: Lint and test the workspace after refactoring}}
+    meta:
+      bruk:
+        name: Lint and test the workspace after refactoring
+        part: "Tidy it up"
+        story:
+          doing: "checking the whole project after cleanup"
+          done: "checked the whole project after cleanup"
+          next: "check the whole project after cleanup"
     invoke:
       id: test_refactor
       src: bruk.shell
@@ -431,9 +583,11 @@ states:
         env: {CARGO_BUILD_JOBS: "3"}
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
-        - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
+        - description: "The project checks pass"
+          guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
           target: snapshot
-        - guard:
+        - description: "A check exits with 100 or 101 and no repair is in progress, allowing one repair"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -451,9 +605,17 @@ states:
                   Workspace verification exited {{ event.output.exit_code }}
                   {{ event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
           target: refactor
-        - target: suite_failed
+        - description: "The checks fail without another repair"
+          target: suite_failed
       onError: {target: suite_failed}
   suite_failed:
+    meta:
+      bruk:
+        part: "Tidy it up"
+        story:
+          doing: "reporting the failed project checks"
+          done: "reported the failed project checks"
+          next: "report the failed project checks"
     invoke:
       id: suite_failed
       src: bruk.fail
@@ -463,7 +625,14 @@ states:
           {{ event.error.message ?? event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
   # Pin every tested tree, including the final fix when no reviews remain.
   snapshot:
-    meta: {bruk: {name: Capture the tested worktree without staging it}}
+    meta:
+      bruk:
+        name: Capture the tested worktree without staging it
+        part: "Check it’s ready to merge"
+        story:
+          doing: "capturing the tested changes for review"
+          done: "captured the tested changes for review"
+          next: "capture the tested changes for review"
     invoke:
       id: snapshot
       src: bruk.shell
@@ -479,7 +648,8 @@ states:
             revision: {path: revision.json, media_type: application/json}
             diff: {path: diff.txt, media_type: text/plain}
       onDone:
-        - guard:
+        - description: "The revision and its changes are recorded"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -487,15 +657,25 @@ states:
                 exists(event.output.artifacts.revision) && exists(event.output.artifacts.diff) &&
                 len(trim(event.output.stdout ?? '')) > 0
           target: review_limit
-        - target: review_failed
+        - description: "The snapshot could not be verified"
+          target: review_failed
       onError: {target: review_failed}
   review_limit:
     always:
-      - guard: {type: bruk.attempts_left, params: {field: review_round, limit: 3}}
+      - description: "Fewer than three review rounds have run"
+        guard: {type: bruk.attempts_left, params: {field: review_round, limit: 3}}
         target: mergeability
-      - target: pull_request
+      - description: "All three rounds have run, so the pull request is next"
+        target: pull_request
   mergeability:
-    meta: {bruk: {name: Review mergeability before publication}}
+    meta:
+      bruk:
+        name: Review mergeability before publication
+        part: "Check it’s ready to merge"
+        story:
+          doing: "reviewing whether the change is ready to merge"
+          done: "reviewed whether the change is ready to merge"
+          next: "review whether the change is ready to merge"
     entry: {type: bruk.increment, params: {field: review_round}}
     invoke:
       id: mergeability
@@ -509,7 +689,8 @@ states:
             diff: {from: steps.snapshot.artifacts.diff, media_type: text/plain}
       onDone:
         # The composite validates the report heading against the aggregate and all four reviews.
-        - guard: {type: bruk.when, params: {expr: "starts_with(event.output.report ?? '', '**Merge — READY**')"}}
+        - description: "The review says the change is ready"
+          guard: {type: bruk.when, params: {expr: "starts_with(event.output.report ?? '', '**Merge — READY**')"}}
           actions:
             - type: bruk.assign
               params:
@@ -519,17 +700,26 @@ states:
                   Round {{ context.review_round }}
                   {{ event.output.report }}
           target: pull_request
-        - guard:
+        - description: "The review says HOLD or BLOCK, so the findings go to repair"
+          guard:
             type: bruk.when
             params:
               expr: >-
                 starts_with(event.output.report ?? '', '**Merge — HOLD**') ||
                 starts_with(event.output.report ?? '', '**Merge — BLOCK**')
           target: fix_mergeability
-        - target: review_failed
+        - description: "The verdict could not be verified"
+          target: review_failed
       onError: {target: review_failed}
   fix_mergeability:
-    meta: {bruk: {name: Compare findings with prior attempts and fix what remains}}
+    meta:
+      bruk:
+        name: Compare findings with prior attempts and fix what remains
+        part: "Check it’s ready to merge"
+        story:
+          doing: "checking which review findings can be fixed safely"
+          done: "checked which review findings can be fixed safely"
+          next: "check which review findings can be fixed safely"
     invoke:
       id: fix_mergeability
       src: bruk.agent
@@ -560,7 +750,8 @@ states:
           Earlier rounds of this run
           {{ context.review_history }}
       onDone:
-        - guard:
+        - description: "A fix passed its checks or no safe fix was found"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -578,18 +769,28 @@ states:
                   Fixer's assessment
                   {{ event.output.final_message }}
           target: check_fixes
-        - target: review_failed
+        - description: "The repair result is unverified"
+          target: review_failed
       onError: {target: review_failed}
   check_fixes:
     always:
-      - guard:
+      - description: "No safe fix was found, so the pull request is next"
+        guard:
           type: bruk.when
           params:
             expr: ends_with(trim(steps.fix_mergeability.final_message), '\nNO_SAFE_FIX')
         target: pull_request
-      - target: test_fixes
+      - description: "The fix needs the full project checks"
+        target: test_fixes
   test_fixes:
-    meta: {bruk: {name: Lint and test the workspace after mergeability fixes}}
+    meta:
+      bruk:
+        name: Lint and test the workspace after mergeability fixes
+        part: "Check it’s ready to merge"
+        story:
+          doing: "checking the whole project after the review fixes"
+          done: "checked the whole project after the review fixes"
+          next: "check the whole project after the review fixes"
     invoke:
       id: test_fixes
       src: bruk.shell
@@ -597,11 +798,20 @@ states:
         env: {CARGO_BUILD_JOBS: "3"}
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
-        - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
+        - description: "The checks pass and the changes need a new snapshot"
+          guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
           target: snapshot
-        - target: suite_failed
+        - description: "The checks fail and the run ends"
+          target: suite_failed
       onError: {target: suite_failed}
   review_failed:
+    meta:
+      bruk:
+        part: "Check it’s ready to merge"
+        story:
+          doing: "reporting why the review could not be verified"
+          done: "reported why the review could not be verified"
+          next: "report why the review could not be verified"
     invoke:
       id: review_failed
       src: bruk.fail
@@ -610,7 +820,14 @@ states:
           Could not complete pre-push review for {{ inputs.issue.key }}.
           {{ event.error.message ?? event.output.final_message ?? event.output.stderr ?? '' }}
   pull_request:
-    meta: {bruk: {name: Prepare the pull request for the sealed changes}}
+    meta:
+      bruk:
+        name: Prepare the pull request for the sealed changes
+        part: "Open the pull request"
+        story:
+          doing: "preparing the pull request for the recorded changes"
+          done: "prepared the pull request for the recorded changes"
+          next: "prepare the pull request for the recorded changes"
     invoke:
       id: pull_request
       src: bruk.agent
@@ -650,7 +867,8 @@ states:
           whitespace and workspace tests after implementation (exit {{ steps.test_green.exit_code }})
           and after refactoring (exit {{ steps.test_refactor.exit_code }}).
       onDone:
-        - guard:
+        - description: "The pull request is ready for a version check"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -658,8 +876,16 @@ states:
                  starts_with(trim(event.output.final_message ?? ''), 'OPEN_PR\r\n')) &&
                 ends_with(trim(event.output.final_message), '\nFixes: ' + inputs.issue.key)
           target: check_bump
-        - target: request_failed
+        - description: "The pull request details are incomplete"
+          target: request_failed
   request_failed:
+    meta:
+      bruk:
+        part: "Open the pull request"
+        story:
+          doing: "reporting why the pull request could not be prepared"
+          done: "reported why the pull request could not be prepared"
+          next: "report why the pull request could not be prepared"
     invoke:
       id: request_failed
       src: bruk.fail
@@ -667,15 +893,24 @@ states:
         message: "Could not prepare a pull request for {{ inputs.issue.key }}. {{ steps.pull_request.final_message ?? '' }}"
   check_bump:
     always:
-      - guard:
+      - description: "A breaking change needs your approval"
+        guard:
           type: bruk.when
           params:
             expr: >-
               contains(steps.pull_request.final_message, '\nVersion-Bump: Major')
         target: approve_major
-      - target: publish
+      - description: "The change does not require a major version increase"
+        target: publish
   approve_major:
-    meta: {bruk: {name: Approve the breaking change}}
+    meta:
+      bruk:
+        name: Approve the breaking change
+        part: "Open the pull request"
+        story:
+          doing: "waiting for your decision on the breaking change"
+          done: "waited for your decision on the breaking change"
+          next: "wait for your decision on the breaking change"
     invoke:
       id: approve_major
       src: bruk.gate
@@ -686,17 +921,28 @@ states:
 
           {{ steps.pull_request.final_message }}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You approve publication of the breaking change"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           actions: [{type: bruk.assign, params: {field: major_approval, value: approve}}]
           target: publish
-        - target: major_declined
+        - description: "You decline and the run ends without publication"
+          target: major_declined
   major_declined:
+    meta:
+      bruk:
+        part: "Open the pull request"
+        story:
+          doing: "reporting that you declined the breaking change"
+          done: "reported that you declined the breaking change"
+          next: "report that you declined the breaking change"
     invoke:
       id: major_declined
       src: bruk.fail
       input: {message: "Major version bump declined. {{ steps.approve_major.note ?? '' }}"}
   publish:
-    meta: {bruk: {name: Commit, push and verify the open pull request}}
+    meta: {bruk: {name: Commit, push and verify the open pull request,
+      part: "Open the pull request",
+      story: {doing: "publishing the changes in a pull request", done: "published the changes in a pull request", next: "publish the changes in a pull request"}}}
     invoke:
       id: publish
       src: bruk.shell
@@ -709,7 +955,8 @@ states:
             revision: {from: steps.snapshot.artifacts.revision, path: revision.json, media_type: application/json}
         command: bash .agents/bruk/scripts/open-pull-request.sh
       onDone:
-        - guard:
+        - description: "The open pull request is verified"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -717,8 +964,16 @@ states:
                 starts_with(trim(event.output.stdout ?? ''), 'https://github.com/frithuz/Bruk/pull/')
           actions: [{type: bruk.assign, params: {field: pr_url, value: "{{ trim(event.output.stdout) }}"}}]
           target: pr_opened
-        - target: publish_failed
+        - description: "Publication could not be confirmed"
+          target: publish_failed
   publish_failed:
+    meta:
+      bruk:
+        part: "Open the pull request"
+        story:
+          doing: "reporting that the open pull request could not be verified"
+          done: "reported that the open pull request could not be verified"
+          next: "report that the open pull request could not be verified"
     invoke:
       id: publish_failed
       src: bruk.fail

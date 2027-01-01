@@ -28,6 +28,12 @@ states:
         initial: review
         states:
           review:
+            meta:
+              bruk:
+                story:
+                  doing: "checking whether the change meets its requirements"
+                  done: "checked whether the change meets its requirements"
+                  next: "check whether the change meets its requirements"
             invoke:
               id: correctness
               src: bruk.agent
@@ -54,6 +60,12 @@ states:
         initial: review
         states:
           review:
+            meta:
+              bruk:
+                story:
+                  doing: "checking how the change fits the rest of the project"
+                  done: "checked how the change fits the rest of the project"
+                  next: "check how the change fits the rest of the project"
             invoke:
               id: integration
               src: bruk.agent
@@ -80,6 +92,12 @@ states:
         initial: review
         states:
           review:
+            meta:
+              bruk:
+                story:
+                  doing: "checking security and how data is handled"
+                  done: "checked security and how data is handled"
+                  next: "check security and how data is handled"
             invoke:
               id: security_data
               src: bruk.agent
@@ -106,6 +124,12 @@ states:
         initial: review
         states:
           review:
+            meta:
+              bruk:
+                story:
+                  doing: "checking how the change will work in production"
+                  done: "checked how the change will work in production"
+                  next: "check how the change will work in production"
             invoke:
               id: operations
               src: bruk.agent
@@ -132,7 +156,13 @@ states:
       actions: [{type: bruk.join, params: {field: reviews, policy: all}}]
       target: collect
   collect:
-    meta: {bruk: {name: Combine the four independent reviews}}
+    meta:
+      bruk:
+        name: Combine the four independent reviews
+        story:
+          doing: "combining the results from the four reviews"
+          done: "combined the results from the four reviews"
+          next: "combine the results from the four reviews"
     invoke:
       id: collect
       src: bruk.shell
@@ -158,12 +188,20 @@ states:
           outputs:
             reviews: {path: reviews.json, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.reviews)"}}
+        - description: "The review results are available"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.reviews)"}}
           target: assess
-        - target: unavailable
+        - description: "The review results could not be collected"
+          target: unavailable
       onError: {target: unavailable}
   assess:
-    meta: {bruk: {name: Decide whether the revision is ready to merge}}
+    meta:
+      bruk:
+        name: Decide whether the revision is ready to merge
+        story:
+          doing: "assessing whether the revision is ready to merge"
+          done: "assessed whether the revision is ready to merge"
+          next: "assess whether the revision is ready to merge"
     invoke:
       id: assess
       src: bruk.agent
@@ -197,7 +235,13 @@ states:
       onDone: {target: report}
       onError: {target: unavailable}
   report:
-    meta: {bruk: {name: Return the Markdown report and original JSON reviews}}
+    meta:
+      bruk:
+        name: Return the Markdown report and original JSON reviews
+        story:
+          doing: "verifying the report against the original reviews"
+          done: "verified the report against the original reviews"
+          next: "verify the report against the original reviews"
     invoke:
       id: advice
       src: bruk.shell
@@ -289,7 +333,8 @@ states:
             results: {path: results.json, media_type: application/json}
             review: {path: review.md, media_type: text/markdown}
       onDone:
-        - guard:
+        - description: "The report and supporting records pass validation"
+          guard:
             type: bruk.when
             params:
               expr: >-
@@ -297,16 +342,25 @@ states:
                 exists(event.output.artifacts.report) && exists(event.output.artifacts.review) &&
                 len(trim(event.output.stdout ?? '')) > 0
           target: done
-        - target: retry
+        - description: "The assessment needs another check"
+          target: retry
       onError: {target: retry}
   retry:
     # Give the assessor one chance to correct an invalid report using the same inputs.
     always:
-      - guard: {type: bruk.attempts_left, params: {field: report_retries, limit: 1}}
+      - description: "The report has not been retried in this round, so one retry is allowed"
+        guard: {type: bruk.attempts_left, params: {field: report_retries, limit: 1}}
         actions: [{type: bruk.increment, params: {field: report_retries}}]
         target: assess
-      - target: unavailable
+      - description: "The single retry for this round has already been used"
+        target: unavailable
   unavailable:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that a verified assessment is unavailable"
+          done: "reported that a verified assessment is unavailable"
+          next: "report that a verified assessment is unavailable"
     invoke:
       id: no_report
       src: bruk.fail
