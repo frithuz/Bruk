@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 mod header;
 mod inspector;
+mod latest;
 mod review;
 
 #[derive(Clone, Copy)]

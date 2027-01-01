@@ -251,4 +251,5 @@ pub(super) fn heading(page: Page) -> impl IntoElement {
                     )
             },
         ))
+        .child(latest::line(page))
 }

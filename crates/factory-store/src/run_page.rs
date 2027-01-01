@@ -42,6 +42,7 @@ pub enum Selection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activity {
     All,
+    Running,
     Entry(EntryKey),
     Step(StepKey),
     Visit(VisitId),

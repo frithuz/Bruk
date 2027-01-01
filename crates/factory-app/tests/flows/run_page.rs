@@ -399,3 +399,113 @@ fn future_stop_uses_frozen_words_and_keeps_raw_conditions_closed() {
     app.wait_for("id:wf-inspector-panel >> text:onDone · event.result == 0 → Report")
         .unwrap();
 }
+
+fn recorded_tool(name: &str, running: bool) -> factory_workflows::StepTranscriptEntry {
+    use factory_workflows::transcript::{EntryId, EntryRecord};
+    let mut call = tool(name);
+    let mut meta = EntryRecord::new(EntryId::new_v4());
+    meta.started_ms = Some(factory_types::current_unix_millis() - 12000);
+    meta.recorded_ms = meta.started_ms.unwrap();
+    if let factory_workflows::StepTranscriptEntry::ToolCall {
+        status_tone,
+        status_text,
+        ..
+    } = &mut call
+    {
+        if running {
+            *status_tone = factory_workflows::ToolStatusTone::Running;
+            *status_text = "Running".into();
+        } else {
+            meta.exit_code = Some(2);
+        }
+    }
+    *call.metadata() = Some(Box::new(meta));
+    call
+}
+
+fn call_name(app: &App) -> String {
+    app.screen()
+        .accessibility(Some("id:rp-current-call"))
+        .unwrap()
+        .unwrap()
+        .name
+}
+
+#[test]
+fn latest_call_has_the_real_result_and_a_complete_name_in_each_view() {
+    let mut run = fixture(1);
+    let target = format!("npx {} --noEmit", "a".repeat(320));
+    run.steps[0].transcript.push(recorded_tool(&target, false));
+    let dir = setup(run);
+    let mut app = start(&dir);
+    for k in ["mod+1", "mod+2", "mod+3"] {
+        app.press_key(k).unwrap();
+        assert_eq!(call_name(&app), format!("Last tool call, {target}, exit 2"));
+        let layout = Layout::of(app.screen());
+        layout.assert_truncated("id:rp-call-command", nsh_core::EllipsizeMode::Middle);
+        layout.assert_within_sides("id:rp-current-call", "id:rp-heading");
+    }
+    app.tab_to("id:rp-current-call");
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-back >> text:Back to Timeline").unwrap();
+}
+
+#[test]
+fn child_calls_count_once_and_elapsed_does_not_change_the_accessible_name() {
+    use factory_workflows::{StepTranscriptEntry as Entry, workflow_run::StepSubagentRun};
+    for overlap in [false, true] {
+        let mut run = fixture(1);
+        run.execution_state = RunExecutionState::Running;
+        let child = recorded_tool("cargo check", true);
+        run.steps[0].status = RunStepStatus::Running;
+        run.steps[0].transcript = vec![
+            recorded_tool("build", overlap),
+            Entry::Subagent {
+                record: None,
+                run: StepSubagentRun {
+                    entries: vec![child.clone(), child],
+                    ..Default::default()
+                },
+            },
+        ];
+        let dir = setup(run);
+        let mut app = start(&dir);
+        if overlap {
+            assert_eq!(call_name(&app), "2 tool calls running");
+        } else {
+            assert_eq!(call_name(&app), "Running now, cargo check");
+            app.wait_for("id:rp-elapsed").unwrap();
+        }
+        app.press("id:rp-current-call").unwrap();
+        app.wait_for("id:rp-back").unwrap();
+    }
+}
+
+#[test]
+fn silence_before_work_agent_silence_and_a_storage_hold_are_distinct() {
+    use factory_workflows::{
+        output::{Failure, StoragePause},
+        transcript::EntryId,
+    };
+    let mut run = fixture(1);
+    let dir = setup(run.clone());
+    let app = start(&dir);
+    assert!(!app.screen().matches("id:rp-current-call").unwrap());
+    drop(app);
+    run.execution_state = RunExecutionState::Running;
+    run.steps[0].status = RunStepStatus::Running;
+    run.steps[0].step_kind = "agent_task".into();
+    run.steps[0].agent.agent_name = "Codex".into();
+    let dir = setup(run.clone());
+    let app = start(&dir);
+    assert_eq!(call_name(&app), "Waiting for Codex");
+    drop(app);
+    run.facts.storage = Some(StoragePause {
+        entry: EntryId::new_v4(),
+        step: 0,
+        reason: Failure::DiskFull,
+    });
+    let dir = setup(run);
+    let app = start(&dir);
+    assert_eq!(call_name(&app), "The disk is full, Step 1");
+}
