@@ -224,7 +224,7 @@ fn shell_stderr_labels_the_stream_and_exit_status_reports_failure() {
             ..
         } = super::run_entry(
             "publish".into(),
-            code,
+            Some(code),
             &["PR URL".into()],
             &["Checking crates".into(), "warning: unused".into()],
         )
@@ -247,7 +247,7 @@ fn shell_stderr_labels_the_stream_and_exit_status_reports_failure() {
 fn long_shell_output_keeps_each_streams_start_and_end_and_counts_omissions() {
     let lines = (1..=90).map(|n| n.to_string()).collect::<Vec<_>>();
     let StepTranscriptEntry::ToolCall { output_lines, .. } =
-        super::run_entry("check".into(), 0, &lines, &lines[..41])
+        super::run_entry("check".into(), Some(0), &lines, &lines[..41])
     else {
         panic!("expected a command");
     };
@@ -799,4 +799,71 @@ fn a_module_step_runs_on_its_own_and_fails_without_a_module_to_run_it() {
     );
     assert_eq!(started(&events), [(2, None)]);
     assert_eq!(finished(&events), [(2, RunStepStatus::Failed)]);
+    check_operation(&events, 2, "error", None);
+}
+
+pub(crate) fn check_operation(
+    events: &[RunnerEvent],
+    index: usize,
+    status: &str,
+    code: Option<i32>,
+) {
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunnerEvent::TranscriptAppended {
+                step_index, entry, ..
+            } if *step_index == index && matches!(entry, StepTranscriptEntry::ToolCall { .. }) => {
+                Some((entry, true))
+            }
+            RunnerEvent::TranscriptReplaced {
+                step_index, entry, ..
+            } if *step_index == index => Some((entry, false)),
+            _ => None,
+        })
+        .collect();
+    let [(start, true), (end, false)] = calls.as_slice() else {
+        panic!("expected one call and its replacement: {calls:?}")
+    };
+    assert!(start.running());
+    assert!(start.record().unwrap().started_ms.is_some());
+    assert!(start.record().unwrap().ended_ms.is_none());
+    assert_eq!(start.id(), end.id());
+    let meta = end.record().unwrap();
+    assert!(meta.ended_ms.is_some());
+    assert_eq!(meta.exit_code, code);
+    assert!(
+        matches!(end,StepTranscriptEntry::ToolCall{status_text,output_lines,..} if status_text==status && (status!="error"||!output_lines.is_empty())),
+        "{end:?}"
+    );
+}
+
+#[test]
+fn shell_call_keeps_its_id_on_exit_signal_stop_or_failed_spawn() {
+    let dir = TempDir::new().unwrap();
+    for (command, status, code) in [
+        ("echo hi", "exit 0", Some(0)),
+        ("exit 8", "exit 8", Some(8)),
+        ("kill -TERM $$", "stopped", None),
+        ("sleep 20", "stopped", None),
+        ("true", "error", None),
+    ] {
+        let mut req = request(&dir);
+        if status == "error" {
+            req.project_root = dir.path().join("does-not-exist");
+        }
+        let step = shell_step("build", "Build", command);
+        let before = Instant::now();
+        let (_, _, events) = run_alone(&req, &step, 0, None, |control, event| {
+            if let RunnerEvent::TranscriptAppended { entry, .. } = event
+                && entry.running()
+            {
+                assert!(before.elapsed() < Duration::from_secs(1));
+                if command == "sleep 20" {
+                    control.stop();
+                }
+            }
+        });
+        check_operation(&events, 0, status, code);
+    }
 }

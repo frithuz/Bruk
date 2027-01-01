@@ -84,30 +84,31 @@ fn run_shell_step(
         env,
     );
 
-    let _ = env.tx.send(RunnerEvent::StepStarted {
-        step_index,
-        node_path: node_path.clone(),
-        step_id: step.id.clone(),
-        title: step.name.clone(),
-        actor_badge: shell_step_actor(&rendered_cmd),
-        attempt,
-        max_attempts,
-        agent_info: Box::new(StepAgentInfo {
-            agent_name: "Shell".to_owned(),
-            agent_scope: None,
-            provider: "Local shell".to_owned(),
-            model: "sh".to_owned(),
-            // The command runs as Bruk does, whatever the project's sandbox mode.
-            sandbox: "None".to_owned(),
-            config: format!("Bruk's environment · {}", path_source.card_label()),
-            approvals: "Auto".to_owned(),
-        }),
-        git_info: Box::new(current_git_info(env)),
-    });
-    if !step_env.contains_key("PATH") {
-        report_command_path_problem(env, step_index, node_path);
-    }
-
+    let announce = |env: &StepEnv<'_>| {
+        let _ = env.tx.send(RunnerEvent::StepStarted {
+            step_index,
+            node_path: node_path.clone(),
+            step_id: step.id.clone(),
+            title: step.name.clone(),
+            actor_badge: shell_step_actor(&env.redactor.redact(&rendered_cmd)),
+            attempt,
+            max_attempts,
+            agent_info: Box::new(StepAgentInfo {
+                agent_name: "Shell".to_owned(),
+                agent_scope: None,
+                provider: "Local shell".to_owned(),
+                model: "sh".to_owned(),
+                // The command runs as Bruk does, whatever the project's sandbox mode.
+                sandbox: "None".to_owned(),
+                config: format!("Bruk's environment · {}", path_source.card_label()),
+                approvals: "Auto".to_owned(),
+            }),
+            git_info: Box::new(current_git_info(env)),
+        });
+        if !step_env.contains_key("PATH") {
+            report_command_path_problem(env, step_index, node_path);
+        }
+    };
     // Strip inherited credentials before applying project variables and AgentAndSteps secrets.
     // In particular, a project can supply its own GH_TOKEN, even though Bruk's is private.
     let (shell_env, shell_env_remove) = if let Some(resolver) = env.request.secret_resolver.as_ref()
@@ -117,7 +118,9 @@ fn run_shell_step(
             &mut env.secrets_cache,
             env.control.cancellation_token(),
         );
+        env.redact_resolved(&resolved);
         if !resolved.failures.is_empty() {
+            announce(env);
             let mut msgs = Vec::new();
             for failure in resolved.failures.values() {
                 let problem = failure.to_problem(Some(env.request.project_id));
@@ -141,7 +144,6 @@ fn run_shell_step(
                 step.name
             )));
         }
-        env.redact_resolved(&resolved);
         (
             resolved.agent_and_steps_env(),
             resolved.strip_from_child_env.clone(),
@@ -153,6 +155,7 @@ fn run_shell_step(
         )
     };
 
+    announce(env);
     #[allow(unused_mut)]
     let mut command = base_command(
         env.request,
@@ -210,9 +213,12 @@ fn run_shell_step(
             audit.record(dispatch)?;
         }
     }
+    let operation = super::operation::Operation::start(env, input, &rendered_cmd);
     let result = match (&audit, super::publication::script(&rendered_cmd)) {
         (Some(audit), Some(script)) if !run_branch.is_empty() => {
-            super::publication::publish(env, &command, script, audit)?
+            super::publication::publish(env, &command, script, audit).inspect_err(|error| {
+                operation.failed(env, &error.to_string(), env.control.is_stopped())
+            })?
         }
         _ => command
             .arg(&rendered_cmd)
@@ -220,11 +226,17 @@ fn run_shell_step(
     };
     let output = match result {
         Ok(output) => output,
-        Err(ChildError::Cancelled) => return Err(RunnerError::Stopped),
+        Err(ChildError::Cancelled) => {
+            operation.result(env, "stopped", None, vec![]);
+            return Err(RunnerError::Stopped);
+        }
         Err(err) => {
-            return Err(RunnerError::Process(format!(
-                "failed to run shell command: {err}"
-            )));
+            let stopped = matches!(err, ChildError::TimedOut { .. }) || env.control.is_stopped();
+            let reason = env
+                .redactor
+                .redact(&format!("failed to run shell command: {err}"));
+            operation.failed(env, &reason, stopped);
+            return Err(RunnerError::Process(reason));
         }
     };
     if output.output_incomplete {
@@ -251,16 +263,17 @@ fn run_shell_step(
     let stdout_str = redacted_stdout_lines.join("\n");
     let stderr_str = redacted_stderr_lines.join("\n");
 
-    let _ = env.tx.send(RunnerEvent::TranscriptAppended {
-        step_index,
-        node_path: node_path.clone(),
-        entry: run_entry(
-            env.redactor.redact(&rendered_cmd),
-            exit_code,
+    let observed_code = output.status.code().filter(|_| !env.control.is_stopped());
+    operation.finish(
+        env,
+        run_entry(
+            operation.target.clone(),
+            observed_code,
             &redacted_stdout_lines,
             &redacted_stderr_lines,
         ),
-    });
+        observed_code,
+    );
     // 127 is the shell's "command not found": say which PATH it looked on.
     if exit_code == COMMAND_NOT_FOUND {
         let source = PathSource::of(
@@ -299,8 +312,10 @@ fn run_shell_step(
             } else {
                 "failed"
             },
-        )
-        .field("exit_code", exit_code.to_string());
+        );
+        if let Some(code) = observed_code {
+            fact = fact.field("exit_code", code.to_string());
+        }
         if !combined.is_empty() && !output.output_incomplete {
             fact = fact.field("report_sha256", sha256(&combined));
         }

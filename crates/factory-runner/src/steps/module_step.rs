@@ -12,7 +12,6 @@ use factory_workflows::{
     definitions::ModuleStepDef,
     workflow_run::{
         RunStepStatus, StepAgentInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
-        ToolStatusTone,
     },
     workflows_overview::module_step_actor,
 };
@@ -54,7 +53,7 @@ fn module_step_log_line(entry: StepLogEntry, redactor: &SecretRedactor) -> Termi
     TerminalLine {
         badge,
         badge_tone,
-        text: redactor.redact(&entry.message),
+        text: super::operation::preview(&redactor.redact(&entry.message), 1024),
         muted_suffix: None,
     }
 }
@@ -155,6 +154,11 @@ fn run_module_step(
         environment = environment.with_path(path);
     }
 
+    let operation = super::operation::Operation::start(env, input, &uses);
+    let could_not_start = |message: String| {
+        operation.failed(env, &message, false);
+        fail(env, message)
+    };
     let host = match env.request.agent_modules.wait_for_step_type(
         &uses,
         || {
@@ -170,16 +174,20 @@ fn run_module_step(
         &|| env.control.is_stopped(),
     ) {
         Ok(host) => host,
-        Err(factory_modules::NoHost::Stopped) => return Err(RunnerError::Stopped),
-        Err(factory_modules::NoHost::Unavailable(reason)) => return Err(fail(env, reason)),
+        Err(factory_modules::NoHost::Stopped) => {
+            operation.result(env, "stopped", None, vec![]);
+            return Err(RunnerError::Stopped);
+        }
+        Err(factory_modules::NoHost::Unavailable(reason)) => return Err(could_not_start(reason)),
         Err(factory_modules::NoHost::NotProvided(why)) => {
-            return Err(fail(env, why.to_string()));
+            return Err(could_not_start(why.to_string()));
         }
     };
     let step_type = host.step_type(&uses);
     announce(env, module_step_info(&uses, step_type.as_ref()));
 
-    let exchange = super::artifacts::Exchange::prepare(env, input)?;
+    let exchange = super::artifacts::Exchange::prepare(env, input)
+        .inspect_err(|err| operation.failed(env, &err.to_string(), false))?;
     let environment = exchange.environment(environment);
     let lines: Arc<Mutex<Vec<TerminalLine>>> = Arc::default();
     let log = {
@@ -217,10 +225,13 @@ fn run_module_step(
     if let (Some(audit), Some(info)) = (input.audit(env), &step_type) {
         use factory_workflow_runtime::audit::{Actor, Observation};
         let module = info.module_id.to_string();
-        audit.module(&host, &module, &env.redactor).record(
-            Observation::new("module.dispatch", "module", "unknown")
-                .actor(Actor::new("module", &module, "registry", "observed")),
-        )?;
+        audit
+            .module(&host, &module, &env.redactor)
+            .record(
+                Observation::new("module.dispatch", "module", "unknown")
+                    .actor(Actor::new("module", &module, "registry", "observed")),
+            )
+            .inspect_err(|err| operation.failed(env, &err.to_string(), false))?;
     }
     let outcome = host.run_step(&uses, request, &log, env.control.agent_cancel());
     let lines = std::mem::take(
@@ -229,32 +240,10 @@ fn run_module_step(
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
     let duration_ms = started.elapsed().as_millis() as u64;
-    let transcript =
-        |env: &StepEnv<'_>, status_text: &str, ok: bool, mut lines: Vec<TerminalLine>| {
-            lines.truncate(120);
-            let _ = env.tx.send(RunnerEvent::TranscriptAppended {
-                step_index,
-                node_path: node_path.clone(),
-                entry: StepTranscriptEntry::ToolCall {
-                    record: None,
-                    verb: "Run".to_owned(),
-                    target: uses.clone(),
-                    status_text: status_text.to_owned(),
-                    status_tone: if ok {
-                        ToolStatusTone::Success
-                    } else {
-                        ToolStatusTone::Error
-                    },
-                    output_lines: lines,
-                    expanded: !ok,
-                },
-            });
-        };
-
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) if err.is_cancelled() || env.control.is_stopped() => {
-            transcript(env, "stopped", false, lines);
+            operation.result(env, "stopped", None, lines);
             let _ = env.tx.send(RunnerEvent::StepFinished {
                 step_index,
                 node_path: node_path.clone(),
@@ -269,19 +258,20 @@ fn run_module_step(
             return Err(RunnerError::Stopped);
         }
         Err(factory_modules::HostError::Module(factory_module_api::ModuleError::Interrupted)) => {
-            transcript(env, "interrupted", false, lines);
+            operation.result(env, "interrupted", None, lines);
             return Err(RunnerError::OperationInterrupted);
         }
         Err(err) => {
             let message = env.redactor.redact(&err.to_string());
             let mut lines = lines;
+            lines.truncate(119);
             lines.push(TerminalLine {
                 badge: Some("ERR".to_owned()),
                 badge_tone: TerminalBadgeTone::Fail,
-                text: message.clone(),
+                text: super::operation::preview(&message, 2048),
                 muted_suffix: None,
             });
-            transcript(env, "error", false, lines);
+            operation.result(env, "error", None, lines);
             log::debug!(
                 "workflow.step.module_failed run_id={} step_index={step_index} invoke_id={} uses={uses} code=module_execution",
                 env.request.run_id,
@@ -294,12 +284,16 @@ fn run_module_step(
     let succeeded = outcome.is_success();
     let exit_code = i32::from(!succeeded);
     let summary = env.redactor.redact(&outcome.summary);
-    transcript(
-        env,
-        if succeeded { "done" } else { "failed" },
-        succeeded,
-        lines,
-    );
+    if env.control.is_stopped() {
+        operation.result(env, "stopped", None, lines);
+    } else {
+        operation.result(
+            env,
+            if succeeded { "done" } else { "failed" },
+            Some(exit_code),
+            lines,
+        );
+    }
     let used = env.usage.count(outcome.usage.as_ref());
     let mut outputs = step_outputs(&step.id, exit_code, &summary, "", &summary);
     for (name, value) in &outcome.outputs {

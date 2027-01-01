@@ -26,6 +26,7 @@ mod audit;
 
 mod issue;
 mod module_step;
+mod operation;
 pub(crate) mod publication;
 mod revision;
 mod shell;
@@ -528,27 +529,27 @@ fn append_stream(
     limit: usize,
     badge: Option<&str>,
 ) {
-    let line = |text| TerminalLine {
+    let line = |text: &str| TerminalLine {
         badge: badge.map(str::to_owned),
         badge_tone: TerminalBadgeTone::Info,
-        text,
+        text: operation::preview(text, 1024),
         muted_suffix: None,
     };
     if lines.len() <= limit {
-        output.extend(lines.iter().cloned().map(line));
+        output.extend(lines.iter().map(|text| line(text)));
         return;
     }
     let head = limit / 2;
     let omitted = lines.len() - limit + 1; // The marker takes one line.
-    output.extend(lines[..head].iter().cloned().map(line));
-    output.push(line(format!("… {omitted} lines omitted …")));
-    output.extend(lines[head + omitted..].iter().cloned().map(line));
+    output.extend(lines[..head].iter().map(|text| line(text)));
+    output.push(line(&format!("… {omitted} lines omitted …")));
+    output.extend(lines[head + omitted..].iter().map(|text| line(text)));
 }
 
 /// The caller redacts both streams. The exit code determines the command's status.
 pub(crate) fn run_entry(
     target: String,
-    exit_code: i32,
+    exit_code: Option<i32>,
     stdout: &[String],
     stderr: &[String],
 ) -> StepTranscriptEntry {
@@ -564,14 +565,14 @@ pub(crate) fn run_entry(
         record: None,
         verb: "Run".to_owned(),
         target,
-        status_text: format!("exit {exit_code}"),
-        status_tone: if exit_code == 0 {
+        status_text: exit_code.map_or_else(|| "stopped".into(), |code| format!("exit {code}")),
+        status_tone: if exit_code == Some(0) {
             ToolStatusTone::Success
         } else {
             ToolStatusTone::Error
         },
         output_lines,
-        expanded: exit_code != 0,
+        expanded: exit_code != Some(0),
     }
 }
 

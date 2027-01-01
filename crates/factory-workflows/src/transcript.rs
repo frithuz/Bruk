@@ -21,6 +21,8 @@ pub struct EntryRecord {
     pub updated: Order,
     pub started_ms: Option<i64>,
     pub ended_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 impl EntryRecord {
@@ -35,6 +37,7 @@ impl EntryRecord {
             updated: Order::default(),
             started_ms: None,
             ended_ms: None,
+            exit_code: None,
         }
     }
 }
@@ -152,6 +155,7 @@ impl crate::RunStepDetail {
         let mut record = original.clone();
         record.updated = next.updated;
         record.ended_ms = record.ended_ms.or(next.ended_ms);
+        record.exit_code = record.exit_code.or(next.exit_code);
         if let (
             StepTranscriptEntry::ToolCall {
                 expanded,

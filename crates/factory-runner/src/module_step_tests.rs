@@ -369,7 +369,7 @@ fn tool_calls(
     events
         .iter()
         .filter_map(|event| match event {
-            RunnerEvent::TranscriptAppended {
+            RunnerEvent::TranscriptReplaced {
                 step_index,
                 entry:
                     StepTranscriptEntry::ToolCall {
@@ -462,6 +462,8 @@ fn a_module_step_runs_through_its_module_and_its_outputs_reach_the_steps_after_i
         announced.last().unwrap(),
         &("Post update".to_owned(), "Chat module".to_owned())
     );
+    crate::steps::tests::check_operation(&events, 0, "done", Some(0));
+    crate::steps::tests::check_operation(&events, 1, "exit 0", Some(0));
     assert_eq!(
         tool_calls(&events, 0),
         [(
@@ -618,6 +620,7 @@ fn the_same_failed_module_result_can_fail_or_repeat_by_guard() {
         (RunStepStatus::Done, "Channel archived".to_owned())
     );
     assert_eq!(tool_calls(&events, 0)[0].1, "failed");
+    crate::steps::tests::check_operation(&events, 0, "failed", Some(1));
 
     let repeat = (
         "again".into(),
@@ -693,8 +696,8 @@ fn stopping_a_run_stops_its_module_step() {
             &host,
         ),
         |control, event| {
-            if let RunnerEvent::StepStarted { agent_info, .. } = event
-                && agent_info.provider == "Chat module"
+            if let RunnerEvent::TranscriptAppended { entry, .. } = event
+                && entry.running()
             {
                 control.stop();
             }
@@ -702,6 +705,7 @@ fn stopping_a_run_stops_its_module_step() {
     );
     assert_eq!(finished(&events).0, RunExecutionState::Stopped);
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Stopped);
+    crate::steps::tests::check_operation(&events, 0, "stopped", None);
 }
 
 /// What each finished step used: its tokens, cost and whether that cost is an estimate.
