@@ -333,28 +333,27 @@ fn output_entry(entry: &StepTranscriptEntry) -> Option<StepOutputEntry> {
                 })
                 .collect(),
         },
-        StepTranscriptEntry::UserSteering { message } => StepOutputEntry::Steering {
+        StepTranscriptEntry::UserSteering { message, .. } => StepOutputEntry::Steering {
             message: message.clone(),
         },
-        StepTranscriptEntry::McpProblem { problem } => StepOutputEntry::Notice {
+        StepTranscriptEntry::McpProblem { problem, .. } => StepOutputEntry::Notice {
             message: problem.title(),
         },
-        StepTranscriptEntry::SecretProblem { problem } => StepOutputEntry::Notice {
+        StepTranscriptEntry::SecretProblem { problem, .. } => StepOutputEntry::Notice {
             message: problem.title(),
         },
-        StepTranscriptEntry::Notice { message } | StepTranscriptEntry::Failure { message } => {
-            StepOutputEntry::Notice {
-                message: message.clone(),
-            }
-        }
+        StepTranscriptEntry::Notice { message, .. }
+        | StepTranscriptEntry::Failure { message, .. } => StepOutputEntry::Notice {
+            message: message.clone(),
+        },
         // A subagent's run reads as a call of it, with its report as what it gave back.
-        StepTranscriptEntry::Subagent { run } => StepOutputEntry::ToolCall {
+        StepTranscriptEntry::Subagent { run, .. } => StepOutputEntry::ToolCall {
             verb: "Subagent".to_owned(),
             target: run.label(),
             status: run.status_line(),
             output: run.report.lines().map(str::to_owned).collect(),
         },
-        StepTranscriptEntry::SubagentWait { wait } => StepOutputEntry::Notice {
+        StepTranscriptEntry::SubagentWait { wait, .. } => StepOutputEntry::Notice {
             message: format!("Waited for subagents: {}", wait.headline()),
         },
         #[allow(unreachable_patterns)]
@@ -513,11 +512,13 @@ mod tests {
                 }],
                 transcript: vec![
                     StepTranscriptEntry::AgentTurn {
+                        record: None,
                         badge: "Cl".into(),
                         attempt_banner: None,
                         body: "Changing the router.".into(),
                     },
                     StepTranscriptEntry::ToolCall {
+                        record: None,
                         verb: "Ran".into(),
                         target: "cargo test".into(),
                         status_text: "Passed".into(),
@@ -531,6 +532,7 @@ mod tests {
                         expanded: false,
                     },
                     StepTranscriptEntry::UserSteering {
+                        record: None,
                         message: "Keep the old route.".into(),
                     },
                 ],
@@ -715,6 +717,7 @@ states:
         let mut big = run();
         big.steps[1].transcript = (0..10)
             .map(|i| StepTranscriptEntry::AgentTurn {
+                record: None,
                 badge: String::new(),
                 attempt_banner: None,
                 body: format!("{i}{}", "x".repeat(MAX_STEP_OUTPUT_BYTES / 4)),

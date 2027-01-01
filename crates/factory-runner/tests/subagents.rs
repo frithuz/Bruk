@@ -526,7 +526,7 @@ fn run_notices(run: &StepSubagentRun) -> Vec<String> {
     run.entries
         .iter()
         .filter_map(|entry| match entry {
-            StepTranscriptEntry::Notice { message } => Some(message.clone()),
+            StepTranscriptEntry::Notice { message, .. } => Some(message.clone()),
             _ => None,
         })
         .collect()
@@ -537,7 +537,7 @@ fn waits(step: &RunStepDetail) -> Vec<SubagentWait> {
     step.transcript
         .iter()
         .filter_map(|entry| match entry {
-            StepTranscriptEntry::SubagentWait { wait } => Some(wait.clone()),
+            StepTranscriptEntry::SubagentWait { wait, .. } => Some(wait.clone()),
             _ => None,
         })
         .collect()
@@ -1085,7 +1085,7 @@ fn children_beyond_the_limit_queue_and_the_workflow_project_and_app_settings_app
                     matches!(
                         event,
                         RunnerEvent::TranscriptAppended {
-                            entry: StepTranscriptEntry::Subagent { run },
+                            entry: StepTranscriptEntry::Subagent {record:None,  run },
                             ..
                         } if run.status == SubagentStatus::Queued
                     )
@@ -1982,7 +1982,7 @@ fn a_subagent_that_finds_its_agent_signed_out_holds_the_step_for_every_agent() {
             assert!(
                 step.transcript.iter().any(|entry| matches!(
                     entry,
-                    StepTranscriptEntry::Notice { message } if *message == notice
+                    StepTranscriptEntry::Notice { message, .. } if *message == notice
                 )),
                 "{agent:?} {finding:?} {:#?}",
                 step.transcript
@@ -2375,7 +2375,7 @@ fn a_codex_step_calls_the_tools_of_the_mcp_server_it_or_its_agent_names() {
             .transcript
             .iter()
             .filter_map(|entry| match entry {
-                StepTranscriptEntry::Notice { message } => Some(message.clone()),
+                StepTranscriptEntry::Notice { message, .. } => Some(message.clone()),
                 _ => None,
             })
             .filter(|message| message.starts_with("Bruk refused"))

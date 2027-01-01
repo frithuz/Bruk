@@ -197,6 +197,7 @@ impl PermissionPrompter for StepPrompter {
             step_index: self.step_index,
             node_path: self.node_path.clone(),
             entry: StepTranscriptEntry::Notice {
+                record: None,
                 message: Self::waiting_notice(prompt),
             },
         });
@@ -605,7 +606,10 @@ impl ChildLog {
             }
             AgentEvent::Warning { message } => {
                 entries.extend(self.flush(badge));
-                entries.push(StepTranscriptEntry::Notice { message });
+                entries.push(StepTranscriptEntry::Notice {
+                    record: None,
+                    message,
+                });
             }
             AgentEvent::McpServerStatus {
                 server_name,
@@ -614,6 +618,7 @@ impl ChildLog {
             } => {
                 entries.extend(self.flush(badge));
                 entries.push(StepTranscriptEntry::Notice {
+                    record: None,
                     message: format!(
                         "Couldn't start MCP server '{server_name}': {}",
                         start_failure_reason(message.as_deref())
@@ -631,6 +636,7 @@ impl ChildLog {
     fn flush(&mut self, badge: &str) -> Option<StepTranscriptEntry> {
         let body = std::mem::take(&mut self.message);
         (!body.trim().is_empty()).then(|| StepTranscriptEntry::AgentTurn {
+            record: None,
             badge: badge.to_owned(),
             attempt_banner: None,
             body,
@@ -723,7 +729,7 @@ impl<'a> StepTranscript<'a> {
                     env.redactor.redact(&child.task),
                     queued,
                 );
-                self.append(env, StepTranscriptEntry::Subagent { run });
+                self.append(env, StepTranscriptEntry::Subagent { record: None, run });
             }
             ChildSignal::Started { child_id } => {
                 let _ = env.tx.send(RunnerEvent::SubagentRunning {
@@ -750,7 +756,13 @@ impl<'a> StepTranscript<'a> {
                 if let Some(entry) = log.flush(&badge) {
                     in_run(&child_id, entry);
                 }
-                in_run(&child_id, StepTranscriptEntry::Notice { message });
+                in_run(
+                    &child_id,
+                    StepTranscriptEntry::Notice {
+                        record: None,
+                        message,
+                    },
+                );
             }
             ChildSignal::Finished { child, report } => {
                 if let Some(mut log) = self.children.remove(&child.id) {
@@ -781,7 +793,10 @@ impl<'a> StepTranscript<'a> {
             }
             ChildSignal::Waited(wait) => {
                 self.flush_message(env);
-                self.append(env, StepTranscriptEntry::SubagentWait { wait });
+                self.append(
+                    env,
+                    StepTranscriptEntry::SubagentWait { record: None, wait },
+                );
             }
         }
     }
@@ -798,6 +813,7 @@ impl<'a> StepTranscript<'a> {
         self.append(
             env,
             StepTranscriptEntry::Notice {
+                record: None,
                 message: message.into(),
             },
         );
@@ -883,6 +899,7 @@ impl<'a> StepTranscript<'a> {
         self.append(
             env,
             StepTranscriptEntry::AgentTurn {
+                record: None,
                 badge: self.provider.label(),
                 attempt_banner,
                 body,
@@ -1043,6 +1060,7 @@ fn tool_entry(tool: &PendingTool, stopped: bool) -> StepTranscriptEntry {
         }
     }
     StepTranscriptEntry::ToolCall {
+        record: None,
         verb: tool_verb(tool.kind).to_owned(),
         target: tool.title.clone(),
         status_text: status_text.to_owned(),
@@ -1075,6 +1093,7 @@ fn steer_running_turn(
                 transcript.append(
                     env,
                     StepTranscriptEntry::UserSteering {
+                        record: None,
                         message: env.redactor.redact(&note),
                     },
                 );
@@ -1384,7 +1403,13 @@ fn run_session(
     }
 
     if let Some(reply) = reply {
-        transcript.append(env, StepTranscriptEntry::UserSteering { message: reply });
+        transcript.append(
+            env,
+            StepTranscriptEntry::UserSteering {
+                record: None,
+                message: reply,
+            },
+        );
     }
     let mut steering_open = session.agent().capabilities.supports_steering;
     // Stop and steering notes wake this thread, as the turn's events and end do.
@@ -1908,6 +1933,7 @@ fn begin_agent_step(
             step_index,
             node_path: node_path.clone(),
             entry: StepTranscriptEntry::UserSteering {
+                record: None,
                 message: note.text.clone(),
             },
         });
@@ -1988,6 +2014,7 @@ fn report_mcp_problem(
         step_index,
         node_path: node_path.clone(),
         entry: StepTranscriptEntry::McpProblem {
+            record: None,
             problem: problem.clone(),
         },
     });
@@ -2105,6 +2132,7 @@ fn run_through_module(
                 step_index,
                 node_path: node_path.clone(),
                 entry: StepTranscriptEntry::Notice {
+                    record: None,
                     message: STARTING_AGENTS.to_owned(),
                 },
             });
@@ -3069,7 +3097,7 @@ fn hold_before_session(
     let _ = env.tx.send(RunnerEvent::TranscriptAppended {
         step_index,
         node_path: node_path.clone(),
-        entry: StepTranscriptEntry::Notice {
+        entry: StepTranscriptEntry::Notice {record:None,
             message: format!(
                 "{}, so the run stopped before this step. Resume runs it once that's fixed, and the steps before it keep their work.",
                 hold.cause

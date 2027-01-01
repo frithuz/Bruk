@@ -36,9 +36,19 @@ const DETAIL_PANEL_MIN: f32 = 140.0;
 /// The width of a step's card in the run's diagram.
 const DIAGRAM_STEP_WIDTH: f32 = 188.0;
 
-/// A transcript card people open and close: its step, its entry in the step's transcript, and
-/// for an entry of a subagent's run, its place in that run plus one (0 for the step's own).
-type CardKey = (usize, usize, usize);
+/// Index keys are local to this view and used only for legacy entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CardKey {
+    Recorded(factory_workflows::transcript::EntryId),
+    Legacy(usize, usize, usize),
+}
+
+fn card_key(entry: &StepTranscriptEntry, step: usize, index: usize, child: usize) -> CardKey {
+    entry
+        .id()
+        .map(CardKey::Recorded)
+        .unwrap_or(CardKey::Legacy(step, index, child))
+}
 
 /// The signals the run's canvas keeps of what people opened and closed in it.
 #[derive(Clone, Copy)]
@@ -1444,7 +1454,9 @@ fn output_tab_view(
         .gap(px(10.0))
         .child(each(
             move || entries.get(),
-            |(index, _): &(usize, StepTranscriptEntry)| *index,
+            move |(index, entry): &(usize, StepTranscriptEntry)| {
+                card_key(entry, step_index, *index, 0)
+            },
             move |entry, _| transcript_entry(entry, step_index, project_name, ui),
         ))
         .child(dynamic(move || {
@@ -1532,7 +1544,7 @@ fn transcript_entry_view(
             if let Some(banner) = attempt_banner {
                 let banner_summary = banner.summary.clone();
                 let banner_details = banner.details.clone();
-                let key = (step_index, entry_idx, 0);
+                let key = card_key(entry, step_index, entry_idx, 0);
                 let open = move || ui.toggled_tool_cards.with(|cards| cards.contains(&key));
                 turn = turn.child(
                     nsh_base::collapsible()
@@ -1591,8 +1603,9 @@ fn transcript_entry_view(
             status_tone,
             output_lines,
             expanded,
+            ..
         } => {
-            let key = (step_index, entry_idx, 0);
+            let key = card_key(entry, step_index, entry_idx, 0);
             tool_call_card(
                 format!("wf-tool-card-{step_index}-{entry_idx}"),
                 key,
@@ -1606,24 +1619,28 @@ fn transcript_entry_view(
             )
             .into_element()
         }
-        StepTranscriptEntry::Subagent { run } => {
-            subagent_card((step_index, entry_idx), run, ui.toggled_tool_cards).into_element()
-        }
-        StepTranscriptEntry::SubagentWait { wait } => {
+        StepTranscriptEntry::Subagent { run, .. } => subagent_card(
+            (step_index, entry_idx),
+            card_key(entry, step_index, entry_idx, 0),
+            run,
+            ui.toggled_tool_cards,
+        )
+        .into_element(),
+        StepTranscriptEntry::SubagentWait { wait, .. } => {
             subagent_wait_card(step_index, entry_idx, wait).into_element()
         }
-        StepTranscriptEntry::McpProblem { problem } => {
+        StepTranscriptEntry::McpProblem { problem, .. } => {
             factory_ui_common::mcp::mcp_problem_banner(problem.clone(), Some(project_name.get()))
                 .into_element()
         }
-        StepTranscriptEntry::SecretProblem { problem } => {
+        StepTranscriptEntry::SecretProblem { problem, .. } => {
             factory_ui_common::secrets::secret_problem_banner(
                 problem.clone(),
                 Some(project_name.get()),
             )
             .into_element()
         }
-        StepTranscriptEntry::Failure { message } => view()
+        StepTranscriptEntry::Failure { message, .. } => view()
             .test_id("wf-step-failure")
             .p(px(10.0))
             .rounded(px(9.0))
@@ -1640,7 +1657,7 @@ fn transcript_entry_view(
                 }),
             ))
             .into_element(),
-        StepTranscriptEntry::Notice { message } => view()
+        StepTranscriptEntry::Notice { message, .. } => view()
             .test_id("wf-step-notice")
             .p(px(10.0))
             .rounded(px(9.0))
@@ -1659,7 +1676,7 @@ fn transcript_entry_view(
                     .text_color(palette::text_primary()),
             )
             .into_element(),
-        StepTranscriptEntry::UserSteering { message } => view()
+        StepTranscriptEntry::UserSteering { message, .. } => view()
             .p(px(10.0))
             .rounded(px(9.0))
             .border_1()
@@ -2123,10 +2140,10 @@ fn subagent_section(title: &'static str, body: String) -> impl IntoElement {
 /// task, what the subagent did, and its report.
 fn subagent_card(
     (step_index, entry_idx): (usize, usize),
+    key: CardKey,
     run: &StepSubagentRun,
     toggled_tool_cards: Signal<BTreeSet<CardKey>>,
 ) -> impl IntoElement {
-    let key = (step_index, entry_idx, 0);
     let open = move || toggled_tool_cards.with(|cards| cards.contains(&key));
     let card_id = format!("wf-subagent-{step_index}-{entry_idx}");
     let label = run.label();
@@ -2225,8 +2242,9 @@ fn subagent_card(
                 status_tone,
                 output_lines,
                 expanded,
+                ..
             } => {
-                let key = (step_index, entry_idx, nested_idx + 1);
+                let key = card_key(entry, step_index, entry_idx, nested_idx + 1);
                 body = body.child(tool_call_card(
                     format!("{card_id}-tool-{nested_idx}"),
                     key,
@@ -2239,7 +2257,7 @@ fn subagent_card(
                     toggled_tool_cards,
                 ));
             }
-            StepTranscriptEntry::Notice { message } => {
+            StepTranscriptEntry::Notice { message, .. } => {
                 body = body.child(
                     view()
                         .flex_row()

@@ -46,6 +46,7 @@ fn subagent_events_build_their_runs_and_count_toward_the_step_as_they_end() {
                 step_index: 0,
                 node_path: path("lead"),
                 entry: StepTranscriptEntry::Subagent {
+                    record: None,
                     run: SubagentRun::started(id, "helper", "Helper", "A part.", queued),
                 },
             },
@@ -58,6 +59,7 @@ fn subagent_events_build_their_runs_and_count_toward_the_step_as_they_end() {
             node_path: path("lead"),
             child_id: "helper-1".to_owned(),
             entry: StepTranscriptEntry::Notice {
+                record: None,
                 message: "Bruk refused something.".to_owned(),
             },
         },
@@ -152,6 +154,7 @@ fn a_subagent_given_up_on_before_it_reported_its_tokens_says_so() {
             step_index: 0,
             node_path: path("lead"),
             entry: StepTranscriptEntry::Subagent {
+                record: None,
                 run: SubagentRun::started("helper-1", "helper", "Helper", "A part.", false),
             },
         },
@@ -217,6 +220,7 @@ fn every_event_reads_back_from_a_runs_history_as_it_came_but_a_diffs_contents() 
             step_index: 0,
             node_path: path("review"),
             entry: StepTranscriptEntry::UserSteering {
+                record: None,
                 message: "Look at the tests first".to_owned(),
             },
         },
@@ -419,6 +423,7 @@ fn a_terminal_error_belongs_to_the_originating_visit_even_if_another_started_las
     view.steps[0]
         .transcript
         .push(StepTranscriptEntry::AgentTurn {
+            record: None,
             badge: "Claude".into(),
             attempt_banner: None,
             body: "try".into(),
@@ -443,7 +448,7 @@ fn a_terminal_error_belongs_to_the_originating_visit_even_if_another_started_las
     assert!(view.steps[1].transcript.is_empty());
     assert!(matches!(view.steps[0].transcript.as_slice(), [
         StepTranscriptEntry::AgentTurn { .. },
-        StepTranscriptEntry::Failure { message },
+        StepTranscriptEntry::Failure { message, .. },
     ] if message == "Failed 'Check': Retry limit reached"));
 }
 

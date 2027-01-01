@@ -417,6 +417,7 @@ pub(crate) fn report_secret_problem(
         step_index,
         node_path: node_path.clone(),
         entry: StepTranscriptEntry::SecretProblem {
+            record: None,
             problem: problem.clone(),
         },
     });
@@ -444,6 +445,7 @@ pub(crate) fn report_command_path_problem(
             step_index,
             node_path: node_path.clone(),
             entry: StepTranscriptEntry::Notice {
+                record: None,
                 message: env.redactor.redact(&notice),
             },
         });
@@ -559,6 +561,7 @@ pub(crate) fn run_entry(
         Some("stderr"),
     );
     StepTranscriptEntry::ToolCall {
+        record: None,
         verb: "Run".to_owned(),
         target,
         status_text: format!("exit {exit_code}"),

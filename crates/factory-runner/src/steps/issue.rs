@@ -242,6 +242,7 @@ fn issue_source_host(
                     step_index,
                     node_path: node_path.clone(),
                     entry: StepTranscriptEntry::Notice {
+                        record: None,
                         message: factory_modules::STARTING_AGENTS.to_owned(),
                     },
                 });

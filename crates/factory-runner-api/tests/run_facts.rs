@@ -134,6 +134,7 @@ fn reopened_overnight_stopped_or_missing_an_end() {
     );
     let boundary = |status| RunnerEvent::Recorded {
         fact: Box::new(RunFact::SegmentEndV1 {
+            failure: None,
             at: moment(3, 1),
             status,
         }),
@@ -170,4 +171,84 @@ fn reopened_overnight_stopped_or_missing_an_end() {
     assert!(check(&[step(0)]).facts.is_empty());
     let legacy: WorkflowRunViewData = serde_json::from_str("{}").unwrap();
     assert!(legacy.facts.is_empty());
+}
+
+#[test]
+fn replacements_are_ordered_and_stay_with_their_original_call() {
+    use factory_workflows::{
+        StepTranscriptEntry as Entry, ToolStatusTone as Tone,
+        transcript::{EntryId, EntryRecord, Order},
+    };
+    let id = EntryId::new_v4();
+    let path = step(0).node_path().unwrap().clone();
+    let make = |id, attempt: &str, seq, tone, word: &str| {
+        let mut record = EntryRecord::new(id);
+        record.initial = Order {
+            segment: 1,
+            sequence: 1,
+        };
+        record.updated = Order {
+            segment: 1,
+            sequence: seq,
+        };
+        record.recorded_ms = 10;
+        record.attempt = attempt.into();
+        Entry::ToolCall {
+            record: Some(Box::new(record)),
+            verb: "Run".into(),
+            target: word.into(),
+            status_text: word.into(),
+            status_tone: tone,
+            output_lines: vec![],
+            expanded: seq == 1,
+        }
+    };
+    let append = |entry| RunnerEvent::TranscriptAppended {
+        step_index: 0,
+        node_path: path.clone(),
+        entry,
+    };
+    let update = |entry| RunnerEvent::TranscriptReplaced {
+        step_index: 0,
+        node_path: path.clone(),
+        entry,
+    };
+    let view = check(&[
+        step(0),
+        start(0, "first", moment(0, 1)),
+        append(make(id, "first", 1, Tone::Running, "started")),
+        append(Entry::Notice {
+            record: None,
+            message: "legacy".into(),
+        }),
+        update(make(id, "first", 3, Tone::Success, "complete")),
+        update(make(id, "first", 2, Tone::Running, "stale")),
+        update(make(id, "another", 4, Tone::Running, "wrong try")),
+        update(make(
+            EntryId::new_v4(),
+            "first",
+            5,
+            Tone::Running,
+            "unknown",
+        )),
+    ]);
+    let entries = &view.steps[0].transcript;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].record().unwrap().updated.sequence, 3);
+    assert!(
+        matches!(&entries[0],Entry::ToolCall{status_tone:Tone::Success,expanded:true,target,..} if target=="complete")
+    );
+    assert_eq!(entries[1].id(), None);
+    let mut interrupted = check(&[
+        step(0),
+        append(make(id, "first", 1, Tone::Running, "starting")),
+    ]);
+    interrupted.settle_entries(RunStepStatus::Stopped);
+    apply_runner_event_to_view_data(
+        &mut interrupted,
+        &update(make(id, "first", 2, Tone::Running, "late")),
+    );
+    assert!(
+        matches!(&interrupted.steps[0].transcript[0],Entry::ToolCall{status_tone:Tone::Error,status_text,..} if status_text=="Stopped")
+    );
 }

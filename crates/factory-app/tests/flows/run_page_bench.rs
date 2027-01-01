@@ -21,6 +21,7 @@ use tempfile::TempDir;
 
 fn call(step: usize, entry: usize) -> Entry {
     Entry::ToolCall {
+        record: None,
         verb: "Read".into(),
         target: format!("src/step_{step}/source_{entry}.rs"),
         status_text: "done".into(),
@@ -50,6 +51,7 @@ fn fixture(name: &str, source: Option<&str>, visits: &[(&str, usize)]) -> Workfl
             // subagent's own row. The last child is far outside the viewport.
             let entries = transcript.split_off(120);
             transcript[119] = Entry::Subagent {
+                record: None,
                 run: SubagentRun {
                     child_id: format!("review-{index}"),
                     name: "Reviewer".into(),

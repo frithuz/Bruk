@@ -164,6 +164,7 @@ impl Driver<'_> {
             step_index: row,
             node_path: path.clone(),
             entry: StepTranscriptEntry::Notice {
+                record: None,
                 message: message.clone(),
             },
         });

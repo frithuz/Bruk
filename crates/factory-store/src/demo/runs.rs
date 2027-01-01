@@ -22,6 +22,7 @@ use crate::{inbox::Inbox, shell::Shell, work_queue::Queues};
 
 fn message(body: impl Into<String>) -> StepTranscriptEntry {
     StepTranscriptEntry::AgentTurn {
+        record: None,
         badge: "Bruk".into(),
         attempt_banner: None,
         body: body.into(),

@@ -314,7 +314,7 @@ fn notices(events: &[RunnerEvent]) -> Vec<String> {
         .iter()
         .filter_map(|event| match event {
             RunnerEvent::TranscriptAppended {
-                entry: StepTranscriptEntry::Notice { message },
+                entry: StepTranscriptEntry::Notice { message, .. },
                 ..
             } => Some(message.clone()),
             _ => None,
@@ -620,7 +620,7 @@ fn an_approval_gate_runs_on_its_own_and_gives_back_the_note_it_was_approved_with
     assert!(events.iter().any(|event| matches!(
         event,
         RunnerEvent::TranscriptAppended {
-            entry: StepTranscriptEntry::UserSteering { message },
+            entry: StepTranscriptEntry::UserSteering { message, .. },
             ..
         } if message == "Approved: ship it"
     )));
@@ -690,7 +690,7 @@ fn an_approval_gate_with_choices_takes_only_its_own_and_gives_back_the_one_picke
     assert!(events.iter().any(|event| matches!(
         event,
         RunnerEvent::TranscriptAppended {
-            entry: StepTranscriptEntry::UserSteering { message },
+            entry: StepTranscriptEntry::UserSteering { message, .. },
             ..
         } if message == "Chose \"I'll resolve it\": On it."
     )));
@@ -740,7 +740,7 @@ fn request_changes_returns_its_choice_and_note() {
     assert!(events.iter().any(|event| matches!(
         event,
         RunnerEvent::TranscriptAppended {
-            entry: StepTranscriptEntry::UserSteering { message },
+            entry: StepTranscriptEntry::UserSteering { message, .. },
             ..
         } if message == "Requested changes: Fix the typo"
     )));

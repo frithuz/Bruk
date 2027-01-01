@@ -93,6 +93,7 @@ impl<'a> Driver<'a> {
             if let RunnerEvent::ChartStarted { diagram } = &mut event {
                 diagram.redact(&|word| self.env.redactor.redact(word));
             }
+            self.recording.identify(&self.host.rows, at, &mut event);
             let fact = self.recording.observe(&self.host.rows, at, &event);
             for event in std::iter::once(event).chain(fact) {
                 self.batch
@@ -531,6 +532,7 @@ impl<'a> Driver<'a> {
                 step_index: index,
                 node_path: id.path.clone(),
                 entry: StepTranscriptEntry::Notice {
+                    record: None,
                     message: message.clone(),
                 },
             });

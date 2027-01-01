@@ -1714,6 +1714,7 @@ fn end_saved_run(
     };
     let boundary = RunnerEvent::Recorded {
         fact: Box::new(factory_workflows::run_facts::RunFact::SegmentEndV1 {
+            failure: None,
             at: factory_workflows::run_facts::Moment {
                 unix_ms: factory_types::current_unix_millis(),
                 segment: u64::MAX,

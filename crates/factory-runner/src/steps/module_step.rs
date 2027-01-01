@@ -162,6 +162,7 @@ fn run_module_step(
                 step_index,
                 node_path: node_path.clone(),
                 entry: StepTranscriptEntry::Notice {
+                    record: None,
                     message: factory_modules::STARTING_AGENTS.to_owned(),
                 },
             });
@@ -235,6 +236,7 @@ fn run_module_step(
                 step_index,
                 node_path: node_path.clone(),
                 entry: StepTranscriptEntry::ToolCall {
+                    record: None,
                     verb: "Run".to_owned(),
                     target: uses.clone(),
                     status_text: status_text.to_owned(),

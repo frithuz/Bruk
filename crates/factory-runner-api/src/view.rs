@@ -260,6 +260,20 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 step.transcript.push(entry.clone());
             }
         }
+        RunnerEvent::TranscriptReplaced {
+            step_index,
+            node_path,
+            entry,
+        } => {
+            if let Some(step) = view.steps.get_mut(*step_index)
+                && step.node_path == *node_path
+                && step.replace_entry(entry)
+            {
+                return;
+            }
+            // No entry text, provider ID or path is safe in this warning.
+            log::warn!(target:"bruk::workflow","workflow.transcript.unknown step_index={step_index}");
+        }
         RunnerEvent::SubagentRunning {
             step_index,
             child_id,
@@ -337,6 +351,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = *status;
                 step.question_round = None;
+                step.settle_calls(*status);
                 step.duration = Some(format_duration_ms(*duration_ms));
                 step.progress.elapsed = format_duration_ms(*duration_ms);
                 if *tokens_used > 0 {
@@ -401,6 +416,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                 }
                 step.status = *status;
                 if *status == RunStepStatus::Stopped {
+                    step.settle_calls(*status);
                     step.gate_choices.clear();
                 }
                 if *status != RunStepStatus::WaitingForAnswers {
@@ -575,6 +591,20 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             failed_step_index,
             ..
         } => {
+            if matches!(
+                status,
+                factory_workflows::RunExecutionState::Stopped
+                    | factory_workflows::RunExecutionState::Interrupted
+                    | factory_workflows::RunExecutionState::Failed
+                    | factory_workflows::RunExecutionState::Succeeded
+            ) {
+                let reason = if *status == factory_workflows::RunExecutionState::Stopped {
+                    RunStepStatus::Stopped
+                } else {
+                    RunStepStatus::Failed
+                };
+                view.settle_entries(reason);
+            }
             match RunStatusEvent::ended_as(*status) {
                 // A run that ends stopped stops in its view as Stop Run stops it there, its step
                 // at the time included, whatever stopped it: Bruk quitting, Stop Run on a held
@@ -613,6 +643,11 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     && let Some(step) = view.steps.get_mut(*index)
                 {
                     step.record_failure(&view.workflow_name, error);
+                    if let Some(last) = step.transcript.last_mut()
+                        && last.id().is_none()
+                    {
+                        *last.metadata() = view.facts.failure.take();
+                    }
                     view.active_step_index = *index;
                 } else {
                     view.restore_legacy_step_failure();

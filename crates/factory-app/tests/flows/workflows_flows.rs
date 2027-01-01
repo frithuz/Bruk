@@ -1761,6 +1761,7 @@ states:
         actor_badge: factory_workflows::shell_step_actor(LONG_COMMAND),
         transcript: vec![
             StepTranscriptEntry::ToolCall {
+                record: None,
                 verb: "Run".to_owned(),
                 target: LONG_COMMAND.to_owned(),
                 status_text: "exit 0".to_owned(),
@@ -1775,6 +1776,7 @@ states:
                 expanded: true,
             },
             StepTranscriptEntry::ToolCall {
+                record: None,
                 verb: "Read".to_owned(),
                 target: format!("Read {LONG_READ_PATH}"),
                 status_text: "done".to_owned(),
@@ -1840,6 +1842,7 @@ fn reopening_a_long_failure_keeps_it_in_the_originating_steps_output() {
         view.steps[1]
             .transcript
             .push(StepTranscriptEntry::AgentTurn {
+                record: None,
                 badge: "Claude".into(),
                 attempt_banner: None,
                 body,
@@ -9795,7 +9798,9 @@ states:
         .iter()
         .flat_map(|step| &step.transcript)
         .filter_map(|entry| match entry {
-            factory_core::StepTranscriptEntry::UserSteering { message } => Some(message.as_str()),
+            factory_core::StepTranscriptEntry::UserSteering { message, .. } => {
+                Some(message.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -10356,7 +10361,7 @@ states:
         .iter()
         .flat_map(|step| &step.transcript)
         .filter_map(|entry| match entry {
-            factory_core::StepTranscriptEntry::Notice { message } => Some(message.as_str()),
+            factory_core::StepTranscriptEntry::Notice { message, .. } => Some(message.as_str()),
             _ => None,
         })
         .collect();
@@ -10633,7 +10638,7 @@ states:
         .transcript
         .iter()
         .filter_map(|entry| match entry {
-            factory_core::StepTranscriptEntry::Notice { message } => Some(message.as_str()),
+            factory_core::StepTranscriptEntry::Notice { message, .. } => Some(message.as_str()),
             _ => None,
         })
         .collect();

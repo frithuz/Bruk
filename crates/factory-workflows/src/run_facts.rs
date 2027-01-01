@@ -96,6 +96,8 @@ pub enum RunFact {
         change: Timing,
     },
     SegmentEndV1 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Box<crate::transcript::EntryRecord>>,
         at: Moment,
         status: RunExecutionState,
     },
@@ -108,6 +110,8 @@ pub struct RunFacts {
     pub tries: Vec<TryRecord>,
     pub route: crate::route::Route,
     pub changes: crate::changes::Changes,
+    #[serde(skip)]
+    pub failure: Option<Box<crate::transcript::EntryRecord>>,
 }
 
 impl TryRecord {
@@ -267,7 +271,12 @@ impl RunFacts {
                     Timing::Start { .. } => unreachable!(),
                 }
             }
-            RunFact::SegmentEndV1 { at, status } => {
+            RunFact::SegmentEndV1 {
+                at,
+                status,
+                failure,
+            } => {
+                self.failure.clone_from(failure);
                 for record in self.tries.iter_mut().filter(|t| t.outcome.is_none()) {
                     match status {
                         RunExecutionState::Stopped => {

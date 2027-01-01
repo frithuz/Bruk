@@ -487,7 +487,7 @@ fn notices(events: &[RunnerEvent], step: usize) -> Vec<String> {
     transcript(events, step)
         .into_iter()
         .filter_map(|entry| match entry {
-            StepTranscriptEntry::Notice { message } => Some(message),
+            StepTranscriptEntry::Notice { message, .. } => Some(message),
             _ => None,
         })
         .collect()
@@ -1761,9 +1761,10 @@ fn a_session_that_doesnt_open_in_time_offers_to_try_again_whatever_its_servers_a
     assert!(blocked(&events).is_empty(), "no MCP server is blamed");
     assert!(mcp_problems(&events).is_empty());
     assert!(
-        transcript(&events, 0).contains(&StepTranscriptEntry::Notice {
-            message: "Claude didn't open the session within 60 s.".to_owned()
-        })
+        transcript(&events, 0)
+            .iter()
+            .any(|e| matches!(e,StepTranscriptEntry::Notice {message,..}
+            if message=="Claude didn't open the session within 60 s."))
     );
     assert_eq!(lock(&rec.starts).len(), 2);
     assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
@@ -2172,7 +2173,7 @@ fn steering_reaches_the_running_turn_when_the_agent_can_be_steered() {
     assert_eq!(lock(&rec.steered)[0], "Use the fast path");
     assert!(transcript(&events, 0).iter().any(|entry| matches!(
         entry,
-        StepTranscriptEntry::UserSteering { message } if message == "Use the fast path"
+        StepTranscriptEntry::UserSteering { message, .. } if message == "Use the fast path"
     )));
     let prompts = rec.prompt_texts();
     assert!(
@@ -2218,7 +2219,7 @@ fn steering_waits_for_the_next_step_when_the_agent_cant_be_steered() {
     );
     assert!(transcript(&events, 1).iter().any(|entry| matches!(
         entry,
-        StepTranscriptEntry::UserSteering { message } if message == "Use the fast path"
+        StepTranscriptEntry::UserSteering { message, .. } if message == "Use the fast path"
     )));
 }
 
@@ -2263,7 +2264,7 @@ fn a_verification_failure_keeps_the_agent_conversation_in_order_and_shows_only_n
             if body == &format!("Checking change {n}.")));
     }
     assert!(
-        matches!(failure, StepTranscriptEntry::Failure { message }
+        matches!(failure, StepTranscriptEntry::Failure { message, .. }
         if message == "Failed 'Work': Could not verify implementation.\nTest suite incomplete."),
         "{failure:?}"
     );
@@ -2354,7 +2355,7 @@ fn a_turn_its_agent_ended_with_an_error_fails_the_step_and_the_next_never_runs()
     let view = factory_runner_api::run_view_from_history("repo", "Work", 1, &events);
     assert!(matches!(view.steps[0].transcript.as_slice(), [
         StepTranscriptEntry::AgentTurn { body, .. },
-        StepTranscriptEntry::Failure { message },
+        StepTranscriptEntry::Failure { message, .. },
     ] if body == "Working on it." && message.matches("model overloaded").count() == 1));
 }
 
@@ -2491,7 +2492,7 @@ fn a_step_started_before_bruks_agents_are_up_waits_for_them_then_runs() {
     let mut host = Some(host);
     let events = run_with(req, |_, event| {
         if let RunnerEvent::TranscriptAppended {
-            entry: StepTranscriptEntry::Notice { message },
+            entry: StepTranscriptEntry::Notice { message, .. },
             ..
         } = event
             && message == STARTING_AGENTS
@@ -2580,7 +2581,7 @@ fn stopping_a_run_while_its_step_waits_for_bruks_agents_stops_it() {
     let began = Instant::now();
     let events = run_with(req, |control, event| {
         if let RunnerEvent::TranscriptAppended {
-            entry: StepTranscriptEntry::Notice { message },
+            entry: StepTranscriptEntry::Notice { message, .. },
             ..
         } = event
             && message == STARTING_AGENTS
@@ -3646,7 +3647,7 @@ fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
         apply_runner_event_to_view_data(&mut view, event);
         if let RunnerEvent::TranscriptAppended {
             step_index: 1,
-            entry: StepTranscriptEntry::Notice { message },
+            entry: StepTranscriptEntry::Notice { message, .. },
             ..
         } = event
             && message == STARTING_AGENTS

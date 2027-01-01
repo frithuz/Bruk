@@ -277,6 +277,7 @@ fn run_shell_step(
             step_index,
             node_path: node_path.clone(),
             entry: StepTranscriptEntry::Notice {
+                record: None,
                 message: env.redactor.redact(&not_found_notice(source, &path)),
             },
         });

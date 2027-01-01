@@ -203,11 +203,15 @@ pub struct AttemptBanner {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StepTranscriptEntry {
     AgentTurn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         badge: String,
         attempt_banner: Option<AttemptBanner>,
         body: String,
     },
     ToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         verb: String,
         target: String,
         status_text: String,
@@ -216,32 +220,46 @@ pub enum StepTranscriptEntry {
         expanded: bool,
     },
     UserSteering {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         message: String,
     },
     /// An MCP server that didn't reach the agent, shown as a banner in the step.
     McpProblem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         problem: factory_types::McpProblem,
     },
     SecretProblem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         problem: factory_types::SecretProblem,
     },
     /// Something people should know that didn't stop the step, such as a request Bruk refused
     /// for the step's sandbox mode, or an MCP server the agent can't start.
     Notice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         message: String,
     },
     /// The workflow ended at this visit. A retry can add more entries after it.
     Failure {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         message: String,
     },
     /// A subagent the step's agent started (BRUK-113), where its start call was: what it did,
     /// nested, and how it ended, from Bruk's own record of it.
     Subagent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         run: StepSubagentRun,
     },
     /// A wait of the step's agent for its subagents (BRUK-113): the reports it got, and the
     /// subagents still to report.
     SubagentWait {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::transcript::EntryRecord>>,
         wait: SubagentWait,
     },
 }
@@ -373,14 +391,16 @@ impl RunStepDetail {
         } else {
             format!("Failed '{workflow}': {detail}")
         };
-        self.transcript
-            .push(StepTranscriptEntry::Failure { message });
+        self.transcript.push(StepTranscriptEntry::Failure {
+            record: None,
+            message,
+        });
     }
 
     fn failure_detail(&mut self, error: &str) -> String {
         // A provider may already have reported the diagnostic as a notice.
         // Keep its full text even if the runner abbreviated it in the error.
-        if let Some(StepTranscriptEntry::Notice { message }) = self.transcript.last_mut() {
+        if let Some(StepTranscriptEntry::Notice { message, .. }) = self.transcript.last_mut() {
             let reason = error
                 .strip_prefix(&format!("step '{}' failed: ", self.title))
                 .unwrap_or(error);
@@ -423,7 +443,7 @@ impl RunStepDetail {
     /// The subagents the step's agent started, in the order it started them.
     pub fn subagents(&self) -> impl Iterator<Item = &StepSubagentRun> {
         self.transcript.iter().filter_map(|entry| match entry {
-            StepTranscriptEntry::Subagent { run } => Some(run),
+            StepTranscriptEntry::Subagent { run, .. } => Some(run),
             _ => None,
         })
     }
@@ -432,7 +452,7 @@ impl RunStepDetail {
     /// more will say how they ended.
     pub fn settle_subagents(&mut self) {
         for entry in &mut self.transcript {
-            if let StepTranscriptEntry::Subagent { run } = entry
+            if let StepTranscriptEntry::Subagent { run, .. } = entry
                 && !run.status.is_over()
             {
                 run.status = SubagentStatus::Stopped;
@@ -446,7 +466,7 @@ impl RunStepDetail {
             .iter_mut()
             .rev()
             .find_map(|entry| match entry {
-                StepTranscriptEntry::Subagent { run } if run.child_id == child_id => Some(run),
+                StepTranscriptEntry::Subagent { run, .. } if run.child_id == child_id => Some(run),
                 _ => None,
             })
     }
@@ -782,12 +802,12 @@ impl WorkflowRunViewData {
                     pending: false,
                 }],
                 transcript: vec![
-                    StepTranscriptEntry::AgentTurn {
+                    StepTranscriptEntry::AgentTurn {record:None,
                         badge: "Ag".to_owned(),
                         attempt_banner: None,
                         body: "Collected 19 commits merged since tag v2.7.3 across routing, auth session handling, and Redis rate limiting.".to_owned(),
                     },
-                    StepTranscriptEntry::ToolCall {
+                    StepTranscriptEntry::ToolCall {record:None,
                         verb: "Ran".to_owned(),
                         target: "git log v2.7.3..HEAD --oneline".to_owned(),
                         status_text: "Exit 0".to_owned(),
@@ -854,12 +874,12 @@ impl WorkflowRunViewData {
                     pending: false,
                 }],
                 transcript: vec![
-                    StepTranscriptEntry::AgentTurn {
+                    StepTranscriptEntry::AgentTurn {record:None,
                         badge: "Cl".to_owned(),
                         attempt_banner: None,
                         body: "Drafted the v2.8.0 section in CHANGELOG.md highlighting rate-limit headers, HTTP 429 burst handling, and session refresh stability.".to_owned(),
                     },
-                    StepTranscriptEntry::ToolCall {
+                    StepTranscriptEntry::ToolCall {record:None,
                         verb: "Edited".to_owned(),
                         target: "CHANGELOG.md".to_owned(),
                         status_text: "+18 −0".to_owned(),
@@ -925,7 +945,7 @@ impl WorkflowRunViewData {
                     },
                 ],
                 transcript: vec![
-                    StepTranscriptEntry::AgentTurn {
+                    StepTranscriptEntry::AgentTurn {record:None,
                         badge: "Cx".to_owned(),
                         attempt_banner: Some(AttemptBanner {
                             summary: "Attempt 1 · 2 tests failed · output passed to attempt 2".to_owned(),
@@ -933,7 +953,7 @@ impl WorkflowRunViewData {
                         }),
                         body: "Attempt 1 left two failing assertions in src/version.test.ts. I'll update the expected version string there and re-run the full suite.".to_owned(),
                     },
-                    StepTranscriptEntry::ToolCall {
+                    StepTranscriptEntry::ToolCall {record:None,
                         verb: "Edited".to_owned(),
                         target: "package.json".to_owned(),
                         status_text: "+1 −1".to_owned(),
@@ -954,7 +974,7 @@ impl WorkflowRunViewData {
                         ],
                         expanded: false,
                     },
-                    StepTranscriptEntry::ToolCall {
+                    StepTranscriptEntry::ToolCall {record:None,
                         verb: "Ran".to_owned(),
                         target: "npm version 2.8.0 --no-git-tag-version".to_owned(),
                         status_text: "Exit 0".to_owned(),
@@ -967,7 +987,7 @@ impl WorkflowRunViewData {
                         }],
                         expanded: false,
                     },
-                    StepTranscriptEntry::ToolCall {
+                    StepTranscriptEntry::ToolCall {record:None,
                         verb: "Running".to_owned(),
                         target: "npm test".to_owned(),
                         status_text: "0:38".to_owned(),
@@ -1051,7 +1071,7 @@ impl WorkflowRunViewData {
                     name: "approval".to_owned(),
                     pending: true,
                 }],
-                transcript: vec![StepTranscriptEntry::AgentTurn {
+                transcript: vec![StepTranscriptEntry::AgentTurn {record:None,
                     badge: "You".to_owned(),
                     attempt_banner: None,
                     body: "Waiting for Step 3 to finish the test suite before asking for your approval. Once ready, verify the v2.8.0 changelog, version bump, and test report to unlock PR creation.".to_owned(),
@@ -1106,7 +1126,7 @@ impl WorkflowRunViewData {
                     name: "pull-request".to_owned(),
                     pending: true,
                 }],
-                transcript: vec![StepTranscriptEntry::AgentTurn {
+                transcript: vec![StepTranscriptEntry::AgentTurn {record:None,
                     badge: "Cl".to_owned(),
                     attempt_banner: None,
                     body: "Queued behind Review gate. Will push branch release/2.8 and open a GitHub pull request with the v2.8.0 changelog summary.".to_owned(),
@@ -1481,9 +1501,11 @@ impl WorkflowRunViewData {
             }
             .to_owned();
             step.transcript.push(StepTranscriptEntry::UserSteering {
+                record: None,
                 message: trimmed.to_owned(),
             });
             step.transcript.push(StepTranscriptEntry::AgentTurn {
+                record: None,
                 badge,
                 attempt_banner: None,
                 body: format!(
@@ -1584,6 +1606,7 @@ mod tests {
         let mut finished: StepSubagentRun =
             SubagentRun::started("helper-1", "helper", "Helper", "Count the files.", false);
         finished.entries.push(StepTranscriptEntry::AgentTurn {
+            record: None,
             badge: "Claude".to_owned(),
             attempt_banner: None,
             body: "There are 3.".to_owned(),
@@ -1603,9 +1626,16 @@ mod tests {
         run.execution_state = RunExecutionState::Running;
         run.steps = vec![RunStepDetail {
             transcript: vec![
-                StepTranscriptEntry::Subagent { run: finished },
-                StepTranscriptEntry::Subagent { run: queued },
+                StepTranscriptEntry::Subagent {
+                    record: None,
+                    run: finished,
+                },
+                StepTranscriptEntry::Subagent {
+                    record: None,
+                    run: queued,
+                },
                 StepTranscriptEntry::SubagentWait {
+                    record: None,
                     wait: SubagentWait::default(),
                 },
             ],

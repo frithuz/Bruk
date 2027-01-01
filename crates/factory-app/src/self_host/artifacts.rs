@@ -606,7 +606,7 @@ mod tests {
             assert_eq!(record.summary, "Failed 'Local artifact cycle' at step 1");
             let failure = record.view.steps[0].transcript.last();
             assert!(
-                matches!(failure, Some(StepTranscriptEntry::Failure { message })
+                matches!(failure, Some(StepTranscriptEntry::Failure { message, .. })
                     if message.ends_with("Required output unavailable or invalid.")),
                 "unexpected final entry {failure:?} for reply {reply:?}"
             );

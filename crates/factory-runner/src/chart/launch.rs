@@ -330,6 +330,7 @@ fn execute(
                 step_index: index,
                 node_path: work.id.path.clone(),
                 entry: StepTranscriptEntry::Notice {
+                    record: None,
                     message: RETRY_STEP_NOTICE.into(),
                 },
             });
@@ -571,9 +572,16 @@ impl Driver<'_> {
             _ => "preflight_error",
         };
         let status = end_status(self.env.request, event);
+        let at = self.env.tx.now();
+        let failure = self
+            .failed_step_index
+            .filter(|_| phase == Phase::Failed)
+            .and_then(|i| self.host.rows.get(&i))
+            .map(|work| self.recording.failure(work, at));
         let segment = RunnerEvent::Recorded {
             fact: Box::new(factory_workflows::run_facts::RunFact::SegmentEndV1 {
-                at: self.env.tx.now(),
+                at,
+                failure,
                 status,
             }),
         };

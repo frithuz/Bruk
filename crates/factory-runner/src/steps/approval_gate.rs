@@ -182,6 +182,7 @@ fn run_approval_gate(
             step_index,
             node_path: node_path.clone(),
             entry: StepTranscriptEntry::UserSteering {
+                record: None,
                 message: message.to_owned(),
             },
         });

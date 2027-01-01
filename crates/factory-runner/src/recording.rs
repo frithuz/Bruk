@@ -50,6 +50,8 @@ impl EventSender {
 
 #[derive(Default)]
 pub(crate) struct Recorder {
+    sequence: u64,
+    parents: BTreeMap<(String, String), EntryId>,
     pub route: factory_workflows::route::Route,
     pub requests: BTreeMap<String, usize>,
     starts: BTreeMap<usize, Timing>,
@@ -220,5 +222,168 @@ impl Recorder {
                 change,
             }),
         })
+    }
+}
+use factory_workflows::{
+    StepTranscriptEntry,
+    transcript::{EntryId, EntryRecord, Order},
+};
+
+impl Recorder {
+    fn order(&mut self, at: Moment) -> Order {
+        self.sequence += 1;
+        Order {
+            segment: at.segment,
+            sequence: self.sequence,
+        }
+    }
+
+    pub fn failure(&mut self, work: &WorkId, at: Moment) -> Box<EntryRecord> {
+        let mut record = EntryRecord::new(EntryId::new_v4());
+        record.initial = self.order(at);
+        record.updated = record.initial;
+        record.recorded_ms = at.unix_ms;
+        record.attempt = work.attempt.clone();
+        Box::new(record)
+    }
+
+    pub fn identify(
+        &mut self,
+        rows: &BTreeMap<usize, WorkId>,
+        at: Moment,
+        event: &mut RunnerEvent,
+    ) {
+        let (row, child, entry, replace) = match event {
+            RunnerEvent::TranscriptAppended {
+                step_index, entry, ..
+            } => (*step_index, None, entry, false),
+            RunnerEvent::SubagentTranscriptAppended {
+                step_index,
+                child_id,
+                entry,
+                ..
+            } => (*step_index, Some(child_id.clone()), entry, false),
+            RunnerEvent::TranscriptReplaced {
+                step_index, entry, ..
+            } => (
+                *step_index,
+                entry.record().and_then(|m| m.child.clone()),
+                entry,
+                true,
+            ),
+            _ => return,
+        };
+        let Some(owner) = rows.get(&row) else { return };
+        let parent = child.as_ref().and_then(|id| {
+            self.parents
+                .get(&(owner.attempt.clone(), id.clone()))
+                .copied()
+        });
+        let order = self.order(at);
+        let record = entry
+            .metadata()
+            .get_or_insert_with(|| Box::new(EntryRecord::new(EntryId::new_v4())));
+        record.attempt.clone_from(&owner.attempt);
+        record.child = child;
+        record.parent = parent;
+        record.updated = order;
+        let id = record.id;
+        if !replace {
+            record.recorded_ms = at.unix_ms;
+            record.initial = order;
+        }
+        if let StepTranscriptEntry::Subagent { run, .. } = entry {
+            self.parents
+                .insert((owner.attempt.clone(), run.child_id.clone()), id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_workflows::{NodePath, RunStepDetail};
+    #[test]
+    fn child_updates_do_not_cross_another_occurrence_or_reused_row() {
+        let path = NodePath::new().child("lead");
+        let work = |attempt: &str| WorkId {
+            attempt: attempt.into(),
+            path: path.clone(),
+            run_id: "run".into(),
+            runtime_id: "operation".into(),
+        };
+        let mut recorder = Recorder::default();
+        let mut step = RunStepDetail::default();
+        let mut ids = BTreeSet::new();
+        let mut parents = BTreeSet::new();
+        for (segment, attempt) in [(1, "one"), (2, "one"), (3, "retry")] {
+            let at = Moment {
+                unix_ms: 12,
+                segment,
+                tick_ms: 0,
+            };
+            let rows = BTreeMap::from([(0, work(attempt))]);
+            let mut event = RunnerEvent::TranscriptAppended {
+                step_index: 0,
+                node_path: path.clone(),
+                entry: StepTranscriptEntry::Subagent {
+                    record: None,
+                    run: factory_types::SubagentRun::started(
+                        "child", "reviewer", "Reviewer", "Check", false,
+                    ),
+                },
+            };
+            recorder.identify(&rows, at, &mut event);
+            let RunnerEvent::TranscriptAppended { entry, .. } = event else {
+                unreachable!()
+            };
+            let parent = entry.id().unwrap();
+            assert!(parents.insert(parent));
+            step.transcript.push(entry);
+            let mut event = RunnerEvent::SubagentTranscriptAppended {
+                step_index: 0,
+                node_path: path.clone(),
+                child_id: "child".into(),
+                entry: StepTranscriptEntry::Notice {
+                    record: None,
+                    message: "message".into(),
+                },
+            };
+            recorder.identify(&rows, at, &mut event);
+            let RunnerEvent::SubagentTranscriptAppended { entry, .. } = event else {
+                unreachable!()
+            };
+            let record = entry.record().unwrap();
+            assert_eq!(record.attempt, attempt);
+            assert_eq!(record.recorded_ms, 12);
+            assert_eq!(record.parent, Some(parent));
+            assert!(ids.insert(record.id));
+            step.subagent_mut("child")
+                .unwrap()
+                .entries
+                .push(entry.clone());
+            let mut event = RunnerEvent::TranscriptReplaced {
+                step_index: 0,
+                node_path: path.clone(),
+                entry,
+            };
+            recorder.identify(&rows, at, &mut event);
+            let RunnerEvent::TranscriptReplaced { mut entry, .. } = event else {
+                unreachable!()
+            };
+            let StepTranscriptEntry::Notice { message, .. } = &mut entry else {
+                unreachable!()
+            };
+            *message = attempt.into();
+            assert!(step.replace_entry(&entry));
+        }
+        let messages = step
+            .subagents()
+            .map(|run| match &run.entries[0] {
+                StepTranscriptEntry::Notice { message, .. } => message.as_str(),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["one", "one", "retry"]);
     }
 }

@@ -258,7 +258,7 @@ impl Bench {
                     offered.send(()).unwrap();
                 }
                 RunnerEvent::TranscriptAppended {
-                    entry: StepTranscriptEntry::Notice { message },
+                    entry: StepTranscriptEntry::Notice { message, .. },
                     ..
                 } if message == STARTING_AGENTS => {
                     starting += 1;

@@ -3690,7 +3690,7 @@ states:
             .iter()
             .filter_map(|e| match e {
                 RunnerEvent::TranscriptAppended {
-                    entry: StepTranscriptEntry::Notice { message },
+                    entry: StepTranscriptEntry::Notice { message, .. },
                     ..
                 } => Some(message.clone()),
                 _ => None,
@@ -3907,7 +3907,7 @@ states:
             .filter_map(|e| match e {
                 RunnerEvent::TranscriptAppended {
                     step_index: index,
-                    entry: StepTranscriptEntry::Notice { message },
+                    entry: StepTranscriptEntry::Notice { message, .. },
                     ..
                 } if *index == step_index => Some(message.clone()),
                 _ => None,

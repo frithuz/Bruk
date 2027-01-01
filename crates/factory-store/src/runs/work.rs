@@ -181,6 +181,7 @@ fn step_of(event: &RunnerEvent) -> Option<usize> {
     match event {
         RunnerEvent::StepStarted { step_index, .. }
         | RunnerEvent::TranscriptAppended { step_index, .. }
+        | RunnerEvent::TranscriptReplaced { step_index, .. }
         | RunnerEvent::McpProblem { step_index, .. }
         | RunnerEvent::McpServersBlocked { step_index, .. }
         | RunnerEvent::SessionOpenTimedOut { step_index, .. }

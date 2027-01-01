@@ -333,7 +333,7 @@ fn notices(events: &[RunnerEvent]) -> Vec<String> {
         .iter()
         .filter_map(|event| match event {
             RunnerEvent::TranscriptAppended {
-                entry: StepTranscriptEntry::Notice { message },
+                entry: StepTranscriptEntry::Notice { message, .. },
                 ..
             } => Some(message.clone()),
             _ => None,

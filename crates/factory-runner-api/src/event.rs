@@ -176,6 +176,13 @@ pub enum RunnerEvent {
         node_path: NodePath,
         entry: StepTranscriptEntry,
     },
+    /// Update one previously appended entry at its original position.
+    /// The entry carries the runner ID, owning attempt and parent ID.
+    TranscriptReplaced {
+        step_index: usize,
+        node_path: NodePath,
+        entry: StepTranscriptEntry,
+    },
     /// An MCP server didn't reach a step (also appended to its transcript), for notifications.
     McpProblem {
         step_index: usize,
@@ -446,6 +453,7 @@ impl RunnerEvent {
             Self::StepStarted { node_path, .. }
             | Self::StepSkipped { node_path, .. }
             | Self::TranscriptAppended { node_path, .. }
+            | Self::TranscriptReplaced { node_path, .. }
             | Self::McpProblem { node_path, .. }
             | Self::McpServerFailed { node_path, .. }
             | Self::McpServersBlocked { node_path, .. }
