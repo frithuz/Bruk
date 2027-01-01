@@ -304,6 +304,11 @@ target through `--workspace`, and the job sets debug info on the dev profile, wh
 profile inherits. The build has the test hooks turned on. `pnpm -C scripts lint:desktop` checks the app
 without them.
 
+The macOS job uploads a `macos-test-timings-<attempt>` artifact to GitHub Actions.
+`cargo-timing.html` covers the workspace test build. `junit.xml` records individual
+test durations and skips. These exclude time waiting for pnpm's Cargo slot, which
+the registry's task durations include. A failed run can have a partial report.
+
 GitHub sometimes has no macOS runner to give a job and cancels it after about 15 minutes. The Retry
 macOS workflow asks again, up to five attempts in all, unless the branch has a newer run.
 

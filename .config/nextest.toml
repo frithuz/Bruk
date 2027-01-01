@@ -24,6 +24,12 @@ filter = '''
 '''
 test-group = 'cargo'
 
+# Leave captured stdout and stderr in the job log when a test fails.
+[profile.ci.junit]
+path = "junit.xml"
+store-failure-output = false
+report-skipped = "all"
+
 [profile.verbose]
 status-level = "pass"
 
