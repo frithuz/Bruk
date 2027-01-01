@@ -7,6 +7,9 @@ use crate::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod evidence;
+pub mod graph;
+pub mod upcoming;
+pub use upcoming::Upcoming;
 #[cfg(test)]
 mod tests;
 
@@ -132,6 +135,7 @@ impl Location {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Description {
+    pub upcoming: Upcoming,
     pub steps: Vec<Step>,
     pub visits: Vec<Visit>,
     pub entries: Vec<Location>,
@@ -179,6 +183,7 @@ impl Description {
             legacy.insert(row, description.push(view, &mut steps, row, None));
         }
         description.add_evidence(view);
+        description.upcoming = Upcoming::from_view(view);
         let mut seen = HashSet::new();
         for (row, step) in view.steps.iter().enumerate() {
             let mut path = Vec::new();

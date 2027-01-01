@@ -119,6 +119,19 @@ impl Expression {
             .then_some((field, value))
     }
 
+    /// Only disjunctions of exact comparisons with this shell result.
+    pub(crate) fn exit_codes(&self, invoke: &str) -> Option<Vec<i64>> {
+        if let Node::Binary("||", left, right) = &self.node {
+            let mut codes = left.exit_codes(invoke)?;
+            codes.extend(right.exit_codes(invoke)?);
+            return Some(codes);
+        }
+        let ("exit_code", value) = self.result_equality(invoke)? else {
+            return None;
+        };
+        Some(vec![value.as_i64()?])
+    }
+
     pub fn references(&self) -> Vec<Vec<String>> {
         let mut refs = Vec::new();
         self.collect(&mut refs);
