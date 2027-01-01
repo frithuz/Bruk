@@ -60,6 +60,9 @@ expect_lint_runs() {
   expect_lint_runs repo:fmt:check
   touch crates/example/Cargo.toml
   expect_lint_runs repo:fmt:check lint:modules repo:lint:licenses
+  mkdir -p .cargo
+  touch .cargo/frithuz.toml
+  expect_lint_runs repo:fmt:check lint:modules repo:lint:licenses
   touch deny.toml
   expect_lint_runs repo:lint:licenses
   touch channels.json

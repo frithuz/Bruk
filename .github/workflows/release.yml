@@ -133,6 +133,7 @@ jobs:
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    environment: CI Cache Read
     timeout-minutes: 20
     permissions:
       contents: read
@@ -145,6 +146,7 @@ jobs:
       - name: Install cached tools and crates
         uses: $/.github/actions/setup-rust
         with:
+          pnpr-token: ${{ secrets.PNPR_TOKEN }}
           enable-sccache: "false"
 
       - name: Build and test the native Linux verifier

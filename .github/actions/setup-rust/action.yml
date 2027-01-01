@@ -3,7 +3,7 @@ description: Install the pinned pnpm, then Node.js, the Rust toolchain, crates a
 
 inputs:
   pnpr-token:
-    description: Token for registry.frithuz.dev sccache WebDAV access. Leave empty to skip remote sccache (e.g. fork PRs).
+    description: Token for Frithuz package reads and sccache. Without it, use public registries and skip remote sccache.
     required: false
     default: ""
   sccache-rw-mode:
@@ -53,12 +53,13 @@ runs:
 
     - name: Install Node.js, the Rust toolchain, crates and tools
       shell: bash
-      run: |
-        # pnpm installs the toolchain rust-toolchain.toml names, the crates Cargo.lock locks and
-        # the tools package.json lists, and fails rather than change either lockfile.
-        # The postinstall script configures Git hooks for local development.
-        pnpm install --frozen-lockfile --ignore-scripts
+      env:
+        PNPR_TOKEN: ${{ inputs.pnpr-token }}
+      run: bash scripts/ci-install.sh
 
+    - name: Add the installed tools to PATH
+      shell: bash
+      run: |
         # Later steps and their subprocesses find pnpm's Rust toolchain in
         # .pnpm/rust/bin and Node.js and the other tools in node_modules/.bin.
         {

@@ -62,6 +62,7 @@ impl Fixture {
             "Cargo.toml",
             "rust-toolchain.toml",
             ".cargo/config.toml",
+            ".cargo/frithuz.toml",
             "package.json",
             "pnpm-lock.yaml",
             "pnpm-workspace.yaml",
@@ -210,6 +211,7 @@ fn receipt_binds_checkout_inputs_and_entire_bundle_before_execution() {
     }
     fs::write(&receipt, saved.to_string()).unwrap();
     for path in [
+        root.join(".cargo/frithuz.toml"),
         root.join("crates/launcher/src/main.rs"),
         root.join("crates/factory-fixture/src/main.rs"),
         root.join("examples/native-module/examples/relay.rs"),

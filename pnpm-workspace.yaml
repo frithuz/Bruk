@@ -1,3 +1,10 @@
+registries:
+  https://registry.frithuz.dev/npm/:
+    scopes: ["@"]
+    serverType: pnpr
+  https://registry.frithuz.dev/cargo/index/:
+    ecosystem: cargo
+
 # `pnpm install` also installs the Rust toolchain rust-toolchain.toml names and vendors the crates
 # Cargo.lock locks. pnpm's Cargo support is experimental, so package.json pins pnpm exactly.
 cargo:
@@ -102,7 +109,7 @@ tasks:
       - scripts/package.json
       - Cargo.toml
       - Cargo.lock
-      - .cargo/config.toml
+      - .cargo/*.toml
       - rust-toolchain.toml
       - crates/*/Cargo.toml
       - crates/**/*.rs
@@ -118,7 +125,7 @@ tasks:
       - scripts/check-module-boundaries.sh
       - Cargo.toml
       - Cargo.lock
-      - .cargo/config.toml
+      - .cargo/*.toml
       - rust-toolchain.toml
       - crates/*/Cargo.toml
     outputs: []
@@ -139,7 +146,7 @@ tasks:
       - scripts/package.json
       - Cargo.toml
       - Cargo.lock
-      - .cargo/config.toml
+      - .cargo/*.toml
       - rust-toolchain.toml
       - crates/*/Cargo.toml
       - deny.toml

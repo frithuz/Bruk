@@ -103,7 +103,8 @@ The [manual](man/README.md) covers each of these in depth.
 
 ## Running from source
 
-On an Apple silicon Mac with the Xcode Command Line Tools, run `pnpm install` in the checkout.
+On an Apple silicon Mac with the Xcode Command Line Tools, sign in with
+`pnpm login --registry=https://registry.frithuz.dev/`, then run `pnpm install` in the checkout.
 All local builds open [Bruk Dev](man/about/bruk-dev.md). Use the official Bruk app to reopen
 work from before the split.
 

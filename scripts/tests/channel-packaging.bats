@@ -19,7 +19,7 @@ setup() {
   [[ -x $VERIFIER ]]
   cp "$root"/{package.json,Cargo.toml,Cargo.lock,rust-toolchain.toml,pnpm-lock.yaml,pnpm-workspace.yaml} .
   mkdir -p .cargo crates man protocol examples
-  cp "$root/.cargo/config.toml" .cargo/
+  cp "$root"/.cargo/{config,frithuz}.toml .cargo/
   cp "$root"/scripts/{strip-macos-app,apply-macos-icon,add-internet-access-policy,run-signed-dev,sign-dev,bundle,build-dev-bundle,package-app}.sh scripts/
   cp "$root"/scripts/{package.json,build-signed-dev.sh} scripts/
   ln -s "$pnpm_bin" tools/pnpm

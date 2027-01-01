@@ -1,0 +1,6 @@
+[source.crates-io]
+replace-with = "frithuz"
+
+[registries.frithuz]
+index = "sparse+https://registry.frithuz.dev/cargo/index/"
+credential-provider = "cargo:token"

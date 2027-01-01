@@ -17,6 +17,11 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
+# Cargo reads includes in order. Once installed, pnpm's vendored crates
+# take precedence over the registry used by a fresh checkout.
+[[include]]
+path = "frithuz.toml"
+
 # >>> pnpm-managed cargo sources >>>
 [[include]]
 path = "../.pnpm/crates/config.toml"

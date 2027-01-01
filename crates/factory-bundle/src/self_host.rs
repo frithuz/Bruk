@@ -121,6 +121,7 @@ pub fn inputs(root: &Path) -> Result<String> {
             "Cargo.lock",
             "rust-toolchain.toml",
             ".cargo/config.toml",
+            ".cargo/frithuz.toml",
             "package.json",
             "pnpm-lock.yaml",
             "pnpm-workspace.yaml",

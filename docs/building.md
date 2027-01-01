@@ -77,6 +77,9 @@ Developer ID, notarization and the configured updater keys.
 
 - Xcode Command Line Tools.
 - [pnpm](https://pnpm.io) 12 switches to the version pinned by `packageManager` in `package.json`.
+  The workspace pulls npm packages and Rust crates from the Frithuz registry. Sign in with
+  `pnpm login --registry=https://registry.frithuz.dev/` so pnpm can use the same credential
+  for both `/npm/` and `/cargo/`.
   Run `pnpm install` for setup. It downloads the Node.js version pinned by
   `devEngines.runtime` and checks the platform archive against the checksum in
   `pnpm-lock.yaml`. You don't need a separate Node.js installation.
@@ -122,8 +125,9 @@ module guide. Private workspace packages own the checks for their crates, the st
 SDK examples and [repository tooling](../scripts/package.json). They share the root's
 toolchain and tools. `pnpm run` lists the local scripts and `pnpm -C scripts run` lists
 the tooling scripts. Pass arguments directly, as in `pnpm -C scripts lint:commits main..HEAD`.
-Cargo runs with the same tools through `pnpm exec`. A clone that skips `pnpm install`
-still builds with rustup, which fetches crates directly without pnpm's checks.
+Cargo runs with the same tools through `pnpm exec`. Without pnpm's vendored crates,
+Cargo reads the Frithuz index directly and needs its own credential. Use
+`cargo login --registry frithuz` or set `CARGO_REGISTRIES_FRITHUZ_TOKEN`.
 
 In the main checkout, `pnpm install` also includes [the project's Git hooks](../etc/git/config)
 in the local Git configuration. With a Git that supports configuration-based hooks,
@@ -411,8 +415,9 @@ each value can be set on the environment or on the repository.
     `nsh.json`, and the app reads it from the `nsh-updater.json` that `nsh package` makes from
     that.
 - `GitHub Release`: `RELEASE_TOKEN` (secret), a token that can create, edit and publish releases.
-- `PNPR_TOKEN` (secret), for the jobs that set up Rust: access to the sccache cache on
-  registry.frithuz.dev. Without it they build without the remote cache.
+- Jobs that set up Rust use `PNPR_TOKEN` (secret) to read npm packages and Rust crates from
+  registry.frithuz.dev and access sccache when enabled. Jobs without a token, including fork
+  pull requests, use npm and crates.io directly and skip remote sccache.
 
 The app checks each update's manifest against the key it was built with, and requires the new app to
 satisfy its own designated requirement, which names its identifier and the Developer ID team that
