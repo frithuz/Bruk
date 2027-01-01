@@ -139,9 +139,19 @@ impl SecretRedactor {
         self.prefix(text, text.len(), false).0
     }
 
+    /// Redact a whole source file in one pass. Preserve the coordinates
+    /// of later lines even when a match spans several lines.
+    pub fn redact_lines(&self, text: &str) -> String {
+        self.replace(text, text.len(), false, true).0
+    }
+
     /// Only starts before `settled` have enough lookahead to decide word boundaries.
     /// Return the raw length consumed as a replacement may run beyond that point.
     fn prefix(&self, text: &str, settled: usize, left_word: bool) -> (String, usize) {
+        self.replace(text, settled, left_word, false)
+    }
+
+    fn replace(&self, text: &str, settled: usize, left_word: bool, lines: bool) -> (String, usize) {
         let Some(ac) = &self.automaton else {
             return (text.to_owned(), text.len());
         };
@@ -158,6 +168,9 @@ impl SecretRedactor {
             }
             out.push_str(&text[cut..m.start()]);
             out.push_str(&self.entries[m.pattern().as_usize()].1);
+            if lines {
+                out.extend(text[m.start()..m.end()].matches('\n').map(|_| '\n'));
+            }
             cut = m.end();
         }
         if cut < settled {

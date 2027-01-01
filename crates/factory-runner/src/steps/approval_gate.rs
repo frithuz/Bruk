@@ -120,6 +120,7 @@ fn run_approval_gate(
             .field("gate_id", &gate_id);
             audit.record(super::revision::capture(env, fact))?;
         }
+        crate::changes::observe(env, crate::changes::Point::Review(&gate_id));
         let _ = env.tx.send(RunnerEvent::ApprovalRequested {
             gate_id: gate_id.clone(),
             step_index,

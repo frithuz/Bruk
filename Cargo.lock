@@ -1867,6 +1867,7 @@ dependencies = [
  "factory-workflow-runtime",
  "factory-workflows",
  "hex",
+ "imara-diff",
  "libc",
  "log",
  "objc2-core-foundation",

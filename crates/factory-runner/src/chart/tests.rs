@@ -1346,3 +1346,62 @@ states:
         .clone();
     assert_eq!(&attempt.id, original);
 }
+
+#[test]
+fn original_git_reviews_survive_a_later_edit_and_history_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".gitignore"), "rt/\n").unwrap();
+    fs::write(dir.path().join("file"), "base\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Reviewer"],
+        &["config", "user.email", "review@example.invalid"],
+        &["add", "."],
+        &["commit", "-q", "--no-gpg-sign", "-m", "initial"],
+    ] {
+        run_git(dir.path(), args).unwrap();
+    }
+    let store = Arc::new(Memory::default());
+    let (req, launch) = launch_for(
+        dir.path(),
+        r#"
+id: test
+initial: first
+states:
+  first:
+    invoke: {id: change, src: bruk.shell, input: {command: 'echo first > file'}, onDone: {target: review}}
+  review:
+    invoke: {id: review, src: bruk.gate, onDone: {target: second}}
+  second:
+    invoke: {id: revise, src: bruk.shell, input: {command: 'echo second > file'}, onDone: {target: last}}
+  last:
+    invoke: {id: signoff, src: bruk.gate, onDone: {target: done}}
+  done: {type: final}
+"#,
+        &store,
+    );
+    let events = launch_events(req, launch);
+    let gates: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            if let RunnerEvent::ApprovalRequested { gate_id, .. } = e {
+                Some(gate_id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(gates.len(), 2);
+    let live = run_view_from_history("app", "test", 1, &events);
+    let rebuilt = run_view_from_history("app", "test", 1, store.1.lock().unwrap().iter());
+    let changes = &rebuilt.facts.changes;
+    assert_eq!(changes, &live.facts.changes);
+    let initial = &changes.gates[gates[0]].files[0];
+    let final_ = &changes.gates[gates[1]].files[0];
+    assert_ne!(initial.file.version, final_.file.version);
+    assert_eq!(changes.patches[&initial.file.version][1].text, "first\n");
+    assert_eq!(changes.patches[&final_.file.version][1].text, "second\n");
+    assert_eq!(changes.latest.as_ref().unwrap().files[0], *final_);
+    assert_eq!(final_.contributors.len(), 2);
+    assert_eq!(final_.last, [rebuilt.facts.tries[2].id.clone()]);
+}

@@ -555,6 +555,9 @@ impl Driver<'_> {
             *msg = self.env.redactor.redact(msg);
             failed(msg)
         };
+        if started {
+            crate::changes::observe(&self.env, crate::changes::Point::Terminal);
+        }
         self.flush_events()?;
         let usage = &self.host.usage;
         let reason = match phase {

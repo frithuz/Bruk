@@ -711,7 +711,12 @@ impl<'a> Driver<'a> {
                     if env.control.is_paused() {
                         return Err(RunnerError::HeldAtGate).into();
                     }
-                    dispatch(&mut env, index, &work, &desc, &title, &operation, attempt)
+                    use crate::changes::{Point, observe};
+                    observe(&env, Point::Begin(&work.id.attempt, !gate));
+                    let result =
+                        dispatch(&mut env, index, &work, &desc, &title, &operation, attempt);
+                    observe(&env, Point::End(&work.id.attempt));
+                    result
                 }));
                 let _ = done.send(Outcome {
                     work,
@@ -764,6 +769,22 @@ impl<'a> Driver<'a> {
             output_preview: String::new(),
         });
         let result = self.lanes.service(&self.session.execution, &work);
+        if result.as_ref().is_ok_and(Option::is_some) && work.src == "bruk.merge" {
+            let kept = work.input["block"]
+                .as_str()
+                .and_then(|block| self.session.execution.workspace_block(&work.id, block).ok())
+                .map(|block| {
+                    work.input["lanes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(|lane| block.child(lane))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            crate::changes::observe(&self.env, crate::changes::Point::Merged(&kept));
+        }
         if let Some(logs) = &mut self.logs
             && !matches!(result, Ok(None))
         {

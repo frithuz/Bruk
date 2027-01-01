@@ -378,6 +378,7 @@ pub(crate) fn current_git_info(env: &StepEnv<'_>) -> StepGitInfo {
 /// Sends what the run has changed so far, redacted, when it has changed anything; for a step in a
 /// writing lane, what its lane has changed in its copy since the block started (BRUK-176).
 pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
+    let clear = crate::changes::observe(env, crate::changes::Point::Progress);
     if let Some(lane) = &env.lane {
         let mut diffs = crate::git::run_diffs(
             &env.working_dir,
@@ -386,7 +387,7 @@ pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
             &env.request.run_id,
         );
         env.redactor.redact_diffs(&mut diffs);
-        if !diffs.is_empty() {
+        if clear || !diffs.is_empty() {
             let _ = env.tx.send(RunnerEvent::LaneDiffUpdated {
                 block: lane.block.clone(),
                 block_name: lane.block_name.clone(),
@@ -399,7 +400,7 @@ pub(crate) fn emit_live_diffs(env: &StepEnv<'_>) {
     let mut diffs = env.diff_base.collect(&env.working_dir, &env.request.run_id);
     env.redactor.redact_diffs(&mut diffs);
     // A run can revert the entire PR, clearing the initial diff.
-    if !diffs.is_empty() || env.request.pull_request.is_some() {
+    if clear || !diffs.is_empty() || env.request.pull_request.is_some() {
         let _ = env.tx.send(RunnerEvent::DiffUpdated { diffs });
     }
 }

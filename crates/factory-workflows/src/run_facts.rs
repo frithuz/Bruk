@@ -83,6 +83,9 @@ pub enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum RunFact {
+    ChangesV1 {
+        update: Box<crate::changes::Update>,
+    },
     RouteV1 {
         route: crate::route::Route,
     },
@@ -104,6 +107,7 @@ pub struct RunFacts {
     pub sequence: u64,
     pub tries: Vec<TryRecord>,
     pub route: crate::route::Route,
+    pub changes: crate::changes::Changes,
 }
 
 impl TryRecord {
@@ -177,6 +181,7 @@ impl RunFacts {
         self.sequence += 1;
         let sequence = self.sequence;
         match fact {
+            RunFact::ChangesV1 { update } => self.changes.apply(update),
             RunFact::RouteV1 { route } => {
                 self.route.taken.extend_from_slice(&route.taken);
                 self.route.outcomes.extend_from_slice(&route.outcomes);

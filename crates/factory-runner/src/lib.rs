@@ -35,6 +35,7 @@ use factory_workflows::{
 
 #[cfg(test)]
 mod agent_module_tests;
+mod changes;
 pub mod chart;
 pub(crate) mod chart_lanes;
 mod git;

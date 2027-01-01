@@ -18,6 +18,7 @@ pub(crate) struct EventSender {
     tx: mpsc::Sender<(Moment, RunnerEvent)>,
     segment: u64,
     epoch: Instant,
+    pub changes: std::sync::Arc<crate::changes::Monitor>,
 }
 
 impl EventSender {
@@ -28,6 +29,7 @@ impl EventSender {
                 tx,
                 segment,
                 epoch: Instant::now(),
+                changes: Default::default(),
             },
             rx,
         )

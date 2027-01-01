@@ -27,6 +27,7 @@ factory-types.workspace = true
 factory-workflow-runtime.workspace = true
 factory-workflows.workspace = true
 hex.workspace = true
+imara-diff.workspace = true
 log.workspace = true
 secrecy.workspace = true
 serde.workspace = true

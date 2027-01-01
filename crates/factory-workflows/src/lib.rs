@@ -5,6 +5,7 @@
 pub mod agent_draft;
 pub mod artifacts;
 pub mod catalog;
+pub mod changes;
 pub mod chart;
 pub mod definitions;
 pub mod engine;
