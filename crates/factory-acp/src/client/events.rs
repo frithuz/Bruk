@@ -273,7 +273,12 @@ pub(crate) fn convert(update: &acp::SessionUpdate, state: &mut EventState) -> Ve
                 // An update for a call the agent never announced: announce it first.
                 out.extend(state_close(&mut state.open, &mut state.message_id));
                 let info = &state.tools[&id];
-                out.push(started(&id, info, ToolCallStatus::Pending, &[]));
+                let status = fields.status.as_ref().map(tool_status).unwrap_or_default();
+                let mut event = started(&id, info, status, &[]);
+                if let AgentEvent::ToolCallStarted(call) = &mut event {
+                    call.update_only = true;
+                }
+                out.push(event);
             }
             let mut event = ToolCallUpdate::new(&id);
             if let Some(status) = &fields.status {
@@ -452,7 +457,7 @@ mod tests {
         );
         assert_eq!(events.len(), 2);
         assert!(
-            matches!(&events[0], AgentEvent::ToolCallStarted(call) if call.kind == ToolKind::Execute && call.title == "Run ls")
+            matches!(&events[0], AgentEvent::ToolCallStarted(call) if call.update_only && call.status == ToolCallStatus::InProgress && call.kind == ToolKind::Execute && call.title == "Run ls")
         );
         assert!(
             matches!(&events[1], AgentEvent::ToolCallUpdated(update) if update.status == Some(ToolCallStatus::InProgress))

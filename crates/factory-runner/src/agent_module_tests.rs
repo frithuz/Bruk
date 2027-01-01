@@ -472,15 +472,21 @@ fn path(text: &str) -> NodePath {
 }
 
 fn transcript(events: &[RunnerEvent], step: usize) -> Vec<StepTranscriptEntry> {
-    events
-        .iter()
-        .filter_map(|event| match event {
+    let mut detail = factory_workflows::RunStepDetail::default();
+    for event in events {
+        match event {
             RunnerEvent::TranscriptAppended {
                 step_index, entry, ..
-            } if *step_index == step => Some(entry.clone()),
-            _ => None,
-        })
-        .collect()
+            } if *step_index == step => detail.transcript.push(entry.clone()),
+            RunnerEvent::TranscriptReplaced {
+                step_index, entry, ..
+            } if *step_index == step => {
+                detail.replace_entry(entry);
+            }
+            _ => {}
+        }
+    }
+    detail.transcript
 }
 
 fn notices(events: &[RunnerEvent], step: usize) -> Vec<String> {
@@ -1166,6 +1172,11 @@ fn guards_and_later_steps_can_use_the_final_message_without_progress_updates() {
         })
         .collect();
     assert_eq!(messages, ["Now the diffs.", "OPEN_PR\nlib.rs"]);
+    let view = factory_runner_api::run_view_from_history("Test", "Work", 1, &events);
+    assert_eq!(
+        view.facts.tries[0].final_message.as_deref(),
+        Some("OPEN_PR\nlib.rs")
+    );
 }
 
 #[test]
@@ -2060,6 +2071,11 @@ fn stop_cancels_the_running_turn() {
     let repo = temp.path().join("repo");
     init_repo(&repo);
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::ToolCallStarted(ToolCall::new(
+            "still-running",
+            "Read",
+            ToolKind::Read,
+        )));
         turn.send(AgentEvent::message("Working"));
         turn.send(AgentEvent::MessageBoundary);
         if turn.wait_for_stop(Duration::from_secs(20)) {
@@ -2098,6 +2114,7 @@ fn stop_cancels_the_running_turn() {
         "the session wasn't cancelled"
     );
     assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
+    assert!(transcript(&events,0).iter().any(|e| matches!(e, StepTranscriptEntry::ToolCall{status_text,record:Some(meta),..} if status_text=="stopped" && meta.ended_ms.is_some())));
 }
 
 /// A stopped step whose turn never comes back is given up on once Stop's grace and the wait after

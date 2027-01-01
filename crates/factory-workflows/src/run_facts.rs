@@ -56,6 +56,8 @@ pub struct TryRecord {
     pub outcome: Option<RunStepStatus>,
     #[serde(default)]
     pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_message: Option<String>,
     pub intervals: Vec<Interval>,
     /// Sequence of each redispatch of this same attempt.
     pub continuations: Vec<u64>,
@@ -83,6 +85,10 @@ pub enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum RunFact {
+    FinalMessageV1 {
+        attempt: String,
+        text: String,
+    },
     ChangesV1 {
         update: Box<crate::changes::Update>,
     },
@@ -185,6 +191,11 @@ impl RunFacts {
         self.sequence += 1;
         let sequence = self.sequence;
         match fact {
+            RunFact::FinalMessageV1 { attempt, text } => {
+                if let Some(record) = self.tries.iter_mut().rev().find(|t| t.id == *attempt) {
+                    record.final_message.get_or_insert_with(|| text.clone());
+                }
+            }
             RunFact::ChangesV1 { update } => self.changes.apply(update),
             RunFact::RouteV1 { route } => {
                 self.route.taken.extend_from_slice(&route.taken);
@@ -246,6 +257,7 @@ impl RunFacts {
                         duration_ms: None,
                         outcome: None,
                         interrupted: false,
+                        final_message: None,
                         intervals: Vec::new(),
                         continuations: Vec::new(),
                     };

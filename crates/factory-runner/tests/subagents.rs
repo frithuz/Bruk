@@ -1085,7 +1085,7 @@ fn children_beyond_the_limit_queue_and_the_workflow_project_and_app_settings_app
                     matches!(
                         event,
                         RunnerEvent::TranscriptAppended {
-                            entry: StepTranscriptEntry::Subagent {record:None,  run },
+                            entry: StepTranscriptEntry::Subagent {record:Some(_), run },
                             ..
                         } if run.status == SubagentStatus::Queued
                     )

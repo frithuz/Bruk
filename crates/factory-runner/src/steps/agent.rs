@@ -52,6 +52,8 @@
 //! checkout back and Retry Step.
 
 mod questions;
+mod tools;
+use tools::{Destination, ToolLog};
 
 use std::{
     collections::HashMap,
@@ -66,8 +68,8 @@ use factory_config::mcp::{
 use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
-        AgentDescriptor, AgentError, AgentEvent, BRUK_MCP_SERVER, FileDiff, McpServerState,
-        PromptRequest, SandboxMode, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
+        AgentDescriptor, AgentError, AgentEvent, BRUK_MCP_SERVER, McpServerState, PromptRequest,
+        SandboxMode, StopReason, ToolKind, ToolPolicy, UsageReport,
     },
 };
 use factory_modules::{
@@ -89,10 +91,7 @@ use factory_workflows::{
     node_path::NodePath,
     run_hold::{AgentStepRef, HeldStep, StepAgent, StepSettingsChange},
     step_context::{StepContextBundle, StepMcpScope, SubagentContextSpec, compile_step_context},
-    workflow_run::{
-        AttemptBanner, RunStepStatus, StepAgentInfo, StepTranscriptEntry, TerminalBadgeTone,
-        TerminalLine, ToolStatusTone,
-    },
+    workflow_run::{AttemptBanner, RunStepStatus, StepAgentInfo, StepTranscriptEntry},
 };
 
 use super::{
@@ -121,8 +120,6 @@ fn stop_times(control: &crate::RunControlHandle) -> (Duration, Duration) {
     let _ = control;
     (STOP_GRACE, STOP_GIVE_UP)
 }
-/// Lines of a tool's output kept in the transcript.
-const MAX_TOOL_OUTPUT_LINES: usize = 200;
 
 /// The step's environment for the host: the resolved project variables and "Agent and steps"
 /// secrets (and what they say to keep out), the plain project variables, the SSH agent, and the
@@ -522,87 +519,39 @@ enum Signal {
     ChildSignedOut,
 }
 
-/// A tool call the transcript hasn't shown yet.
-struct PendingTool {
-    id: String,
-    title: String,
-    kind: ToolKind,
-    status: ToolCallStatus,
-    output: Option<String>,
-    diffs: Vec<FileDiff>,
-}
-
-impl PendingTool {
-    fn is_done(&self) -> bool {
-        matches!(
-            self.status,
-            ToolCallStatus::Completed | ToolCallStatus::Failed
-        )
-    }
-
-    /// It may have changed files in the step's working directory.
-    fn changes_files(&self) -> bool {
-        !self.diffs.is_empty()
-            || matches!(
-                self.kind,
-                ToolKind::Edit | ToolKind::Delete | ToolKind::Move
-            )
-    }
-}
-
-/// What one of the step's subagents' sessions did that its run doesn't show yet (BRUK-113): its
-/// reply until the reply is complete, and its tool calls until each has finished, as the step's own
-/// transcript shows them.
+/// Unfinished messages and calls are local to each child session.
 #[derive(Default)]
 struct ChildLog {
     message: String,
-    tools: Vec<PendingTool>,
+    tools: ToolLog,
 }
 
 impl ChildLog {
-    /// The entries of the child's run that `event` completes, and whether one of them may have
-    /// changed files.
-    fn on_event(&mut self, event: AgentEvent, badge: &str) -> (Vec<StepTranscriptEntry>, bool) {
+    fn on_event(
+        &mut self,
+        event: AgentEvent,
+        badge: &str,
+        to: Destination<'_, '_>,
+    ) -> Vec<StepTranscriptEntry> {
         let mut entries = Vec::new();
-        let mut changed_files = false;
-        let mut take_if_done = |tools: &mut Vec<PendingTool>, index: usize, out: &mut Vec<_>| {
-            if tools[index].is_done() {
-                let tool = tools.remove(index);
-                changed_files |= tool.changes_files();
-                out.push(tool_entry(&tool, false));
-            }
-        };
         match event {
             AgentEvent::MessageChunk { text } => self.message.push_str(&text),
             AgentEvent::MessageBoundary => entries.extend(self.flush(badge)),
             AgentEvent::ToolCallStarted(call) => {
-                entries.extend(self.flush(badge));
-                self.tools.push(PendingTool {
-                    id: call.id,
-                    title: call.title,
-                    kind: call.kind,
-                    status: call.status,
-                    output: None,
-                    diffs: call.diffs,
-                });
-                let last = self.tools.len() - 1;
-                take_if_done(&mut self.tools, last, &mut entries);
+                if self.tools.new_call(&call.id)
+                    && let Some(entry) = self.flush(badge)
+                {
+                    to.publish(entry, false);
+                }
+                self.tools.start(to, call);
             }
             AgentEvent::ToolCallUpdated(update) => {
-                if let Some(index) = self.tools.iter().position(|tool| tool.id == update.id) {
-                    let tool = &mut self.tools[index];
-                    if let Some(status) = update.status {
-                        tool.status = status;
-                    }
-                    if let Some(title) = update.title {
-                        tool.title = title;
-                    }
-                    if let Some(output) = update.output_text {
-                        tool.output = Some(output);
-                    }
-                    tool.diffs.extend(update.diffs);
-                    take_if_done(&mut self.tools, index, &mut entries);
+                if self.tools.new_call(&update.id)
+                    && let Some(entry) = self.flush(badge)
+                {
+                    to.publish(entry, false);
                 }
+                self.tools.update(to, update);
             }
             AgentEvent::Warning { message } => {
                 entries.extend(self.flush(badge));
@@ -629,7 +578,7 @@ impl ChildLog {
             // into its run, as they don't into the step's transcript.
             _ => {}
         }
-        (entries, changed_files)
+        entries
     }
 
     /// The reply so far, as a complete one.
@@ -641,16 +590,6 @@ impl ChildLog {
             attempt_banner: None,
             body,
         })
-    }
-
-    /// What's left once the child has ended: the rest of its reply, and tool calls that never
-    /// finished.
-    fn finish(&mut self, badge: &str, stopped: bool) -> Vec<StepTranscriptEntry> {
-        let mut entries: Vec<StepTranscriptEntry> = self.flush(badge).into_iter().collect();
-        for tool in std::mem::take(&mut self.tools) {
-            entries.push(tool_entry(&tool, stopped));
-        }
-        entries
     }
 }
 
@@ -670,7 +609,7 @@ struct StepTranscript<'a> {
     attempt_banner: Option<AttemptBanner>,
     private_reply: bool,
     message: String,
-    tools: Vec<PendingTool>,
+    tools: ToolLog,
     mcp_failures: McpFailureTracker,
     // The internal server is outside the project's optional MCP server list.
     question_tool_failed: bool,
@@ -743,12 +682,18 @@ impl<'a> StepTranscript<'a> {
                     audit.tool(&event, "", Some(&child_id));
                 }
                 let log = self.children.entry(child_id.clone()).or_default();
-                let (entries, changed_files) = log.on_event(event, &badge);
+                let entries = log.on_event(
+                    event,
+                    &badge,
+                    Destination {
+                        env,
+                        step_index,
+                        path: node_path,
+                        child: Some(&child_id),
+                    },
+                );
                 for entry in entries {
                     in_run(&child_id, entry);
-                }
-                if changed_files {
-                    emit_live_diffs(env);
                 }
             }
             ChildSignal::Notice { child_id, message } => {
@@ -767,9 +712,18 @@ impl<'a> StepTranscript<'a> {
             ChildSignal::Finished { child, report } => {
                 if let Some(mut log) = self.children.remove(&child.id) {
                     let stopped = report.outcome == ChildOutcome::Stopped;
-                    for entry in log.finish(&badge, stopped) {
+                    if let Some(entry) = log.flush(&badge) {
                         in_run(&child.id, entry);
                     }
+                    log.tools.finish(
+                        Destination {
+                            env,
+                            step_index,
+                            path: node_path,
+                            child: Some(&child.id),
+                        },
+                        stopped,
+                    );
                 }
                 let usage = report.usage.as_ref();
                 let cost_micros = usage.and_then(|usage| usage.cost_micros);
@@ -829,38 +783,37 @@ impl<'a> StepTranscript<'a> {
             }
             AgentEvent::MessageBoundary => self.flush_message(env),
             AgentEvent::ToolCallStarted(call) => {
-                self.flush_message(env);
-                // The step's calls of Bruk's subagent tools show from Bruk's own record of them:
-                // each child's run, and each wait.
+                if self.tools.new_call(&call.id) {
+                    self.flush_message(env);
+                }
+                // Bruk records delegation and wait separately.
                 if is_subagent_tool_call(&call) {
+                    self.tools.hide(call.id);
                     return;
                 }
-                self.tools.push(PendingTool {
-                    id: call.id,
-                    title: call.title,
-                    kind: call.kind,
-                    status: call.status,
-                    output: None,
-                    diffs: call.diffs,
-                });
-                self.show_if_done(env, self.tools.len() - 1);
+                self.tools.start(
+                    Destination {
+                        env,
+                        step_index: self.step_index,
+                        path: self.node_path,
+                        child: None,
+                    },
+                    call,
+                );
             }
             AgentEvent::ToolCallUpdated(update) => {
-                let Some(index) = self.tools.iter().position(|tool| tool.id == update.id) else {
-                    return;
-                };
-                let tool = &mut self.tools[index];
-                if let Some(status) = update.status {
-                    tool.status = status;
+                if self.tools.new_call(&update.id) {
+                    self.flush_message(env);
                 }
-                if let Some(title) = update.title {
-                    tool.title = title;
-                }
-                if let Some(output) = update.output_text {
-                    tool.output = Some(output);
-                }
-                tool.diffs.extend(update.diffs);
-                self.show_if_done(env, index);
+                self.tools.update(
+                    Destination {
+                        env,
+                        step_index: self.step_index,
+                        path: self.node_path,
+                        child: None,
+                    },
+                    update,
+                );
             }
             AgentEvent::McpServerStatus {
                 server_name,
@@ -907,17 +860,34 @@ impl<'a> StepTranscript<'a> {
         );
     }
 
-    fn show_if_done(&mut self, env: &StepEnv<'_>, index: usize) {
-        if matches!(
-            self.tools[index].status,
-            ToolCallStatus::Completed | ToolCallStatus::Failed
-        ) {
-            let tool = self.tools.remove(index);
-            self.append(env, tool_entry(&tool, false));
-            if tool.changes_files() {
-                emit_live_diffs(env);
+    /// Wake the turn loop only while presentation updates are pending.
+    fn flush_due(&mut self, env: &StepEnv<'_>) -> Option<Instant> {
+        let now = Instant::now();
+        self.tools.flush_due(
+            Destination {
+                env,
+                step_index: self.step_index,
+                path: self.node_path,
+                child: None,
+            },
+            now,
+        );
+        let mut deadline = self.tools.deadline;
+        for (child, log) in &mut self.children {
+            log.tools.flush_due(
+                Destination {
+                    env,
+                    step_index: self.step_index,
+                    path: self.node_path,
+                    child: Some(child),
+                },
+                now,
+            );
+            if let Some(at) = log.tools.deadline {
+                deadline = Some(deadline.unwrap_or(at).min(at));
             }
         }
+        deadline
     }
 
     /// Records a server of the step the agent couldn't start: a problem for the step (and the
@@ -975,9 +945,15 @@ impl<'a> StepTranscript<'a> {
     /// never finished.
     fn finish(&mut self, env: &StepEnv<'_>, stopped: bool) {
         self.flush_message(env);
-        for tool in std::mem::take(&mut self.tools) {
-            self.append(env, tool_entry(&tool, stopped));
-        }
+        self.tools.finish(
+            Destination {
+                env,
+                step_index: self.step_index,
+                path: self.node_path,
+                child: None,
+            },
+            stopped,
+        );
     }
 }
 
@@ -1008,66 +984,6 @@ fn changed_lines(old: Option<&str>, new: &str) -> (usize, usize) {
         .take_while(|(a, b)| a == b)
         .count();
     (new.len() - prefix - suffix, old.len() - prefix - suffix)
-}
-
-fn tool_entry(tool: &PendingTool, stopped: bool) -> StepTranscriptEntry {
-    let (status_text, status_tone) = match tool.status {
-        ToolCallStatus::Completed => ("done", ToolStatusTone::Success),
-        ToolCallStatus::Failed => ("failed", ToolStatusTone::Error),
-        _ if stopped => ("stopped", ToolStatusTone::Neutral),
-        _ => ("didn't finish", ToolStatusTone::Neutral),
-    };
-    let mut output_lines: Vec<TerminalLine> = tool
-        .diffs
-        .iter()
-        .map(|diff| {
-            let (added, removed) = changed_lines(diff.old_text.as_deref(), &diff.new_text);
-            TerminalLine {
-                badge: Some(
-                    if diff.old_text.is_none() {
-                        "New"
-                    } else {
-                        "Edit"
-                    }
-                    .to_owned(),
-                ),
-                badge_tone: TerminalBadgeTone::Info,
-                text: diff.path.display().to_string(),
-                muted_suffix: Some(format!("+{added} \u{2212}{removed}")),
-            }
-        })
-        .collect();
-    if let Some(output) = tool.output.as_deref() {
-        let lines: Vec<&str> = output.lines().collect();
-        for line in lines.iter().take(MAX_TOOL_OUTPUT_LINES) {
-            output_lines.push(TerminalLine {
-                badge: None,
-                badge_tone: TerminalBadgeTone::Info,
-                text: (*line).to_owned(),
-                muted_suffix: None,
-            });
-        }
-        if lines.len() > MAX_TOOL_OUTPUT_LINES {
-            output_lines.push(TerminalLine {
-                badge: None,
-                badge_tone: TerminalBadgeTone::Info,
-                text: format!(
-                    "\u{2026} {} more lines",
-                    lines.len() - MAX_TOOL_OUTPUT_LINES
-                ),
-                muted_suffix: None,
-            });
-        }
-    }
-    StepTranscriptEntry::ToolCall {
-        record: None,
-        verb: tool_verb(tool.kind).to_owned(),
-        target: tool.title.clone(),
-        status_text: status_text.to_owned(),
-        status_tone,
-        output_lines,
-        expanded: false,
-    }
 }
 
 /// Sends the drained steering notes to the running turn, one at a time. Says whether steering
@@ -1488,7 +1404,8 @@ fn run_session(
             .flatten()
             .min()
             .map(|since| since + stop_grace + stop_give_up);
-        let signal = match give_up_at {
+        let paint = transcript.flush_due(env);
+        let signal = match give_up_at.into_iter().chain(paint).min() {
             None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             Some(at) => match at.checked_duration_since(Instant::now()) {
                 Some(left) if !left.is_zero() => rx.recv_timeout(left),
@@ -1500,6 +1417,11 @@ fn run_session(
             Ok(signal) => {
                 turn_heard |= matches!(signal, Signal::Event(_) | Signal::Child(_));
                 transcript.hear(env, signal);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if give_up_at.is_none_or(|at| at > Instant::now()) =>
+            {
+                continue;
             }
             Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
                 break None;
@@ -2238,7 +2160,7 @@ fn run_through_module(
             details: "Re-running with previous attempt outputs".to_owned(),
         }),
         message: String::new(),
-        tools: Vec::new(),
+        tools: ToolLog::default(),
         mcp_failures: McpFailureTracker::default(),
         question_tool_failed: false,
         mcp_blocking: Vec::new(),
@@ -2795,12 +2717,20 @@ fn run_through_module(
     }
     let exit_code = i32::from(failure.is_some());
     let mut outputs = step_outputs(&step.id, exit_code, &output, &stderr, &output);
-    outputs.insert(
-        format!("{}.final_message", step.id),
-        final_message
-            .map(|text| env.redactor.redact(&text))
-            .unwrap_or_default(),
-    );
+    let final_message = final_message
+        .map(|text| env.redactor.redact(&text))
+        .unwrap_or_default();
+    if !final_message.trim().is_empty()
+        && let Some((work, _)) = input.machine
+    {
+        let _ = env.tx.send(RunnerEvent::Recorded {
+            fact: Box::new(factory_workflows::run_facts::RunFact::FinalMessageV1 {
+                attempt: work.id.attempt.clone(),
+                text: final_message.clone(),
+            }),
+        });
+    }
+    outputs.insert(format!("{}.final_message", step.id), final_message);
     emit_live_diffs(env);
 
     let step_status = if stopped {

@@ -1426,3 +1426,181 @@ fn a_failed_turn_fails_its_step_however_each_agent_reports_it() {
 mod conversations;
 #[path = "agent_modules/version_pins.rs"]
 mod version_pins;
+
+fn project_secret_resolver(name: &str, value: &str) -> Arc<factory_secrets::SecretResolver> {
+    use factory_secrets::*;
+    use secrecy::SecretString;
+    let store = Arc::new(MemoryStore::new());
+    store
+        .set("db1:api-key", name, &SecretString::from(value.to_owned()))
+        .unwrap();
+    let snapshot = SecretsMetadataSnapshot {
+        db_instance_id: "db1".to_owned(),
+        records: vec![SecretRecord {
+            id: "api-key".to_owned(),
+            name: name.to_owned(),
+            kind: SecretKind::Env {
+                scope: EnvScope::Project(1),
+                exposure: Exposure::AgentAndSteps,
+            },
+            binding: SecretBinding::keychain("api-key"),
+            revision: 0,
+            pending: None,
+            state: SecretState::Ready,
+            description: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            last_used_at: None,
+            expires_on: None,
+        }],
+        ..Default::default()
+    };
+    let resolver = SecretResolver::new(Arc::clone(&store) as Arc<dyn SecretStore>, snapshot);
+    Arc::new(resolver)
+}
+
+/// Replay ACP through the provider's own adapter, host, coordinator and history reader.
+/// The first two shapes are also used in the Claude permission and Codex evidence
+/// fixtures. Antigravity's command sequence comes from the checked-in trace.
+fn announce_command(agent: BuiltinAgent, turn: &FakeTurn) -> &'static str {
+    match agent {
+        BuiltinAgent::Claude => {
+            turn.tool_call(json!({"toolCallId":"t1","title":"git push","kind":"execute","status":"pending","rawInput":{"command":"git push"}}));
+            "t1"
+        }
+        BuiltinAgent::Codex => {
+            turn.tool_call(json!({"toolCallId":"ok","title":"git status","kind":"execute","status":"in_progress","_meta":{"is_mcp_tool_call":false}}));
+            "ok"
+        }
+        BuiltinAgent::Antigravity => {
+            for line in
+                include_str!("../../factory-modules/src/sandbox_tests/antigravity-1.5.30.jsonl")
+                    .lines()
+            {
+                let row: Value = serde_json::from_str(line).unwrap();
+                if row["case"] == "tool"
+                    && row["update"]["toolCallId"] == "cmd552"
+                    && row["update"]["status"] != "completed"
+                {
+                    let mut update = row["update"].clone();
+                    if update["sessionUpdate"] == "tool_call" {
+                        update["title"] = json!("run_command");
+                    }
+                    turn.update(update);
+                }
+            }
+            "cmd552"
+        }
+    }
+}
+
+#[test]
+fn observed_calls_are_live_ordered_and_replay_late_results_through_each_adapter() {
+    for agent in BuiltinAgent::ALL {
+        let (send, receive) = mpsc::channel();
+        let receive = Mutex::new(receive);
+        let f=fixture(agent, agent.fake().on_prompt(move |turn| {
+            let before=Instant::now();
+            let id = announce_command(agent,turn);
+            lock(&receive).recv_timeout(Duration::from_secs(5)).expect("running before completion");
+            assert!(before.elapsed() < Duration::from_secs(1));
+            turn.message("Between two calls.");
+            for _ in 0..2 {
+                turn.tool_call(json!({"toolCallId":"early","title":"Read","kind":"read","status":"completed"}));
+            }
+            turn.tool_call_update(json!({"toolCallId":"early","content":[{"type":"content","content":{"type":"text","text":"late output"}}]}));
+            for title in ["original","earlier","late PRIVATE_CANARY"] {
+                turn.tool_call_update(json!({"toolCallId":id,"title":title}));
+            }
+            lock(&receive).recv_timeout(Duration::from_secs(5)).expect("a quiet provider still publishes changes");
+            turn.tool_call_update(json!({"toolCallId":id,"status":"failed","content":[{"type":"content","content":{"type":"text","text":"failure"}}]}));
+            turn.tool_call_update(json!({"toolCallId":"orphan","title":"Late","status":"completed","kind":"read"}));
+            turn.tool_call(json!({"toolCallId":"unfinished","title":"Not finished","kind":"read","status":"in_progress"}));
+            turn.message("My final message.");
+            FakeTurnEnd::end_turn().with_usage(usage())
+        }));
+        let mut request = f.request(ProjectSandboxMode::WorkspaceWrite);
+        request.project_id = 1;
+        request.secret_resolver = Some(project_secret_resolver("KEY", "PRIVATE_CANARY"));
+        let mut running = None;
+        let mut paints = 0;
+        let events = run_with(request, |_, event| match event {
+            RunnerEvent::TranscriptAppended { entry, .. }
+                if entry.running() && running.is_none() =>
+            {
+                running = entry.id();
+                send.send(()).unwrap();
+            }
+            RunnerEvent::TranscriptReplaced { entry, .. }
+                if entry.running() && entry.id() == running =>
+            {
+                paints += 1;
+                if matches!(entry, StepTranscriptEntry::ToolCall {target,..} if target.starts_with("late "))
+                {
+                    send.send(()).unwrap();
+                }
+            }
+            _ => {}
+        });
+        assert_eq!(
+            run_status(&events).0,
+            RunExecutionState::Succeeded,
+            "{agent}"
+        );
+        assert!(!format!("{events:?}").contains("PRIVATE_CANARY"), "{agent}");
+        assert!(paints <= 2);
+        let view = factory_runner_api::run_view_from_history("Test", "Work", 1, &events);
+        let entries = &view.steps[0].transcript;
+        let calls: Vec<_> = entries
+            .iter()
+            .filter(|e| matches!(e, StepTranscriptEntry::ToolCall { .. }))
+            .collect();
+        assert_eq!(calls.len(), 4, "{agent} {entries:?}");
+        assert_eq!(calls[0].id(), running);
+        assert!(
+            matches!(calls[0],StepTranscriptEntry::ToolCall{target,status_text,output_lines,..} if target=="late [secret:KEY]" && status_text=="failed" && output_lines[0].text=="failure"),
+            "{agent} {entries:?}"
+        );
+        assert!(
+            entries.windows(3).any(|window| window[0].id()==calls[0].id() && matches!(&window[1], StepTranscriptEntry::AgentTurn{body,..} if body=="Between two calls.") && window[2].id()==calls[1].id()),
+            "{agent} {entries:?}"
+        );
+        assert!(
+            matches!(calls[1],StepTranscriptEntry::ToolCall{status_text,output_lines,..} if status_text=="done" && output_lines[0].text=="late output")
+        );
+        assert!(calls[2].record().unwrap().started_ms.is_none());
+        assert!(
+            matches!(calls[3],StepTranscriptEntry::ToolCall{status_text,..} if status_text=="didn't finish")
+        );
+        for call in calls {
+            assert!(!call.running());
+            let meta = call.record().unwrap();
+            assert!(meta.ended_ms.is_some());
+            assert_eq!(meta.attempt, view.facts.tries[0].id);
+        }
+        assert_eq!(
+            view.facts.tries[0].final_message.as_deref(),
+            Some("My final message.")
+        );
+    }
+}
+
+#[test]
+fn parent_and_child_can_run_the_same_call_id_at_once() {
+    for agent in BuiltinAgent::ALL {
+        let f=fixture(agent,agent.fake().starting_mcp_servers().on_prompt(|turn|{
+            let parent = turn.prompt_text()=="Do the work.";
+            turn.tool_call(json!({"toolCallId":"one","title": if parent {"parent"} else {"child"},"kind":"read","status":"in_progress"}));
+            let end=hand_work_to_helper(turn);
+            turn.tool_call_update(json!({"toolCallId":"one","status":if parent {"completed"} else {"failed"}}));
+            end
+        }));
+        let events = run(f.request_with(ProjectSandboxMode::WorkspaceWrite, "lead"));
+        let view = factory_runner_api::run_view_from_history("Test", "Work", 1, &events);
+        let step = &view.steps[0];
+        let parent=step.transcript.iter().find(|entry| matches!(entry,StepTranscriptEntry::ToolCall{target,status_text,..} if target=="parent" && status_text=="done")).unwrap();
+        let child=step.subagents().next().unwrap().entries.iter().find(|entry| matches!(entry,StepTranscriptEntry::ToolCall{target,status_text,..} if target=="child" && status_text=="failed")).unwrap();
+        assert_ne!(parent.id(), child.id());
+        assert!(child.record().unwrap().parent.is_some());
+    }
+}

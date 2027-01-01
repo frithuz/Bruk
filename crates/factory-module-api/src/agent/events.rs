@@ -109,6 +109,9 @@ setters!(FileDiff {
 pub struct ToolCall {
     /// Unique within the session; updates and permission requests refer to it.
     pub id: String,
+    /// Synthesized from an update. No start time was observed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_only: bool,
     /// For people (`"Read src/main.rs"`, `"cargo test"`).
     pub title: String,
     /// The server this tool belongs to, when identified by the agent. Only a completed
@@ -132,6 +135,7 @@ impl ToolCall {
     pub fn new(id: impl Into<String>, title: impl Into<String>, kind: ToolKind) -> Self {
         Self {
             id: id.into(),
+            update_only: false,
             title: title.into(),
             mcp_server: None,
             kind,
