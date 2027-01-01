@@ -59,6 +59,8 @@ pub struct Execution {
     outstanding: BTreeMap<WorkId, usize>,
     history: Vec<Visit>,
     emitted: Vec<Value>,
+    taken: Vec<factory_workflows::route::Taken>,
+    outcomes: Vec<factory_workflows::route::Outcome>,
     observed: Vec<Observation>,
 }
 
@@ -95,6 +97,8 @@ impl Execution {
         let emitted = root.take_emitted();
         let mut execution = Self {
             artifact_store: None,
+            taken: root.take_route(),
+            outcomes: vec![],
             observed: root.take_observations(),
             frozen,
             registry,
@@ -108,6 +112,20 @@ impl Execution {
         };
         execution.sync()?;
         Ok(execution)
+    }
+
+    /// Turn-local deltas and the current frame configuration. No guard
+    /// is re-evaluated, including when a workflow is restored.
+    pub fn take_route(&mut self) -> factory_workflows::route::Route {
+        factory_workflows::route::Route {
+            taken: std::mem::take(&mut self.taken),
+            outcomes: std::mem::take(&mut self.outcomes),
+            frames: std::iter::once(&self.root)
+                .chain(self.children.values().map(|c| &c.run))
+                .filter_map(Run::route_frame)
+                .collect(),
+            requests: Default::default(),
+        }
     }
 
     pub fn frozen(&self) -> &Frozen {
@@ -208,7 +226,9 @@ impl Execution {
         }
         let frame = self.frame_mut(path).ok_or("No such active scope")?;
         let emitted = frame.apply(event.clone())?;
+        let taken = frame.take_route();
         let observed = frame.take_observations();
+        self.taken.extend(taken);
         self.observed.extend(observed);
         match event {
             Event::Completed(id, data) => self.finish(&id, VisitResult::Completed(data)),
@@ -328,6 +348,27 @@ impl Execution {
             if matches!(result, VisitResult::Canceled) {
                 log::debug!(target:"bruk::workflow", "workflow.machine.withdrawn {}", id.log_fields());
             }
+            use factory_workflows::route::{Outcome, ResultKind};
+            let mut outcome = Outcome {
+                attempt: id.attempt.clone(),
+                path: id.path.clone(),
+                result: match result {
+                    VisitResult::Completed(_) => ResultKind::Completed,
+                    VisitResult::Failed(_) => ResultKind::Failed,
+                    VisitResult::Canceled => ResultKind::Canceled,
+                    VisitResult::Pending => unreachable!("finish requires a settled visit"),
+                },
+                exit_code: None,
+                choice: None,
+            };
+            if let VisitResult::Completed(output) = &result {
+                match visit.work.src.as_str() {
+                    "bruk.shell" => outcome.exit_code = output["exit_code"].as_i64(),
+                    "bruk.gate" => outcome.choice = output["choice"].as_str().map(str::to_owned),
+                    _ => {}
+                }
+            }
+            self.outcomes.push(outcome);
             visit.result = result;
             visit.ended_ms = Some(self.root.now());
         }
@@ -468,6 +509,7 @@ impl Execution {
                 match machine.start(&job.id.run_id, input, self.root.now()) {
                     Ok(mut run) => {
                         self.collect(&path, run.take_emitted());
+                        self.taken.extend(run.take_route());
                         self.observed.extend(run.take_observations());
                         self.children.insert(
                             path,

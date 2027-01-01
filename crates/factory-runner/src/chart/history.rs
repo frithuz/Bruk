@@ -1,11 +1,8 @@
 use super::*;
-use factory_workflows::{chart::diagram::Diagram, projection::Projection, registry::Registry};
+use factory_workflows::{chart::diagram::Diagram, registry::Registry};
 
 pub(super) fn diagram(session: &Session, live: &Registry) -> Result<Diagram, String> {
-    let frozen = session.execution.frozen();
-    let doc = frozen.workflow.document()?;
-    let view = Projection::build(&doc, &frozen.registry(live)?);
-    Ok(Diagram::build(&doc, &view))
+    Diagram::frozen(session.execution.frozen(), live)
 }
 
 pub(crate) fn pending_title(session: &Session, work: &Work) -> String {
@@ -95,5 +92,47 @@ fn step_kind<'a>(src: &'a str, operation: &Operation) -> &'a str {
         Operation::Status => "set_issue_status",
         Operation::Module(..) => src.trim_start_matches("module/"),
         _ => src,
+    }
+}
+
+impl Driver<'_> {
+    /// A route snapshot is committed in the batch that moved the machine.
+    /// Calls to flush while polling an idle worker produce no duplicate records.
+    pub(super) fn record_route(&mut self) -> Result<(), String> {
+        use factory_workflows::run_facts::RunFact;
+        let mut route = self.session.execution.take_route();
+        let redact = |s: &str| self.env.redactor.redact(s);
+        for outcome in &mut route.outcomes {
+            if let Some(choice) = &mut outcome.choice {
+                *choice = redact(choice);
+            }
+        }
+        for (key, &row) in &self.recording.requests {
+            if let Some(id) = self.host.rows.get(&row) {
+                route.requests.insert(redact(key), id.path.clone());
+            }
+        }
+        for (row, id, _) in self.host.questions() {
+            route
+                .requests
+                .insert(redact(&id), self.host.rows[&row].path.clone());
+        }
+        let previous = &mut self.recording.route;
+        if route.taken.is_empty()
+            && route.outcomes.is_empty()
+            && route.frames == previous.frames
+            && route.requests == previous.requests
+        {
+            return Ok(());
+        }
+        previous.frames.clone_from(&route.frames);
+        previous.requests.clone_from(&route.requests);
+        let event = RunnerEvent::Recorded {
+            fact: Box::new(RunFact::RouteV1 { route }),
+        };
+        self.batch
+            .push(event.to_history_json().map_err(|e| e.to_string())?);
+        self.after_commit.push(event);
+        Ok(())
     }
 }

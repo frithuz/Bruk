@@ -11,11 +11,17 @@ use std::collections::BTreeMap;
 
 use super::Document;
 
+mod frozen;
 mod routes;
+pub use frozen::qualify;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Diagram {
     pub cards: Vec<Card>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub calls: BTreeMap<NodePath, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub definitions: BTreeMap<String, Diagram>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +72,14 @@ pub struct Edge {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter: Option<(String, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_type: Option<String>,
     pub trigger: String,
     pub invoke_id: Option<String>,
     pub guard: Option<String>,
@@ -87,7 +101,7 @@ impl Diagram {
             });
         }
         let mut routes = BTreeMap::<_, Vec<Edge>>::new();
-        for edge in &projection.transitions {
+        for (index, edge) in projection.transitions.iter().enumerate() {
             let guard = edge.guard.as_ref().map(|g| {
                 g["params"]["expr"]
                     .as_str()
@@ -100,6 +114,23 @@ impl Diagram {
                 .as_deref()
                 .and_then(|id| invocations.get(&(&edge.from, id)).copied());
             routes.entry(&edge.from).or_default().push(Edge {
+                index: Some(index),
+                counter: edge
+                    .guard
+                    .as_ref()
+                    .filter(|g| g["type"] == "bruk.attempts_left")
+                    .and_then(|g| {
+                        Some((
+                            g["params"]["field"].as_str()?.to_owned(),
+                            u32::try_from(g["params"]["limit"].as_u64()?).ok()?,
+                        ))
+                    }),
+                join: edge.join.as_ref().map(|(_, policy)| policy.clone()),
+                guard_type: edge
+                    .guard
+                    .as_ref()
+                    .and_then(|g| g["type"].as_str())
+                    .map(str::to_owned),
                 note: doc.description(&edge.pointer).map(|(s, _)| s.to_owned()),
                 condition: routes::condition(edge, invoke, projection, doc),
                 trigger: edge.trigger.clone(),
@@ -150,7 +181,10 @@ impl Diagram {
                 }
             })
             .collect();
-        Self { cards }
+        Self {
+            cards,
+            ..Default::default()
+        }
     }
 
     /// First mention determines the order, even across retries or a return

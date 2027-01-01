@@ -48,6 +48,8 @@ impl EventSender {
 
 #[derive(Default)]
 pub(crate) struct Recorder {
+    pub route: factory_workflows::route::Route,
+    pub requests: BTreeMap<String, usize>,
     starts: BTreeMap<usize, Timing>,
     permissions: BTreeMap<usize, BTreeSet<String>>,
 }
@@ -77,6 +79,41 @@ impl Recorder {
         event: &RunnerEvent,
     ) -> Option<RunnerEvent> {
         use RunnerEvent::*;
+        match event {
+            ApprovalRequested {
+                step_index,
+                gate_id,
+                ..
+            }
+            | McpServersBlocked {
+                step_index,
+                gate_id,
+                ..
+            }
+            | SessionOpenTimedOut {
+                step_index,
+                gate_id,
+                ..
+            } => {
+                self.requests.insert(gate_id.clone(), *step_index);
+            }
+            StepResumed { step_index, .. }
+            | StepFinished { step_index, .. }
+            | StepStatusChanged {
+                step_index,
+                status: RunStepStatus::Stopped,
+                ..
+            } => self.requests.retain(|_, row| row != step_index),
+            PermissionRequested {
+                step_index, prompt, ..
+            } => {
+                self.requests.insert(prompt.id.clone(), *step_index);
+            }
+            PermissionSettled { prompt_id, .. } => {
+                self.requests.remove(prompt_id);
+            }
+            _ => {}
+        }
         let (row, change) = match event {
             StepStarted { step_index, .. } => (*step_index, self.starts.get(step_index)?.clone()),
             StepStatusChanged {

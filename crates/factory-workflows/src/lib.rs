@@ -19,6 +19,7 @@ pub mod projection;
 pub mod registry;
 pub mod repository_deny_rules;
 pub mod repository_hooks;
+pub mod route;
 pub mod run_accounts;
 pub mod run_facts;
 pub mod run_hold;

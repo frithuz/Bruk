@@ -59,6 +59,8 @@ impl Execution {
             outstanding: BTreeMap::new(),
             history: saved.history.clone(),
             emitted: saved.emitted.clone(),
+            taken: vec![],
+            outcomes: vec![],
             observed: vec![],
         };
         for (index, visit) in run.history.iter().enumerate() {

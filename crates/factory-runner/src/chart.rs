@@ -89,7 +89,10 @@ impl<'a> Driver<'a> {
     }
 
     fn flush_events(&mut self) -> Result<(), String> {
-        for (at, event) in self.events.try_iter() {
+        for (at, mut event) in self.events.try_iter() {
+            if let RunnerEvent::ChartStarted { diagram } = &mut event {
+                diagram.redact(&|word| self.env.redactor.redact(word));
+            }
             let fact = self.recording.observe(&self.host.rows, at, &event);
             for event in std::iter::once(event).chain(fact) {
                 self.batch
@@ -113,6 +116,7 @@ impl<'a> Driver<'a> {
                 }
             }
         }
+        self.record_route()?;
         self.host.steering = self
             .env
             .control

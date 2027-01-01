@@ -594,3 +594,112 @@ states:
             .is_empty()
     );
 }
+
+#[test]
+fn frozen_diagrams_resolve_nested_calls_without_expanding_siblings() {
+    use factory_workflows::chart::diagram::Diagram;
+    let f = nested();
+    let diagram = Diagram::frozen(&f, &Registry::default()).unwrap();
+    let saved = serde_json::to_string(&diagram).unwrap();
+    drop(f);
+    let mut restored: Diagram = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.definitions.len(), 2);
+    for path in ["first/check", "second/other"] {
+        let invocation: NodePath = format!("{path}/run/check/ask/check").parse().unwrap();
+        let (owner, card) = restored.resolve(&invocation).unwrap();
+        assert_eq!(owner.to_string(), format!("{path}/run/check/ask"));
+        assert_eq!(card.path.to_string(), "ask");
+        assert_eq!(
+            restored.owners([&invocation])[0].to_string(),
+            path.split('/').next().unwrap()
+        );
+    }
+    restored.definitions.clear();
+    let path = "first/check/run/check/ask/check".parse().unwrap();
+    assert_eq!(restored.resolve(&path).unwrap().0.to_string(), "first");
+}
+
+#[test]
+fn route_records_exact_edge_counter_and_machine_only_steps() {
+    let frozen = freeze(
+        r#"
+id: build
+context: {round: 0, private: do-not-copy}
+initial: choose
+states:
+  choose:
+    always:
+      - guard: {type: bruk.attempts_left, params: {field: round, limit: 1}}
+        target: check
+      - target: check
+  check:
+    entry: {type: bruk.increment, params: {field: round}}
+    invoke:
+      id: run
+      src: bruk.shell
+      input: {command: echo}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: done
+  done: {type: final}
+"#,
+    );
+    let registry = Registry::default();
+    let diagram = factory_workflows::chart::diagram::Diagram::frozen(&frozen, &registry).unwrap();
+    let mut run = Execution::start(frozen.clone(), &registry, "route", json!({}), 0).unwrap();
+    let start = run.take_route();
+    assert_eq!(start.frames[0].counters["round"], 1);
+    assert_eq!(start.taken[0].edge, 0);
+    assert!(
+        !serde_json::to_string(&start)
+            .unwrap()
+            .contains("do-not-copy")
+    );
+    assert_eq!(run.take_route().taken.len(), 0);
+    let mut restored = Execution::resume(frozen, &registry, &run.snapshot()).unwrap();
+    assert!(restored.take_route().taken.is_empty());
+    let id = restored.pending()[0].id.attempt.clone();
+    complete(&mut restored, json!({"exit_code":127,"output":"secret"}));
+    let end = restored.take_route();
+    assert_eq!(end.outcomes[0].exit_code, Some(127));
+    assert_eq!(end.taken[0].attempt.as_ref(), Some(&id));
+    let (card, edge) = diagram
+        .edge(&end.taken[0].frame, end.taken[0].edge)
+        .unwrap();
+    assert_eq!(edge, &card.edges[1]);
+    assert!(!serde_json::to_string(&end).unwrap().contains("secret"));
+}
+
+#[test]
+fn route_exposes_join_status_but_no_private_lane_values() {
+    let workflow = freeze(
+        r#"
+id: build
+initial: check
+states:
+  check:
+    type: parallel
+    states:
+      design:
+        initial: done
+        states:
+          done: {type: final, entry: {type: bruk.lane, params: {status: ok, value: sensitive}}}
+      tests:
+        initial: done
+        states:
+          done: {type: final, entry: {type: bruk.lane, params: {status: ok, value: sensitive}}}
+    onDone:
+      actions: [{type: bruk.join, params: {field: reviews, policy: all}}]
+      target: done
+  done: {type: final}
+"#,
+    );
+    let mut run = Execution::start(workflow, &Registry::default(), "joined", json!({}), 0).unwrap();
+    let route = run.take_route();
+    let result = route.taken.iter().find_map(|t| t.join.as_ref()).unwrap();
+    assert!(result.ok);
+    assert_eq!(result.lanes.len(), 2);
+    assert!(result.lanes.iter().all(|l| l.kept && l.status == "ok"));
+    assert!(!serde_json::to_string(&route).unwrap().contains("sensitive"));
+}

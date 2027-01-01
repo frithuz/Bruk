@@ -85,3 +85,32 @@ fn project_workflows_explain_the_limits_and_keep_the_authored_order() {
         }
     }
 }
+
+#[test]
+fn implement_feature_resolves_each_frozen_reviewer() {
+    let project = factory_workflows::BrukCatalog::load_for_project(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    );
+    let frozen = project.charts.freeze("project/implement-feature").unwrap();
+    let diagram = Diagram::frozen(&frozen, &project.charts.registry).unwrap();
+    let call = "mergeability/mergeability".parse().unwrap();
+    let (parent, child) = diagram.scope(&call);
+    assert_eq!(parent, call);
+    assert_eq!(child.cards.iter().filter(|c| c.lane).count(), 4);
+    let path = "mergeability/mergeability/reviews/correctness/review/correctness"
+        .parse()
+        .unwrap();
+    let (where_, card) = diagram.resolve(&path).unwrap();
+    assert_eq!(
+        where_.to_string(),
+        "mergeability/mergeability/reviews/correctness/review"
+    );
+    assert!(card.story.doing.as_ref().unwrap().contains("requirements"));
+    assert!(
+        child
+            .cards
+            .iter()
+            .flat_map(|c| &c.edges)
+            .any(|edge| edge.join.as_deref() == Some("all"))
+    );
+}

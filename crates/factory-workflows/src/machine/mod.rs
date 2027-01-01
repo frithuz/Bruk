@@ -260,6 +260,7 @@ pub enum Event {
 
 pub struct Run {
     observed: Vec<crate::events::Observation>,
+    taken: Vec<crate::route::Taken>,
     budget: budget::Budget,
     trace: Option<trace::Trace>,
     diagnostic: Option<Value>,
@@ -281,6 +282,7 @@ impl Run {
         let mut run = Run {
             budget: machine.budget.clone(),
             observed: vec![],
+            taken: vec![],
             trace: machine.trace.clone(),
             diagnostic: None,
             run_id,

@@ -43,7 +43,6 @@ impl Machine {
     pub fn under_call(&self, caller: &Run, call: &Work) -> Self {
         let mut machine = self.under(&call.id.path);
         if let Some(trace) = &mut machine.trace
-            && trace.policy.is_some()
             && let Some(parent) = &caller.trace
             && let Some(mut state) = parent.view.invocations.get(&call.invoke_id).cloned()
         {
@@ -195,6 +194,16 @@ impl Run {
             if event["type"] != EDGE {
                 return true;
             }
+            if let Some(index) = event["edge"].as_u64().map(|i|i as usize)
+                && let Some(edge)=trace.view.transitions.get(index) {
+                self.taken.push(Taken {
+                    frame:trace.parent.clone(),
+                    invocation:trace.invocation.clone(),
+                    edge:index,
+                    attempt:edge.invoke_id.as_ref().and_then(|id|self.pending.iter().find(|w| w.invoke_id==*id)).map(|w|w.id.attempt.clone()),
+                    join:None,
+                });
+            }
             if let Some(observer) = &trace.observer
                 && let Some(index) = event["edge"].as_u64()
                 && let Some(edge) = trace.view.transitions.get(index as usize)
@@ -263,6 +272,94 @@ impl WorkId {
                 self.path.id().unwrap_or("-").escape_debug(),
                 self.attempt.escape_debug()
             )
+        })
+    }
+}
+use crate::route::{Frame, JoinResult, LaneResult, Taken};
+
+fn field<'a>(ctx: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(ctx, |value, key| value.get(key))
+}
+
+impl Run {
+    /// Publish only the selected site, recognized outcomes and counters.
+    /// A frame can finish and disappear within a single outer turn.
+    pub fn take_route(&mut self) -> Vec<Taken> {
+        let mut taken = std::mem::take(&mut self.taken);
+        if let Some(trace) = &self.trace {
+            for step in &mut taken {
+                if let Some((name, _)) = &trace.view.transitions[step.edge].join
+                    && let Some(result) = field(&self.context()["context"], name)
+                    && let Some(lanes) = result["lanes"].as_array()
+                {
+                    let members = trace
+                        .view
+                        .states
+                        .iter()
+                        .filter(|s| {
+                            let mut parent = s.path.clone();
+                            parent.pop().is_some()
+                                && parent == trace.view.transitions[step.edge].from
+                        })
+                        .filter_map(|s| s.path.id())
+                        .collect::<Vec<_>>();
+                    step.join = Some(JoinResult {
+                        ok: result["status"] == "ok",
+                        lanes: lanes
+                            .iter()
+                            .filter_map(|lane| {
+                                let id = lane["id"].as_str()?;
+                                if !members.contains(&id) {
+                                    return None;
+                                }
+                                let status = lane["status"].as_str()?;
+                                if !matches!(status, "ok" | "failed" | "stopped") {
+                                    return None;
+                                }
+                                Some(LaneResult {
+                                    id: id.into(),
+                                    status: status.into(),
+                                    kept: result["kept"]
+                                        .as_array()
+                                        .is_some_and(|ids| ids.iter().any(|s| s == id)),
+                                })
+                            })
+                            .collect(),
+                    });
+                }
+            }
+        }
+        taken
+    }
+
+    pub fn route_frame(&self) -> Option<Frame> {
+        let trace = self.trace.as_ref()?;
+        let counters = trace
+            .view
+            .transitions
+            .iter()
+            .filter_map(|edge| {
+                let guard = edge.guard.as_ref()?;
+                if guard["type"] != "bruk.attempts_left" {
+                    return None;
+                }
+                let name = guard["params"]["field"].as_str()?;
+                Some((
+                    name.to_owned(),
+                    u32::try_from(field(&self.context()["context"], name)?.as_u64()?).ok()?,
+                ))
+            })
+            .collect();
+        Some(Frame {
+            path: trace.parent.clone(),
+            invocation: trace.invocation.clone(),
+            active: self
+                .active_states()
+                .into_iter()
+                .filter_map(|s| trace.view.path(s))
+                .cloned()
+                .collect(),
+            counters,
         })
     }
 }

@@ -61,6 +61,7 @@ pub struct Transition {
     pub trigger: String,
     pub invoke_id: Option<String>,
     pub guard: Option<Value>,
+    pub join: Option<(String, String)>,
 }
 
 /// Completion guards can read the same result through either selector.
@@ -224,6 +225,7 @@ impl Projection {
                             trigger: "history".into(),
                             invoke_id: None,
                             guard: None,
+                            join: None,
                         });
                     }
                     let initial = &value["initial"];
@@ -238,6 +240,19 @@ impl Projection {
                         pointer: site.pointer.clone(),
                         trigger: trigger.clone(),
                         invoke_id: invoke_id.clone(),
+                        join: value.get("actions").and_then(|actions| {
+                            actions
+                                .as_array()
+                                .map_or(std::slice::from_ref(actions), Vec::as_slice)
+                                .iter()
+                                .find(|a| a["type"] == "bruk.join")
+                                .and_then(|a| {
+                                    Some((
+                                        a["params"]["field"].as_str()?.to_owned(),
+                                        a["params"]["policy"].as_str().unwrap_or("all").to_owned(),
+                                    ))
+                                })
+                        }),
                         guard: value.get("guard").or_else(|| value.get("when")).cloned(),
                     });
                 }

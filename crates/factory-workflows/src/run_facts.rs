@@ -83,6 +83,9 @@ pub enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum RunFact {
+    RouteV1 {
+        route: crate::route::Route,
+    },
     TimingV1 {
         at: Moment,
         row: usize,
@@ -100,6 +103,7 @@ pub enum RunFact {
 pub struct RunFacts {
     pub sequence: u64,
     pub tries: Vec<TryRecord>,
+    pub route: crate::route::Route,
 }
 
 impl TryRecord {
@@ -173,6 +177,12 @@ impl RunFacts {
         self.sequence += 1;
         let sequence = self.sequence;
         match fact {
+            RunFact::RouteV1 { route } => {
+                self.route.taken.extend_from_slice(&route.taken);
+                self.route.outcomes.extend_from_slice(&route.outcomes);
+                self.route.frames.clone_from(&route.frames);
+                self.route.requests.clone_from(&route.requests);
+            }
             RunFact::TimingV1 {
                 at,
                 row,
