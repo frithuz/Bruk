@@ -14,7 +14,7 @@ use factory_acp::{
 };
 use factory_module_api::agent::{
     AgentError, AgentEvent, AuthEvent, McpServerConfig, McpServerState, PermissionRequest,
-    SessionConfigOption, SessionStartRequest, ToolEvidence,
+    SessionConfigOption, SessionStartRequest, ToolCallUpdate, ToolEvidence,
 };
 use serde_json::{Map, Value, json};
 
@@ -143,6 +143,7 @@ impl AcpAdapter for CodexAdapter {
     fn event_filter(&self, _: &SessionStartRequest) -> Option<Box<dyn EventFilter>> {
         Some(Box::new(SessionReports {
             startup: StartupReports::default(),
+            results: Default::default(),
             failures: FailureReplies::new(self.failures.clone()),
         }))
     }
@@ -150,7 +151,14 @@ impl AcpAdapter for CodexAdapter {
 
 /// What a Codex session reports its own way: MCP servers that failed to start
 /// ([`StartupReports`]), and turns that failed ([`FailureReplies`]).
+#[derive(Clone, Copy)]
+enum ResultSource {
+    Terminal,
+    Mcp,
+}
+
 struct SessionReports {
+    results: HashMap<String, ResultSource>,
     startup: StartupReports,
     failures: FailureReplies,
 }
@@ -188,12 +196,103 @@ impl EventFilter for SessionReports {
     }
 
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
-        let events = self.startup.filter(update, events);
+        let mut events = self.startup.filter(update, events);
+        self.results(update, &mut events);
         self.failures.filter(update, events)
     }
 
     fn end_turn(&mut self) -> Vec<AgentEvent> {
+        self.results.clear();
         self.failures.end_turn()
+    }
+}
+
+impl SessionReports {
+    // Only documented terminal bytes for this call, and text blocks
+    // from an identified MCP result. Raw errors, links and structured
+    // payloads are never a fallback transcript.
+    fn results(&mut self, raw: &Value, events: &mut Vec<AgentEvent>) {
+        let Some(id) = raw["toolCallId"].as_str() else {
+            return;
+        };
+        let continuing = matches!(self.results.get(id), Some(ResultSource::Terminal));
+        let evidence = self.tool_evidence(raw);
+        match evidence {
+            Some(ToolEvidence::Mcp) => {
+                self.results.insert(id.into(), ResultSource::Mcp);
+            }
+            Some(ToolEvidence::Terminal { delta: Some(_), .. }) => {
+                self.results
+                    .entry(id.into())
+                    .or_insert(ResultSource::Terminal);
+            }
+            _ => {}
+        }
+        let source = self.results.get(id).copied();
+        let terminal = match evidence {
+            Some(ToolEvidence::Terminal { delta, exit_code })
+                if !matches!(source, Some(ResultSource::Mcp)) =>
+            {
+                Some((delta, exit_code))
+            }
+            _ => None,
+        };
+        if terminal.is_some_and(|(text, code)| text.is_some() || code.is_some())
+            && events
+                .iter()
+                .any(|e| matches!(e,AgentEvent::ToolCallStarted(c) if c.id==id))
+            && !events
+                .iter()
+                .any(|e| matches!(e,AgentEvent::ToolCallUpdated(u) if u.id==id))
+        {
+            events.push(AgentEvent::ToolCallUpdated(ToolCallUpdate::new(id)));
+        }
+        for event in events {
+            let AgentEvent::ToolCallUpdated(update) = event else {
+                continue;
+            };
+            if update.id != id {
+                continue;
+            }
+            if let Some((_, code)) = terminal {
+                update.exit_code = code;
+            }
+            match source {
+                Some(ResultSource::Terminal) => {
+                    // The terminal stream owns the output once it starts.
+                    update.output_text = terminal.and_then(|(text, _)| text.map(str::to_owned));
+                    update.append_output = continuing;
+                    update.unsupported_output = false;
+                }
+                Some(ResultSource::Mcp) => {
+                    if let Some(blocks) = raw["rawOutput"]["result"]["content"].as_array() {
+                        let mut output = String::new();
+                        let mut available = blocks.is_empty();
+                        for block in blocks {
+                            if block["type"] == "text"
+                                && let Some(text) = block["text"].as_str()
+                            {
+                                output.push_str(text);
+                                available = true;
+                            }
+                        }
+                        update.unsupported_output = !available;
+                        update.output_text = available.then_some(output);
+                    } else if let Some(blocks) = raw["content"].as_array() {
+                        let text: Vec<_> = blocks
+                            .iter()
+                            .filter_map(|b| {
+                                let c = &b["content"];
+                                (c["type"] == "text").then(|| c["text"].as_str()).flatten()
+                            })
+                            .collect();
+                        update.output_text =
+                            (!text.is_empty() || blocks.is_empty()).then(|| text.join("\n"));
+                    }
+                }
+                None => {}
+            }
+        }
     }
 }
 
@@ -438,6 +537,7 @@ mod tests {
         failures.start_turn();
         let filter = SessionReports {
             startup: StartupReports::default(),
+            results: Default::default(),
             failures: FailureReplies::new(failures.clone()),
         };
         (filter, failures)
@@ -597,6 +697,7 @@ mod tests {
         let failures = TurnFailures::default();
         let mut filter = SessionReports {
             startup: StartupReports::default(),
+            results: Default::default(),
             failures: FailureReplies::new(failures.clone()),
         };
         assert_eq!(

@@ -1,7 +1,8 @@
 //! One log per session and turn. Provider IDs never leave this map.
 //! Start, result and terminal status can arrive independently.
 use super::{
-    NodePath, RunnerEvent, StepEnv, StepTranscriptEntry, changed_lines, emit_live_diffs, tool_verb,
+    NodePath, RunnerEvent, StepEnv, StepTranscriptEntry, changed_lines, emit_live_diffs,
+    results::Recording, tool_verb,
 };
 use factory_module_api::agent::{FileDiff, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind};
 use factory_workflows::{
@@ -13,8 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WINDOW: Duration = Duration::from_millis(100);
-const PREVIEW_BYTES: usize = 8192;
+pub(super) const WINDOW: Duration = Duration::from_millis(100);
+pub(super) const PREVIEW_BYTES: usize = 8192;
 const PREVIEW_LINES: usize = 20;
 const MAX_PATHS: usize = 10;
 
@@ -55,12 +56,16 @@ impl Destination<'_, '_> {
 #[derive(Default)]
 pub(super) struct ToolLog {
     calls: HashMap<String, Call>,
+    recordings: HashMap<String, Recording>,
     hidden: HashSet<String>,
     dirty: HashSet<String>,
     pub deadline: Option<Instant>,
 }
 
 impl ToolLog {
+    pub fn register(&mut self, id: String, recording: Recording) {
+        self.recordings.insert(id, recording);
+    }
     pub fn hide(&mut self, id: String) {
         self.hidden.insert(id);
     }
@@ -73,7 +78,7 @@ impl ToolLog {
         if !self.new_call(&call.id) {
             return;
         }
-        let mut tool = Call::new(&to);
+        let mut tool = Call::new(&to, self.recordings.get(&call.id));
         if !call.update_only {
             tool.record.started_ms = Some(to.env.tx.now().unix_ms);
         }
@@ -96,34 +101,25 @@ impl ToolLog {
     }
 
     pub fn update(&mut self, to: Destination<'_, '_>, update: ToolCallUpdate) {
+        let id = update.id.clone();
         if self.hidden.contains(&update.id) {
             return;
         }
         let Some(tool) = self.calls.get_mut(&update.id) else {
-            let mut tool = Call::new(&to);
-            tool.apply(
-                update.title,
-                update.status,
-                update.output_text,
-                update.diffs,
-            );
-            self.insert(to, update.id, tool);
+            let mut tool = Call::new(&to, self.recordings.get(&id));
+            tool.apply(update);
+            self.insert(to, id, tool);
             return;
         };
         let done = tool.done();
         let edits = !update.diffs.is_empty();
-        if !tool.apply(
-            update.title,
-            update.status,
-            update.output_text,
-            update.diffs,
-        ) {
+        if !tool.apply(update) {
             return;
         }
         if !done && tool.done() {
             tool.record.ended_ms = Some(to.env.tx.now().unix_ms);
             to.publish(tool.entry(None), true);
-            self.dirty.remove(&update.id);
+            self.dirty.remove(&id);
             if tool.changes_files() {
                 emit_live_diffs(to.env);
             }
@@ -131,7 +127,7 @@ impl ToolLog {
             if done && edits {
                 emit_live_diffs(to.env);
             }
-            self.dirty.insert(update.id);
+            self.dirty.insert(id);
             self.deadline.get_or_insert_with(|| Instant::now() + WINDOW);
         }
     }
@@ -146,6 +142,9 @@ impl ToolLog {
     }
 
     pub fn finish(&mut self, to: Destination<'_, '_>, stopped: bool) {
+        for (id, recording) in self.recordings.drain() {
+            recording.finish(to.env, self.calls.get(&id).is_some_and(Call::done));
+        }
         for (id, mut tool) in self.calls.drain() {
             if !tool.done() || self.dirty.contains(&id) {
                 tool.record
@@ -160,7 +159,7 @@ impl ToolLog {
     }
 }
 
-fn bounded(mut text: String, bytes: usize) -> String {
+pub(super) fn bounded(mut text: String, bytes: usize) -> String {
     if text.len() > bytes {
         text.truncate(text.floor_char_boundary(bytes - 3));
         text.push('…');
@@ -180,8 +179,8 @@ struct Call {
 }
 
 impl Call {
-    fn new(to: &Destination<'_, '_>) -> Self {
-        let mut record = EntryRecord::new(EntryId::new_v4());
+    fn new(to: &Destination<'_, '_>, recording: Option<&Recording>) -> Self {
+        let mut record = EntryRecord::new(recording.map_or_else(EntryId::new_v4, |r| r.entry));
         record.child = to.child.map(str::to_owned);
         Self {
             record,
@@ -232,14 +231,21 @@ impl Call {
         }
     }
 
-    fn apply(
-        &mut self,
-        title: Option<String>,
-        status: Option<ToolCallStatus>,
-        output: Option<String>,
-        diffs: Vec<FileDiff>,
-    ) -> bool {
+    fn apply(&mut self, update: ToolCallUpdate) -> bool {
+        let ToolCallUpdate {
+            title,
+            status,
+            output_text: output,
+            diffs,
+            append_output,
+            exit_code,
+            ..
+        } = update;
         let mut changed = !diffs.is_empty();
+        if self.record.exit_code.is_none() && exit_code.is_some() {
+            self.record.exit_code = exit_code;
+            changed = true;
+        }
         if let Some(title) = title {
             let title = bounded(title, 1024);
             changed |= self.title != title;
@@ -252,9 +258,17 @@ impl Call {
             self.status = status;
         }
         if let Some(text) = output {
-            let text = bounded(text, PREVIEW_BYTES);
-            changed |= self.output != text;
-            self.output = text;
+            if append_output {
+                if !text.is_empty() && self.output.len() < PREVIEW_BYTES {
+                    self.output.push_str(&text);
+                    self.output = bounded(std::mem::take(&mut self.output), PREVIEW_BYTES);
+                    changed = true;
+                }
+            } else {
+                let text = bounded(text, PREVIEW_BYTES);
+                changed |= self.output != text;
+                self.output = text;
+            }
         }
         self.edits(diffs);
         changed

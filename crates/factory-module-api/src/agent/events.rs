@@ -171,6 +171,16 @@ pub struct ToolCallUpdate {
     /// What the tool gave back, as text for the transcript.
     #[serde(default)]
     pub output_text: Option<String>,
+    /// A delta continues the preceding result. The default is a complete
+    /// replacement snapshot, including a snapshot containing zero bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_output: bool,
+    /// The provider reported content Bruk cannot display as text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported_output: bool,
+    /// An actual command exit status, when identified by the adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
     #[serde(default)]
     pub raw_output: Option<Value>,
     #[serde(default)]
@@ -180,6 +190,12 @@ pub struct ToolCallUpdate {
 }
 
 impl ToolCallUpdate {
+    pub fn with_output_delta(mut self, text: impl Into<String>) -> Self {
+        self.append_output = true;
+        self.output_text = Some(text.into());
+        self
+    }
+
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -187,6 +203,9 @@ impl ToolCallUpdate {
             title: None,
             mcp_server: None,
             output_text: None,
+            append_output: false,
+            unsupported_output: false,
+            exit_code: None,
             raw_output: None,
             locations: Vec::new(),
             diffs: Vec::new(),

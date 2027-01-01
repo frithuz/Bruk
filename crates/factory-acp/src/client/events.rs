@@ -137,6 +137,19 @@ pub(crate) fn locations(locations: &[acp::ToolCallLocation]) -> Vec<FileLocation
         .collect()
 }
 
+// A reference to a terminal, non-text media or unknown content cannot
+// stand in for an empty result. Providers can supply terminal data later.
+fn unsupported(content: &[acp::ToolCallContent]) -> bool {
+    content.iter().any(|item| match item {
+        acp::ToolCallContent::Content(c) => !matches!(
+            c.content,
+            acp::ContentBlock::Text(_) | acp::ContentBlock::ResourceLink(_)
+        ),
+        acp::ToolCallContent::Diff(_) => false,
+        _ => true,
+    })
+}
+
 /// A tool call's text output and diffs.
 pub(crate) fn tool_content(content: &[acp::ToolCallContent]) -> (Option<String>, Vec<FileDiff>) {
     let mut text = Vec::new();
@@ -223,8 +236,9 @@ pub(crate) fn convert(update: &acp::SessionUpdate, state: &mut EventState) -> Ve
             };
             let (text, diffs) = tool_content(&call.content);
             out.push(started(&id, &info, tool_status(&call.status), &diffs));
-            if text.is_some() || call.raw_output.is_some() {
+            if text.is_some() || call.raw_output.is_some() || unsupported(&call.content) {
                 let mut update = ToolCallUpdate::new(&id);
+                update.unsupported_output = unsupported(&call.content);
                 if let Some(text) = text {
                     update = update.with_output_text(text);
                 }
@@ -268,7 +282,9 @@ pub(crate) fn convert(update: &acp::SessionUpdate, state: &mut EventState) -> Ve
                 if fields.raw_input.is_some() {
                     info.raw_input = fields.raw_input.clone();
                 }
-                info.locations.extend(new_locations.iter().cloned());
+                if fields.locations.is_some() {
+                    info.locations.clone_from(&new_locations);
+                }
             } else {
                 // An update for a call the agent never announced: announce it first.
                 out.extend(state_close(&mut state.open, &mut state.message_id));
@@ -287,8 +303,11 @@ pub(crate) fn convert(update: &acp::SessionUpdate, state: &mut EventState) -> Ve
             if let Some(title) = &fields.title {
                 event = event.with_title(title.clone());
             }
-            if let Some(text) = text {
-                event = event.with_output_text(text);
+            // ACP content replaces the previous collection, even when
+            // the replacement is empty. Omission leaves it alone.
+            if let Some(content) = fields.content.as_deref() {
+                event.unsupported_output = unsupported(content);
+                event.output_text = Some(text.unwrap_or_default());
             }
             if let Some(raw) = &fields.raw_output {
                 event = event.with_raw_output(raw.clone());

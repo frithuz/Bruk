@@ -1424,6 +1424,8 @@ fn a_failed_turn_fails_its_step_however_each_agent_reports_it() {
 
 #[path = "agent_modules/conversations.rs"]
 mod conversations;
+#[path = "agent_modules/results.rs"]
+mod results;
 #[path = "agent_modules/version_pins.rs"]
 mod version_pins;
 
@@ -1524,7 +1526,7 @@ fn observed_calls_are_live_ordered_and_replay_late_results_through_each_adapter(
         request.secret_resolver = Some(project_secret_resolver("KEY", "PRIVATE_CANARY"));
         let mut running = None;
         let mut paints = 0;
-        let events = run_with(request, |_, event| match event {
+        let (events, saved) = results::profile(request, |_, event| match event {
             RunnerEvent::TranscriptAppended { entry, .. }
                 if entry.running() && running.is_none() =>
             {
@@ -1556,6 +1558,11 @@ fn observed_calls_are_live_ordered_and_replay_late_results_through_each_adapter(
             .filter(|e| matches!(e, StepTranscriptEntry::ToolCall { .. }))
             .collect();
         assert_eq!(calls.len(), 4, "{agent} {entries:?}");
+        use factory_workflows::output::State;
+        saved.check(calls[0], State::Complete, "failure");
+        saved.check(calls[1], State::Complete, "late output");
+        saved.check(calls[2], State::Empty, "");
+        saved.check(calls[3], State::Incomplete, "");
         assert_eq!(calls[0].id(), running);
         assert!(
             matches!(calls[0],StepTranscriptEntry::ToolCall{target,status_text,output_lines,..} if target=="late [secret:KEY]" && status_text=="failed" && output_lines[0].text=="failure"),
@@ -1592,15 +1599,29 @@ fn parent_and_child_can_run_the_same_call_id_at_once() {
             let parent = turn.prompt_text()=="Do the work.";
             turn.tool_call(json!({"toolCallId":"one","title": if parent {"parent"} else {"child"},"kind":"read","status":"in_progress"}));
             let end=hand_work_to_helper(turn);
-            turn.tool_call_update(json!({"toolCallId":"one","status":if parent {"completed"} else {"failed"}}));
+            turn.tool_call_update(json!({"toolCallId":"one","status":if parent {"completed"} else {"failed"},
+                "content":[{"type":"content","content":{"type":"text","text":if parent {"step result"} else {"child result"}}}]}));
             end
         }));
-        let events = run(f.request_with(ProjectSandboxMode::WorkspaceWrite, "lead"));
+        let (events, saved) = results::profile(
+            f.request_with(ProjectSandboxMode::WorkspaceWrite, "lead"),
+            |_, _| {},
+        );
         let view = factory_runner_api::run_view_from_history("Test", "Work", 1, &events);
         let step = &view.steps[0];
         let parent=step.transcript.iter().find(|entry| matches!(entry,StepTranscriptEntry::ToolCall{target,status_text,..} if target=="parent" && status_text=="done")).unwrap();
         let child=step.subagents().next().unwrap().entries.iter().find(|entry| matches!(entry,StepTranscriptEntry::ToolCall{target,status_text,..} if target=="child" && status_text=="failed")).unwrap();
         assert_ne!(parent.id(), child.id());
+        saved.check(
+            parent,
+            factory_workflows::output::State::Complete,
+            "step result",
+        );
+        saved.check(
+            child,
+            factory_workflows::output::State::Complete,
+            "child result",
+        );
         assert!(child.record().unwrap().parent.is_some());
     }
 }

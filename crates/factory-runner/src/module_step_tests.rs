@@ -141,6 +141,7 @@ impl WorkflowStepHandler for FakePost {
                 for i in 0..245 {
                     log.info(&format!("entry {i}"));
                 }
+                log.info(&"z".repeat(200_000));
                 log.error("end of log");
                 Ok(StepExecOutcome::succeeded("complete").with_output("message_id", "saved"))
             }
@@ -1053,14 +1054,29 @@ fn pausing_after_a_write_with_a_lost_reply_requires_an_explicit_retry() {
     assert_eq!(lock(&post.requests).len(), 1);
 }
 
+#[path = "../tests/support/output.rs"]
+mod output;
+
 #[test]
 fn reopen_complete_module_and_shell_results_after_a_long_command() {
+    round_trip(None);
+}
+
+#[test]
+fn failed_module_log_writes_pause_and_resume_once() {
+    use factory_workflows::output::Failure;
+    for error in [Failure::DiskFull, Failure::Unavailable] {
+        round_trip(Some(error));
+    }
+}
+
+fn round_trip(error: Option<factory_workflows::output::Failure>) {
     use factory_storage::{JournalStore, PersistedWorkflowRun, ProjectDatabase};
     use factory_workflows::output::{State, Stream};
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
-    let (host, _post) = chat_host(temp.path(), Behaviour::LongLog);
+    let (host, post) = chat_host(temp.path(), Behaviour::LongLog);
     let path = temp.path().join("profile.db");
     let db = ProjectDatabase::open(&path).unwrap();
     let project = db
@@ -1086,7 +1102,7 @@ exit 9"#,
         temp.path().join("rt"),
         &host,
     );
-    let block = "北".repeat(3_500_000);
+    let block = "北".repeat(if error.is_none() { 3_500_000 } else { 100 });
     let data = format!("{block}middle{block}");
     fs::write(repo.join("payload"), &data).unwrap();
     let (_store, resolver) = crate::tests::api_key_resolver(API_KEY);
@@ -1112,17 +1128,28 @@ exit 9"#,
         started_at: 1,
         finished_at: None,
     };
-    let launch = crate::chart::Launch {
+    let fault = Arc::new(output::Fault {
+        folder: temp.path().into(),
+        stream: Stream::Log,
+        starts: 'z',
+        error,
+        writes: Default::default(),
+    });
+    let store = Arc::new(output::Device {
+        journal: JournalStore::new(Arc::new(Mutex::new(db)), project.id).with_initial(saved),
+        fault: fault.clone(),
+    });
+    let launch = |journal| crate::chart::Launch {
         frozen: req.catalog.charts.freeze_document(&req.workflow).unwrap(),
         registry: req.catalog.charts.registry.clone(),
-        journal: None,
-        store: Arc::new(
-            JournalStore::new(Arc::new(Mutex::new(db)), project.id).with_initial(saved),
-        ),
+        journal,
+        store: store.clone(),
         task: "notify".into(),
         input_keys: vec![],
     };
-    let (_control, rx) = crate::chart::spawn(req, launch);
+    let started = Instant::now();
+    let (_control, mut rx) = crate::chart::spawn(req.clone(), launch(None));
+    let mut paused = false;
     let mut calls = vec![];
     loop {
         let event = rx.recv_timeout(Duration::from_secs(120)).unwrap();
@@ -1145,6 +1172,24 @@ exit 9"#,
                 calls.push(*record);
             }
             RunnerEvent::RunFinished {
+                status: RunExecutionState::Paused,
+                ..
+            } => {
+                assert!(!paused);
+                paused = true;
+                let db = ProjectDatabase::open(&path).unwrap();
+                let journal = db.workflow_journal(project.id, &run).unwrap().unwrap();
+                assert_eq!(
+                    Some(journal.checkpoint().host().storage.unwrap().reason),
+                    error
+                );
+                assert_eq!(
+                    db.tool_output(project.id, &run, calls[0].id, None).state,
+                    State::Incomplete
+                );
+                rx = crate::chart::spawn(req.clone(), launch(Some(journal))).1;
+            }
+            RunnerEvent::RunFinished {
                 status, summary, ..
             } => {
                 assert_eq!(status, RunExecutionState::Succeeded, "{summary}");
@@ -1152,6 +1197,13 @@ exit 9"#,
             }
             _ => {}
         }
+    }
+    assert_eq!(paused, error.is_some());
+    assert_eq!(lock(&post.requests).len(), 1);
+    let writes = fault.writes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(writes >= 3);
+    if error.is_none() {
+        assert!(started.elapsed() >= Duration::from_millis(25 * writes as u64));
     }
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[1].exit_code, Some(9));
@@ -1178,6 +1230,7 @@ exit 9"#,
     for i in 0..245 {
         log.push_str(&format!("Info  entry {i}\n"));
     }
+    log.push_str(&format!("Info  {}\n", "z".repeat(200_000)));
     log.push_str("Error  end of log\n");
     assert_eq!(module[&Stream::Log], log);
     assert_eq!(module[&Stream::Summary], "complete");

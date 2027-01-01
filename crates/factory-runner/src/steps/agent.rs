@@ -52,6 +52,7 @@
 //! checkout back and Retry Step.
 
 mod questions;
+mod results;
 mod tools;
 use tools::{Destination, ToolLog};
 
@@ -247,6 +248,7 @@ impl PermissionPrompter for ChildPrompter {
 /// their questions to the Inbox. What they used is added to the step's once its turn is over
 /// ([`Subagents::finished`]).
 struct ChildLauncher {
+    results: results::Results,
     audit: Option<super::audit::Audit>,
     /// To the step's thread.
     signals: mpsc::Sender<Signal>,
@@ -384,7 +386,13 @@ impl SubagentLauncher for ChildLauncher {
         Some(request)
     }
 
-    fn on_event(&self, child: &SubagentChild, event: AgentEvent) {
+    fn on_event(&self, child: &SubagentChild, mut event: AgentEvent) {
+        if !self
+            .results
+            .observe(Some(&child.id), &mut event, &self.signals)
+        {
+            return;
+        }
         self.signal(ChildSignal::Event {
             child_id: child.id.clone(),
             event,
@@ -436,6 +444,7 @@ fn step_children(
         return None;
     }
     let launcher = Arc::new(ChildLauncher {
+        results: results::Results::new(env, transcript.step_index),
         audit: transcript.audit.clone(),
         signals: signals.clone(),
         agent_label: transcript.provider.label(),
@@ -505,6 +514,11 @@ fn step_children(
 /// every so often.
 enum Signal {
     Event(AgentEvent),
+    Recording {
+        child: Option<String>,
+        id: String,
+        recording: results::Recording,
+    },
     Done(Result<TurnOutcome, TurnError>),
     /// Something one of the step's subagents did (BRUK-113), shown in order with the step's own
     /// events.
@@ -633,6 +647,17 @@ impl<'a> StepTranscript<'a> {
     /// Takes in one signal from the agent or its subagents (a turn's `Done` is the caller's).
     fn hear(&mut self, env: &StepEnv<'_>, signal: Signal) {
         match signal {
+            Signal::Recording {
+                child,
+                id,
+                recording,
+            } => {
+                let tools = match child {
+                    Some(child) => &mut self.children.entry(child).or_default().tools,
+                    None => &mut self.tools,
+                };
+                tools.register(id, recording);
+            }
             Signal::Event(event) => self.on_event(env, event),
             Signal::Child(signal) => self.on_child(env, signal),
             Signal::Done(_)
@@ -1199,8 +1224,11 @@ fn run_session(
     let step_index = transcript.step_index;
     transcript.child_signed_out = None;
     let events = tx.clone();
-    let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
-        let _ = events.send(Signal::Event(event));
+    let results = results::Results::new(env, step_index);
+    let sink: Arc<dyn SessionEventSink> = Arc::new(move |mut event: AgentEvent| {
+        if results.observe(None, &mut event, &events) {
+            let _ = events.send(Signal::Event(event));
+        }
     });
     // The host wakes this thread when it cancels the turn for going quiet.
     let went_quiet = tx.clone();

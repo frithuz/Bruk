@@ -622,7 +622,13 @@ impl RunningTool {
             self.status = status;
         }
         if let Some(output) = update.output_text {
-            self.output = Some(output);
+            if update.append_output {
+                self.output
+                    .get_or_insert_with(String::new)
+                    .push_str(&output);
+            } else {
+                self.output = Some(output);
+            }
         } else if self.output.is_none()
             && let Some(raw) = update.raw_output.as_ref().filter(|raw| !raw.is_null())
         {

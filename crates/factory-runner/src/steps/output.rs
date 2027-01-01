@@ -28,27 +28,47 @@ impl RunControlHandle {
     }
 }
 
-pub(super) fn start(env: &StepEnv<'_>, step: usize, entry: EntryId) -> Option<Writer> {
-    let sink = env.store.as_ref()?.output(&env.request.run_id)?;
-    let run = env.request.run_id.clone();
-    let control = env.control.clone();
-    let tx = env.tx.clone();
-    Some(Writer::new(
-        entry,
-        Arc::new(env.redactor.clone()),
-        move |part| {
-            if let Err(reason) = sink.write(&run, part) {
-                control.pause_for_storage(
-                    &tx,
+/// Shared by all the operations of one step. Session sinks need owned
+/// handles because providers can call back on their own threads.
+pub(super) struct Source {
+    sink: Arc<dyn factory_workflows::output::Sink>,
+    run: String,
+    step: usize,
+    control: RunControlHandle,
+    tx: EventSender,
+    redactor: Arc<factory_secrets::SecretRedactor>,
+}
+
+impl Source {
+    pub fn new(env: &StepEnv<'_>, step: usize) -> Option<Self> {
+        Some(Self {
+            sink: env.store.as_ref()?.output(&env.request.run_id)?,
+            run: env.request.run_id.clone(),
+            control: env.control.clone(),
+            tx: env.tx.clone(),
+            redactor: Arc::new(env.redactor.clone()),
+            step,
+        })
+    }
+    pub fn writer(self: &Arc<Self>, entry: EntryId) -> Writer {
+        let source = self.clone();
+        Writer::new(entry, self.redactor.clone(), move |part| {
+            if let Err(reason) = source.sink.write(&source.run, part) {
+                source.control.pause_for_storage(
+                    &source.tx,
                     StoragePause {
                         entry,
-                        step,
+                        step: source.step,
                         reason,
                     },
                 );
             }
-        },
-    ))
+        })
+    }
+}
+
+pub(super) fn start(env: &StepEnv<'_>, step: usize, entry: EntryId) -> Option<Writer> {
+    Some(Arc::new(Source::new(env, step)?).writer(entry))
 }
 
 pub(super) fn finish(env: &StepEnv<'_>, writer: Writer, complete: bool) {

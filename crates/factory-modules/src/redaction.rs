@@ -9,9 +9,9 @@
 //! opened and before each turn, so it never ends up in a turn's reply. Everything else is redacted
 //! field by field.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-use factory_module_api::agent::{AgentError, AgentEvent, FileDiff, FileLocation};
+use factory_module_api::agent::{AgentError, AgentEvent, FileDiff, FileLocation, ToolCallUpdate};
 use factory_secrets::{SecretRedactor, StreamingRedactor};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -20,6 +20,7 @@ pub(crate) struct EventRedactor {
     redactor: Arc<SecretRedactor>,
     message: StreamingRedactor,
     thought: StreamingRedactor,
+    results: BTreeMap<String, StreamingRedactor>,
     message_open: bool,
     thought_open: bool,
     /// The redacted reply text of the turn so far.
@@ -34,6 +35,7 @@ impl EventRedactor {
             message: StreamingRedactor::new(Arc::clone(&redactor)),
             thought: StreamingRedactor::new(Arc::clone(&redactor)),
             redactor,
+            results: Default::default(),
             message_open: false,
             thought_open: false,
             turn_text: String::new(),
@@ -137,8 +139,23 @@ impl EventRedactor {
                 if let Some(title) = &mut update.title {
                     *title = self.redactor.redact(title);
                 }
-                if let Some(output) = &mut update.output_text {
-                    *output = self.redactor.redact(output);
+                if let Some(output) = &mut update.output_text
+                    && !self.redactor.is_empty()
+                {
+                    // Terminal status can precede the last output delta. Only
+                    // a replacement or the turn boundary closes this stream.
+                    if !update.append_output {
+                        self.results.remove(&update.id);
+                    }
+                    if update.append_output || self.redactor.needs_lookahead(output, "") {
+                        let stream = self
+                            .results
+                            .entry(update.id.clone())
+                            .or_insert_with(|| StreamingRedactor::new(self.redactor.clone()));
+                        *output = stream.push(output);
+                    } else {
+                        *output = self.redactor.redact(output);
+                    }
                 }
                 self.json(&mut update.raw_output);
                 self.locations(&mut update.locations);
@@ -187,6 +204,14 @@ impl EventRedactor {
         if self.message_open {
             out.extend(self.event(AgentEvent::MessageBoundary));
         }
+        for (id, mut result) in std::mem::take(&mut self.results) {
+            let tail = result.flush();
+            if !tail.is_empty() {
+                out.push(AgentEvent::ToolCallUpdated(
+                    ToolCallUpdate::new(id).with_output_delta(tail),
+                ));
+            }
+        }
         self.message_start = 0;
         (
             out,
@@ -222,7 +247,7 @@ fn non_empty(text: String, thought: bool) -> Vec<AgentEvent> {
 
 #[cfg(test)]
 mod tests {
-    use factory_module_api::agent::{ToolCall, ToolCallUpdate, ToolKind, UsageReport, UsageScope};
+    use factory_module_api::agent::{ToolCall, ToolKind, UsageReport, UsageScope};
 
     use super::*;
 
@@ -340,5 +365,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn keep_independent_tool_streams_until_the_last_delta() {
+        let mut redactor = redactor();
+        let delta = |id, text: &str| {
+            AgentEvent::ToolCallUpdated(ToolCallUpdate::new(id).with_output_delta(text))
+        };
+        let snapshot = |id, text: &str| {
+            AgentEvent::ToolCallUpdated(ToolCallUpdate::new(id).with_output_text(text))
+        };
+        let mut events = vec![];
+        for event in [
+            delta("a", "a"),
+            snapshot("b", "a"),
+            delta("a", "ab"),
+            snapshot("b", "ab"),
+            delta("c", &SECRET[..3]),
+            snapshot("d", &SECRET[..7]),
+            delta("c", &SECRET[3..]),
+            delta("d", &SECRET[7..]),
+        ] {
+            events.extend(redactor.event(event));
+        }
+        events.extend(redactor.finish_turn().0);
+        let mut fields = BTreeMap::<String, String>::new();
+        for event in events {
+            let AgentEvent::ToolCallUpdated(update) = event else {
+                panic!()
+            };
+            let field = fields.entry(update.id).or_default();
+            if !update.append_output {
+                field.clear()
+            }
+            field.push_str(&update.output_text.unwrap());
+        }
+        assert_eq!(fields["a"], "aab");
+        assert_eq!(fields["b"], "ab");
+        for id in ["c", "d"] {
+            assert!(!fields[id].contains(SECRET));
+            assert!(fields[id].starts_with("[secret:"));
+        }
+        assert!(redactor.finish_turn().0.is_empty());
     }
 }
