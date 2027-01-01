@@ -25,7 +25,14 @@ context: {slice: 1, pass: 0, correction: '', note: '', reason: ''}
 initial: prepare
 states:
   prepare:
-    meta: {bruk: {name: Check the brief and isolated branch}}
+    meta:
+      bruk:
+        name: Check the brief and isolated branch
+        part: "Agree on the work"
+        story:
+          doing: "checking the brief and the separate working branch"
+          done: "checked the brief and the separate working branch"
+          next: "check the brief and the separate working branch"
     invoke:
       id: prepare
       src: bruk.shell
@@ -61,11 +68,20 @@ states:
           outputs:
             brief: {path: brief.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.brief)}}
+        - description: "The branch and brief are ready"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.brief)}}
           target: preparation
-        - target: failed
+        - description: "The branch or brief is unavailable"
+          target: failed
   preparation:
-    meta: {bruk: {name: Confirm the worktree and brief}}
+    meta:
+      bruk:
+        name: Confirm the worktree and brief
+        part: "Agree on the work"
+        story:
+          doing: "waiting for you to confirm the branch and brief"
+          done: "waited for you to confirm the branch and brief"
+          next: "wait for you to confirm the branch and brief"
     invoke:
       id: preparation
       src: bruk.gate
@@ -77,13 +93,29 @@ states:
           inputs:
             brief: {from: steps.prepare.artifacts.brief, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You confirm the branch and brief"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           target: interview
-        - target: declined
+        - description: "You decline and the run ends"
+          target: declined
   declined:
+    meta:
+      bruk:
+        part: "Agree on the work"
+        story:
+          doing: "reporting that you declined the proposed work"
+          done: "reported that you declined the proposed work"
+          next: "report that you declined the proposed work"
     invoke: {id: declined, src: bruk.fail, input: {message: Start a new run with the revised brief.}}
   interview:
-    meta: {bruk: {name: Interview the operator}}
+    meta:
+      bruk:
+        name: Interview the operator
+        part: "Agree on the work"
+        story:
+          doing: "asking you about the feature"
+          done: "asked you about the feature"
+          next: "ask you about the feature"
     invoke:
       id: interview
       src: bruk.agent
@@ -121,7 +153,14 @@ states:
                   evidence: {type: array}
       onDone: {target: groom}
   groom:
-    meta: {bruk: {name: Draft the local ticket}}
+    meta:
+      bruk:
+        name: Draft the local ticket
+        part: "Agree on the work"
+        story:
+          doing: "drafting a ticket for the work"
+          done: "drafted a ticket for the work"
+          next: "draft a ticket for the work"
     entry: {type: bruk.assign, params: {field: phase, value: grooming}}
     invoke:
       id: groom
@@ -147,7 +186,14 @@ states:
             reply: {from: reply, media_type: text/plain}
       onDone: {target: grooming}
   grooming:
-    meta: {bruk: {name: Check scope and criterion IDs}}
+    meta:
+      bruk:
+        name: Check scope and criterion IDs
+        part: "Agree on the work"
+        story:
+          doing: "checking the scope and acceptance criteria"
+          done: "checked the scope and acceptance criteria"
+          next: "check the scope and acceptance criteria"
     invoke:
       id: grooming
       src: bruk.shell
@@ -177,17 +223,27 @@ states:
           outputs:
             ticket: {path: ticket.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.ticket)}}
+        - description: "The ticket passes the checks"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.ticket)}}
           actions: [{type: bruk.assign, params: {field: previous_ticket, value: "{{ event.output.artifacts.ticket }}"}}]
           target: review_ticket
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 65 && context.correction == ''"}}
+        - description: "The ticket needs its first correction"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 65 && context.correction == ''"}}
           actions:
             - {type: bruk.assign, params: {field: correction, value: "Correct rejected.txt once. {{ event.output.stderr }}"}}
             - {type: bruk.assign, params: {field: rejected, value: "{{ steps.groom.artifacts.reply }}"}}
           target: groom
-        - target: failed
+        - description: "The ticket could not be verified"
+          target: failed
   review_ticket:
-    meta: {bruk: {name: Review the ticket against intent}}
+    meta:
+      bruk:
+        name: Review the ticket against intent
+        part: "Agree on the work"
+        story:
+          doing: "comparing the ticket with what you asked for"
+          done: "compared the ticket with what you asked for"
+          next: "compare the ticket with what you asked for"
     invoke:
       id: review_ticket
       src: bruk.agent
@@ -208,7 +264,14 @@ states:
         actions: [{type: bruk.assign, params: {field: rejected, value: null}}]
         target: inspect_ticket_review
   inspect_ticket_review:
-    meta: {bruk: {name: Check ticket findings}}
+    meta:
+      bruk:
+        name: Check ticket findings
+        part: "Agree on the work"
+        story:
+          doing: "checking the ticket review for open questions"
+          done: "checked the ticket review for open questions"
+          next: "check the ticket review for open questions"
     invoke:
       id: inspect_ticket_review
       src: bruk.shell
@@ -220,24 +283,35 @@ states:
           inputs:
             findings: {from: steps.review_ticket.artifacts.findings, path: findings.json, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'clean'"}}
+        - description: "The review found no problems"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'clean'"}}
           actions:
             - {type: bruk.assign, params: {field: correction, value: ''}}
             - {type: bruk.assign, params: {field: findings, value: null}}
             - {type: bruk.reset, params: {field: pass}}
           target: ticket_approval
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'revise' && context.pass < 2"}}
+        - description: "The ticket needs another pass and one remains"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'revise' && context.pass < 2"}}
           actions:
             - {type: bruk.assign, params: {field: correction, value: ''}}
             - {type: bruk.assign, params: {field: findings, value: "{{ steps.review_ticket.artifacts.findings }}"}}
             - {type: bruk.increment, params: {field: pass}}
           target: groom
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'revise'"}}
+        - description: "The review still has concerns"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'revise'"}}
           actions: [{type: bruk.assign, params: {field: findings, value: "{{ steps.review_ticket.artifacts.findings }}"}}]
           target: resume_ticket
-        - target: failed
+        - description: "The review could not be verified"
+          target: failed
   resume_ticket:
-    meta: {bruk: {name: Inspect unresolved ticket findings}}
+    meta:
+      bruk:
+        name: Inspect unresolved ticket findings
+        part: "Agree on the work"
+        story:
+          doing: "waiting for you to inspect the remaining concerns"
+          done: "waited for you to inspect the remaining concerns"
+          next: "wait for you to inspect the remaining concerns"
     invoke:
       id: resume_ticket
       src: bruk.gate
@@ -255,7 +329,14 @@ states:
           - {type: bruk.assign, params: {field: correction, value: ''}}
         target: groom
   ticket_approval:
-    meta: {bruk: {name: Approve the local ticket}}
+    meta:
+      bruk:
+        name: Approve the local ticket
+        part: "Agree on the work"
+        story:
+          doing: "waiting for your decision on the ticket"
+          done: "waited for your decision on the ticket"
+          next: "wait for your decision on the ticket"
     invoke:
       id: ticket_approval
       src: bruk.gate
@@ -269,18 +350,28 @@ states:
             ticket: {from: steps.grooming.artifacts.ticket, media_type: application/json}
             reviews: {from: steps.review_ticket.artifacts.findings, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+        - description: "You ask for changes to the ticket"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
           actions: [{type: bruk.assign, params: {field: note, value: "{{ event.output.note ?? '' }}"}}]
           target: groom
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You approve the ticket"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           actions:
             - {type: bruk.assign, params: {field: ticket, value: "{{ steps.grooming.artifacts.ticket }}"}}
             - {type: bruk.assign, params: {field: ticket_review, value: "{{ event.output.review_id }}"}}
             - {type: bruk.assign, params: {field: note, value: ''}}
           target: checks
-        - target: failed
+        - description: "The answer is not recognized"
+          target: failed
   checks:
-    meta: {bruk: {name: Pin project checks and starting revision}}
+    meta:
+      bruk:
+        name: Pin project checks and starting revision
+        part: "Plan the tests"
+        story:
+          doing: "recording the starting revision and project checks"
+          done: "recorded the starting revision and project checks"
+          next: "record the starting revision and project checks"
     invoke:
       id: checks
       src: bruk.shell
@@ -306,12 +397,21 @@ states:
           outputs:
             checks: {path: checks.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.checks)}}
+        - description: "The starting revision and checks are recorded"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.checks)}}
           target: plan
           actions: [{type: bruk.assign, params: {field: revision, value: "{{ event.output.stdout }}"}}]
-        - target: failed
+        - description: "The checks could not be recorded"
+          target: failed
   plan:
-    meta: {bruk: {name: Map each criterion to tests and slices}}
+    meta:
+      bruk:
+        name: Map each criterion to tests and slices
+        part: "Plan the tests"
+        story:
+          doing: "planning the work and the tests for each requirement"
+          done: "planned the work and the tests for each requirement"
+          next: "plan the work and the tests for each requirement"
     entry: {type: bruk.assign, params: {field: phase, value: planning}}
     invoke:
       id: plan
@@ -341,7 +441,14 @@ states:
             reply: {from: reply, media_type: text/plain}
       onDone: {target: planning}
   planning:
-    meta: {bruk: {name: Verify slice order and complete coverage}}
+    meta:
+      bruk:
+        name: Verify slice order and complete coverage
+        part: "Plan the tests"
+        story:
+          doing: "checking the order of work and test coverage"
+          done: "checked the order of work and test coverage"
+          next: "check the order of work and test coverage"
     invoke:
       id: planning
       src: bruk.shell
@@ -370,17 +477,27 @@ states:
           outputs:
             plan: {path: plan.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.plan)}}
+        - description: "The plan covers the work in order"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.plan)}}
           actions: [{type: bruk.assign, params: {field: previous_plan, value: "{{ event.output.artifacts.plan }}"}}]
           target: review_plan
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 65 && context.correction == ''"}}
+        - description: "The plan needs its first correction"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 65 && context.correction == ''"}}
           actions:
             - {type: bruk.assign, params: {field: correction, value: "Correct rejected.txt once. {{ event.output.stderr }}"}}
             - {type: bruk.assign, params: {field: rejected, value: "{{ steps.plan.artifacts.reply }}"}}
           target: plan
-        - target: failed
+        - description: "The plan could not be verified"
+          target: failed
   review_plan:
-    meta: {bruk: {name: Review test coverage and feasibility}}
+    meta:
+      bruk:
+        name: Review test coverage and feasibility
+        part: "Plan the tests"
+        story:
+          doing: "reviewing whether the plan can work"
+          done: "reviewed whether the plan can work"
+          next: "review whether the plan can work"
     invoke:
       id: review_plan
       src: bruk.agent
@@ -403,7 +520,14 @@ states:
         actions: [{type: bruk.assign, params: {field: rejected, value: null}}]
         target: inspect_plan_review
   inspect_plan_review:
-    meta: {bruk: {name: Check plan findings}}
+    meta:
+      bruk:
+        name: Check plan findings
+        part: "Plan the tests"
+        story:
+          doing: "checking the plan review for open questions"
+          done: "checked the plan review for open questions"
+          next: "check the plan review for open questions"
     invoke:
       id: inspect_plan_review
       src: bruk.shell
@@ -415,24 +539,35 @@ states:
           inputs:
             findings: {from: steps.review_plan.artifacts.findings, path: findings.json, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'clean'"}}
+        - description: "The plan review found no problems"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'clean'"}}
           actions:
             - {type: bruk.assign, params: {field: correction, value: ''}}
             - {type: bruk.assign, params: {field: findings, value: null}}
             - {type: bruk.reset, params: {field: pass}}
           target: plan_approval
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'revise' && context.pass < 2"}}
+        - description: "The plan needs another pass and one remains"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'revise' && context.pass < 2"}}
           actions:
             - {type: bruk.assign, params: {field: correction, value: ''}}
             - {type: bruk.assign, params: {field: findings, value: "{{ steps.review_plan.artifacts.findings }}"}}
             - {type: bruk.increment, params: {field: pass}}
           target: plan
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'revise'"}}
+        - description: "The review still has concerns"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'revise'"}}
           actions: [{type: bruk.assign, params: {field: findings, value: "{{ steps.review_plan.artifacts.findings }}"}}]
           target: resume_plan
-        - target: failed
+        - description: "The review could not be verified"
+          target: failed
   resume_plan:
-    meta: {bruk: {name: Inspect unresolved plan findings}}
+    meta:
+      bruk:
+        name: Inspect unresolved plan findings
+        part: "Plan the tests"
+        story:
+          doing: "waiting for you to inspect the remaining plan concerns"
+          done: "waited for you to inspect the remaining plan concerns"
+          next: "wait for you to inspect the remaining plan concerns"
     invoke:
       id: resume_plan
       src: bruk.gate
@@ -450,7 +585,14 @@ states:
           - {type: bruk.assign, params: {field: correction, value: ''}}
         target: plan
   plan_approval:
-    meta: {bruk: {name: Approve the plan and verification commands}}
+    meta:
+      bruk:
+        name: Approve the plan and verification commands
+        part: "Plan the tests"
+        story:
+          doing: "waiting for you to review the plan and test commands"
+          done: "waited for you to review the plan and test commands"
+          next: "wait for you to review the plan and test commands"
     invoke:
       id: plan_approval
       src: bruk.gate
@@ -464,15 +606,18 @@ states:
             plan: {from: steps.planning.artifacts.plan, media_type: application/json}
             reviews: {from: steps.review_plan.artifacts.findings, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+        - description: "You ask for changes to the plan"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
           actions: [{type: bruk.assign, params: {field: note, value: "{{ event.output.note ?? '' }}"}}]
           target: plan
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You approve the plan"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           actions:
             - {type: bruk.assign, params: {field: plan, value: "{{ steps.planning.artifacts.plan }}"}}
             - {type: bruk.assign, params: {field: plan_review, value: "{{ event.output.review_id }}"}}
           target: infrastructure
-        - target: failed
+        - description: "The answer is not recognized"
+          target: failed
 
   # One editor and one set of checks keep corrections, review passes and manual rechecks on the same path.
   infrastructure:
@@ -485,7 +630,14 @@ states:
           value: Reuse the existing test harness or add just the fixtures needed by the plan. Leave product behavior alone.
     always: {target: edit}
   slice_start:
-    meta: {bruk: {name: Select the next slice}}
+    meta:
+      bruk:
+        name: Select the next slice
+        part: "Build and check each part"
+        story:
+          doing: "choosing the next part to work on"
+          done: "chose the next part to work on"
+          next: "choose the next part to work on"
     invoke:
       id: slice_start
       src: bruk.shell
@@ -506,9 +658,11 @@ states:
           outputs:
             active: {path: active.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.active)}}
+        - description: "The next part is ready"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.active)}}
           target: red
-        - target: failed
+        - description: "The next part could not be selected"
+          target: failed
   red:
     entry:
       - {type: bruk.assign, params: {field: phase, value: red}}
@@ -552,7 +706,14 @@ states:
             before fixing the code.
     always: {target: edit}
   edit:
-    meta: {bruk: {name: Implement the approved phase}}
+    meta:
+      bruk:
+        name: Implement the approved phase
+        part: "Build and check each part"
+        story:
+          doing: "updating the code for the current phase"
+          done: "updated the code for the current phase"
+          next: "update the code for the current phase"
     invoke:
       id: edit
       src: bruk.agent
@@ -593,7 +754,14 @@ states:
             reply: {from: reply, media_type: text/plain}
       onDone: {target: inspect}
   inspect:
-    meta: {bruk: {name: Check the change against the working plan}}
+    meta:
+      bruk:
+        name: Check the change against the working plan
+        part: "Build and check each part"
+        story:
+          doing: "comparing the change with the plan"
+          done: "compared the change with the plan"
+          next: "compare the change with the plan"
     invoke:
       id: inspect
       src: bruk.shell
@@ -663,11 +831,20 @@ states:
             working: {path: working.json, media_type: application/json, required: false}
             diff: {path: changes.diff, media_type: text/plain, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+        - description: "The change matches the plan"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
           target: verify
-        - target: rejected
+        - description: "The change fails inspection"
+          target: rejected
   verify:
-    meta: {bruk: {name: Run tests and verify the build}}
+    meta:
+      bruk:
+        name: Run tests and verify the build
+        part: "Build and check each part"
+        story:
+          doing: "running the tests and build checks"
+          done: "ran the tests and build checks"
+          next: "run the tests and build checks"
     invoke:
       id: verify
       src: bruk.shell
@@ -723,19 +900,29 @@ states:
           outputs:
             processes: {path: processes.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.processes) && context.phase == 'targeted'"}}
+        - description: "The targeted edit passes and needs an integration check"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.processes) && context.phase == 'targeted'"}}
           actions:
             - {type: bruk.assign, params: {field: regression, value: "{{ steps.inspect.artifacts.candidate }}"}}
             - {type: bruk.assign, params: {field: failure, value: null}}
             - {type: bruk.assign, params: {field: correction, value: ''}}
             - {type: bruk.assign, params: {field: rejected, value: null}}
           target: integration
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.processes)}}
+        - description: "The checks finish with a test record"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.processes)}}
           target: reviewers
-        - target: rejected
+        - description: "The checks do not pass"
+          target: rejected
 
   reviewers:
-    meta: {bruk: {name: Review the checked change in parallel}}
+    meta:
+      bruk:
+        name: Review the checked change in parallel
+        part: "Build and check each part"
+        story:
+          doing: "reviewing the design and test coverage in parallel"
+          done: "reviewed the design and test coverage in parallel"
+          next: "review the design and test coverage in parallel"
     invoke:
       id: reviewers
       src: composite/builtin/review-local-change
@@ -752,7 +939,14 @@ states:
             working: {from: steps.inspect.artifacts.working, media_type: application/json}
       onDone: {target: reviews}
   reviews:
-    meta: {bruk: {name: Collect findings and check for a hold}}
+    meta:
+      bruk:
+        name: Collect findings and check for a hold
+        part: "Build and check each part"
+        story:
+          doing: "collecting the findings from both reviews"
+          done: "collected the findings from both reviews"
+          next: "collect the findings from both reviews"
     invoke:
       id: reviews
       src: bruk.shell
@@ -785,26 +979,40 @@ states:
           outputs:
             reviews: {path: reviews.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code != 0 || !exists(event.output.artifacts.reviews)"}}
+        - description: "The review records are missing or invalid"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code != 0 || !exists(event.output.artifacts.reviews)"}}
           target: failed
-        - guard: {type: bruk.when, params: {expr: "event.output.stdout == 'findings'"}}
+        - description: "The reviewers found concerns"
+          guard: {type: bruk.when, params: {expr: "event.output.stdout == 'findings'"}}
           actions:
             - {type: bruk.assign, params: {field: findings, value: "{{ event.output.artifacts.reviews }}"}}
             - {type: bruk.increment, params: {field: pass}}
             - {type: bruk.assign, params: {field: correction, value: ''}}
           target: follow_up
-        - guard: {type: bruk.when, params: {expr: "event.output.stdout == 'hold'"}}
+        - description: "The reviewers need your decision"
+          guard: {type: bruk.when, params: {expr: "event.output.stdout == 'hold'"}}
           target: hold
-        - guard: {type: bruk.when, params: {expr: "event.output.stdout == 'clean'"}}
+        - description: "The reviewers found no problems"
+          guard: {type: bruk.when, params: {expr: "event.output.stdout == 'clean'"}}
           target: advance
-        - target: failed
+        - description: "The review result is unclear"
+          target: failed
   follow_up:
     always:
-      - guard: {type: bruk.when, params: {expr: context.pass % 3 == 0}}
+      - description: "This is the third pass in a set of three"
+        guard: {type: bruk.when, params: {expr: context.pass % 3 == 0}}
         target: hold
-      - target: revise
+      - description: "Another revision is due"
+        target: revise
   hold:
-    meta: {bruk: {name: Inspect this phase}}
+    meta:
+      bruk:
+        name: Inspect this phase
+        part: "Build and check each part"
+        story:
+          doing: "waiting for your decision on this phase"
+          done: "waited for your decision on this phase"
+          next: "wait for your decision on this phase"
     invoke:
       id: hold
       src: bruk.gate
@@ -825,17 +1033,28 @@ states:
             diff: {from: steps.inspect.artifacts.diff, media_type: text/plain, required: false}
             processes: {from: steps.verify.artifacts.processes, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'continue' && steps.reviews.stdout == 'findings'"}}
+        - description: "You choose Continue with open findings to address"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'continue' && steps.reviews.stdout == 'findings'"}}
           target: revise
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'continue'"}}
+        - description: "You choose Continue without open findings"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'continue'"}}
           target: advance
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'redo' && trim(event.output.note) != ''"}}
+        - description: "You choose Redo phase and give a reason"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'redo' && trim(event.output.note) != ''"}}
           actions: [{type: bruk.assign, params: {field: note, value: "{{ event.output.note }}"}}]
           target: revise
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'polish' && exists(steps.inspect.artifacts.candidate)"}}
+        - description: "You choose Polish manually with a version ready to edit"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'polish' && exists(steps.inspect.artifacts.candidate)"}}
           target: polish
-        - {target: hold, reenter: true}
+        - {description: "The choice needs a note or a version to edit, so you are asked again", target: hold, reenter: true}
   polish:
+    meta:
+      bruk:
+        part: "Build and check each part"
+        story:
+          doing: "waiting for your manual edits before checking again"
+          done: "waited for your manual edits before checking again"
+          next: "wait for your manual edits before checking again"
     invoke:
       id: polish
       src: bruk.gate
@@ -847,13 +1066,15 @@ states:
         target: inspect
   rejected:
     always:
-      - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 65 && context.correction == ''"}}
+      - description: "A first correction is possible for this check"
+        guard: {type: bruk.when, params: {expr: "event.output.exit_code == 65 && context.correction == ''"}}
         actions:
           - {type: bruk.assign, params: {field: correction, value: "Correct this once. {{ event.output.stderr }}"}}
           - {type: bruk.assign, params: {field: rejected, value: "{{ steps.edit.artifacts.reply ?? null }}"}}
           - {type: bruk.assign, params: {field: failure, value: "{{ event.output.artifacts.processes ?? null }}"}}
         target: revise
-      - target: failed
+      - description: "The change cannot be corrected here"
+        target: failed
   revise:
     entry: {type: bruk.assign, params: {field: manual, value: false}}
     always: {target: edit}
@@ -870,7 +1091,14 @@ states:
     always: {target: checkpoint}
 
   checkpoint:
-    meta: {bruk: {name: Commit only the reviewed tree}}
+    meta:
+      bruk:
+        name: Commit only the reviewed tree
+        part: "Build and check each part"
+        story:
+          doing: "saving the reviewed changes in a local commit"
+          done: "saved the reviewed changes in a local commit"
+          next: "save the reviewed changes in a local commit"
     invoke:
       id: checkpoint
       src: bruk.shell
@@ -941,34 +1169,49 @@ states:
             implementation: {path: implementation.json, media_type: application/json, required: false}
             working: {path: working.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.implementation)}}
+        - description: "The reviewed version is saved"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.implementation)}}
           actions:
             - {type: bruk.assign, params: {field: revision, value: "{{ event.output.stdout }}"}}
             - {type: bruk.assign, params: {field: history, value: "{{ event.output.artifacts.implementation }}"}}
           target: next_phase
-        - target: failed
+        - description: "The reviewed version could not be saved"
+          target: failed
   next_phase:
     always:
-      - guard: {type: bruk.when, params: {expr: "context.phase == 'infrastructure'"}}
+      - description: "Setup is complete"
+        guard: {type: bruk.when, params: {expr: "context.phase == 'infrastructure'"}}
         target: slice_start
-      - guard: {type: bruk.when, params: {expr: "context.phase == 'red'"}}
+      - description: "The failing tests are ready"
+        guard: {type: bruk.when, params: {expr: "context.phase == 'red'"}}
         target: green
-      - guard: {type: bruk.when, params: {expr: "context.phase == 'green'"}}
+      - description: "The new code passes its tests"
+        guard: {type: bruk.when, params: {expr: "context.phase == 'green'"}}
         target: refactor
-      - guard: {type: bruk.when, params: {expr: "context.phase == 'refactor'"}}
+      - description: "The cleanup is complete"
+        guard: {type: bruk.when, params: {expr: "context.phase == 'refactor'"}}
         actions:
           - {type: bruk.assign, params: {field: rework, value: null}}
           - {type: bruk.assign, params: {field: reason, value: ''}}
         target: remaining
-      - guard: {type: bruk.when, params: {expr: "context.phase == 'integration'"}}
+      - description: "The parts have been checked together"
+        guard: {type: bruk.when, params: {expr: "context.phase == 'integration'"}}
         actions:
           - {type: bruk.assign, params: {field: reason, value: ''}}
           - {type: bruk.assign, params: {field: regression, value: null}}
           - {type: bruk.assign, params: {field: warning, value: ''}}
         target: review_bundle
-      - target: failed
+      - description: "The phase is unknown"
+        target: failed
   remaining:
-    meta: {bruk: {name: Check for another slice}}
+    meta:
+      bruk:
+        name: Check for another slice
+        part: "Build and check each part"
+        story:
+          doing: "checking whether any work remains"
+          done: "checked whether any work remains"
+          next: "check whether any work remains"
     invoke:
       id: remaining
       src: bruk.shell
@@ -981,15 +1224,25 @@ states:
           inputs:
             working: {from: steps.checkpoint.artifacts.working, path: working.json, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'more'"}}
+        - description: "Another part remains"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'more'"}}
           actions: [{type: bruk.increment, params: {field: slice}}]
           target: slice_start
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'integrate'"}}
+        - description: "All parts are ready to check together"
+          guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && event.output.stdout == 'integrate'"}}
           target: integration
-        - target: failed
+        - description: "The remaining work could not be determined"
+          target: failed
 
   review_bundle:
-    meta: {bruk: {name: Summarize the cumulative local change}}
+    meta:
+      bruk:
+        name: Summarize the cumulative local change
+        part: "Review the complete change"
+        story:
+          doing: "preparing a summary of the local changes"
+          done: "prepared a summary of the local changes"
+          next: "prepare a summary of the local changes"
     invoke:
       id: review_bundle
       src: bruk.shell
@@ -1012,11 +1265,20 @@ states:
             diff: {path: changes.diff, media_type: text/plain}
             summary: {path: summary.md, media_type: text/markdown}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+        - description: "The summary is ready"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
           target: implementation_review
-        - target: failed
+        - description: "The summary could not be prepared"
+          target: failed
   implementation_review:
-    meta: {bruk: {name: Review the implementation}}
+    meta:
+      bruk:
+        name: Review the implementation
+        part: "Review the complete change"
+        story:
+          doing: "waiting for your decision on the complete change"
+          done: "waited for your decision on the complete change"
+          next: "wait for your decision on the complete change"
     invoke:
       id: implementation_review
       src: bruk.gate
@@ -1040,16 +1302,26 @@ states:
             summary: {from: steps.review_bundle.artifacts.summary, media_type: text/markdown}
             diff: {from: steps.review_bundle.artifacts.diff, media_type: text/plain}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You choose Approve implementation"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           target: approve_local
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'targeted'"}}
+        - description: "You choose Targeted edit to review a correction"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'targeted'"}}
           target: targeted_review
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'back_to_red' && trim(event.output.note) != ''"}}
+        - description: "You choose Back to RED and give a reason"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'back_to_red' && trim(event.output.note) != ''"}}
           actions: [{type: bruk.assign, params: {field: reason, value: "{{ event.output.note }}"}}]
           target: back_to_red
-        - {target: implementation_review, reenter: true}
+        - {description: "The choice needs a reason, so you are asked again", target: implementation_review, reenter: true}
   back_to_red:
-    meta: {bruk: {name: Reopen the current slice}}
+    meta:
+      bruk:
+        name: Reopen the current slice
+        part: "Review the complete change"
+        story:
+          doing: "reopening this part with failing tests"
+          done: "reopened this part with failing tests"
+          next: "reopen this part with failing tests"
     invoke:
       id: back_to_red
       src: bruk.shell
@@ -1063,12 +1335,21 @@ states:
           outputs:
             rework: {path: rework.json, media_type: application/json}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.rework)}}
+        - description: "The work is ready for new failing tests"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.rework)}}
           actions: [{type: bruk.assign, params: {field: rework, value: "{{ event.output.artifacts.rework }}"}}]
           target: slice_start
-        - target: failed
+        - description: "The work could not be reopened"
+          target: failed
   targeted_review:
-    meta: {bruk: {name: Request a test-first correction}}
+    meta:
+      bruk:
+        name: Request a test-first correction
+        part: "Review the complete change"
+        story:
+          doing: "waiting for you to describe a focused correction or approve"
+          done: "waited for you to describe a focused correction or approve"
+          next: "wait for you to describe a focused correction or approve"
     invoke:
       id: targeted_review
       src: bruk.gate
@@ -1085,17 +1366,27 @@ states:
             summary: {from: steps.review_bundle.artifacts.summary, media_type: text/markdown}
             diff: {from: steps.review_bundle.artifacts.diff, media_type: text/plain}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+        - description: "You ask for a focused correction"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
           actions:
             - {type: bruk.assign, params: {field: phase, value: targeted}}
             - {type: bruk.assign, params: {field: task, value: 'Add only a failing regression test. Return tests with path, test and failure diagnostic.'}}
             - {type: bruk.assign, params: {field: reason, value: "{{ event.output.note }}"}}
           target: edit
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You approve the current version"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           target: approve_local
-        - target: failed
+        - description: "The answer is not recognized"
+          target: failed
   approve_local:
-    meta: {bruk: {name: Retain the approved local revision}}
+    meta:
+      bruk:
+        name: Retain the approved local revision
+        part: "Review the complete change"
+        story:
+          doing: "saving your approval for this exact local version"
+          done: "saved your approval for this exact local version"
+          next: "save your approval for this exact local version"
     invoke:
       id: approve_local
       src: bruk.shell
@@ -1142,16 +1433,26 @@ states:
           outputs:
             approval: {path: approval.json, media_type: application/json, required: false}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.approval) && event.output.stdout == context.revision}}
+        - description: "The local version matches the review and approval is recorded"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0 && exists(event.output.artifacts.approval) && event.output.stdout == context.revision}}
           actions:
             - {type: bruk.assign, params: {field: approval, value: "{{ event.output.artifacts.approval }}"}}
             - {type: bruk.assign, params: {field: approved_revision, value: "{{ event.output.stdout }}"}}
           target: done
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 75}}
+        - description: "The review needs to be checked again"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 75}}
           actions: [{type: bruk.assign, params: {field: warning, value: "{{ event.output.stderr }}"}}]
           target: implementation_review
-        - target: failed
+        - description: "Approval could not be recorded"
+          target: failed
   failed:
+    meta:
+      bruk:
+        part: "Review the complete change"
+        story:
+          doing: "reporting why the local change could not be completed"
+          done: "reported why the local change could not be completed"
+          next: "report why the local change could not be completed"
     invoke:
       id: failed
       src: bruk.fail

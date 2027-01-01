@@ -15,7 +15,13 @@ meta:
 initial: review
 states:
   review:
-    meta: {bruk: {name: Review changes}}
+    meta:
+      bruk:
+        name: Review changes
+        story:
+          doing: "reviewing the proposed changes"
+          done: "reviewed the proposed changes"
+          next: "review the proposed changes"
     invoke:
       id: review_diff
       src: bruk.agent
@@ -32,7 +38,13 @@ states:
           {{ inputs.focus }}
       onDone: {target: decision}
   decision:
-    meta: {bruk: {name: Review findings}}
+    meta:
+      bruk:
+        name: Review findings
+        story:
+          doing: "waiting for you to review the findings"
+          done: "waited for you to review the findings"
+          next: "wait for you to review the findings"
     invoke:
       id: review_decision
       src: bruk.gate
@@ -43,17 +55,31 @@ states:
 
           {{ steps.review_diff.output }}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You approve posting the findings"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           target: post
-        - target: declined
+        - description: "You decline and the run ends"
+          target: declined
   post:
-    meta: {bruk: {name: Post findings}}
+    meta:
+      bruk:
+        name: Post findings
+        story:
+          doing: "posting the findings on the pull request"
+          done: "posted the findings on the pull request"
+          next: "post the findings on the pull request"
     invoke:
       id: post_findings
       src: bruk.comment
       input: {body: "{{ steps.review_diff.output }}"}
       onDone: {target: done}
   declined:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that you declined to post the findings"
+          done: "reported that you declined to post the findings"
+          next: "report that you declined to post the findings"
     invoke:
       id: declined
       src: bruk.fail

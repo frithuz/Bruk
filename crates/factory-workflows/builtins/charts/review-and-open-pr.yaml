@@ -10,22 +10,42 @@ meta:
 initial: review
 states:
   review:
-    meta: {bruk: {name: Review gate}}
+    meta:
+      bruk:
+        name: Review gate
+        story:
+          doing: "waiting for your decision on opening a pull request"
+          done: "waited for your decision on opening a pull request"
+          next: "wait for your decision on opening a pull request"
     invoke:
       id: review_gate
       src: bruk.gate
       input: {prompt: Review the diff and approve before opening a pull request.}
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You approve opening a pull request"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           target: publish
-        - target: declined
+        - description: "You decline and the run ends"
+          target: declined
   declined:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that you declined publication"
+          done: "reported that you declined publication"
+          next: "report that you declined publication"
     invoke:
       id: declined
       src: bruk.fail
       input: {message: "Review not approved. {{ steps.review_gate.output }}"}
   publish:
-    meta: {bruk: {name: Open pull request}}
+    meta:
+      bruk:
+        name: Open pull request
+        story:
+          doing: "opening or reuse a pull request"
+          done: "opened or reuse a pull request"
+          next: "open or reuse a pull request"
     invoke:
       id: open_pr
       src: bruk.shell
@@ -63,16 +83,30 @@ states:
             END { if (url == "") exit 1; print url }
           ' || { echo "GitHub CLI returned no pull request URL." >&2; exit 1; }
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+        - description: "The pull request command succeeds"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
           target: done
-        - target: pr_failed
+        - description: "The command fails"
+          target: pr_failed
       onError: {target: pr_error}
   pr_failed:
+    meta:
+      bruk:
+        story:
+          doing: "reporting the publication failure"
+          done: "reported the publication failure"
+          next: "report the publication failure"
     invoke:
       id: pr_failed
       src: bruk.fail
       input: {message: "Opening the pull request exited with status {{ steps.open_pr.exit_code }}."}
   pr_error:
+    meta:
+      bruk:
+        story:
+          doing: "reporting why publication could not start"
+          done: "reported why publication could not start"
+          next: "report why publication could not start"
     invoke:
       id: pr_error
       src: bruk.fail

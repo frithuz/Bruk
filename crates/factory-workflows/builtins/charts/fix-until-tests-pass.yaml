@@ -18,7 +18,13 @@ context: {attempt: 0}
 initial: implement
 states:
   implement:
-    meta: {bruk: {name: Implement fix}}
+    meta:
+      bruk:
+        name: Implement fix
+        story:
+          doing: "writing the fix"
+          done: "wrote the fix"
+          next: "write the fix"
     entry: [{type: bruk.increment, params: {field: attempt}}]
     invoke:
       id: implement
@@ -33,22 +39,38 @@ states:
           {{ steps.run_tests.stderr ?? '' }}
       onDone: {target: test}
   test:
-    meta: {bruk: {name: Run tests}}
+    meta:
+      bruk:
+        name: Run tests
+        story:
+          doing: "running the tests against the fix"
+          done: "ran the tests against the fix"
+          next: "run the tests against the fix"
     invoke:
       id: run_tests
       src: bruk.shell
       input: {command: "{{ inputs.test_command }}"}
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+        - description: "The tests pass"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
           target: done
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 126 || event.output.exit_code == 127}}
+        - description: "The command cannot run or cannot be found (exit 126 or 127), so repairs are skipped"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 126 || event.output.exit_code == 127}}
           target: report
-        - guard: {type: bruk.attempts_left, params: {field: attempt, limit: 5}}
+        - description: "The tests fail before the fifth attempt and the command can run"
+          guard: {type: bruk.attempts_left, params: {field: attempt, limit: 5}}
           target: implement
-        - target: report
+        - description: "The tests still fail on the fifth attempt"
+          target: report
       onError: {target: launch_error}
   report:
-    meta: {bruk: {name: Report failure}}
+    meta:
+      bruk:
+        name: Report failure
+        story:
+          doing: "posting the test failure on the issue"
+          done: "posted the test failure on the issue"
+          next: "post the test failure on the issue"
     invoke:
       id: report_failure
       src: bruk.comment
@@ -56,11 +78,23 @@ states:
         body: "Automated fix stopped without passing tests. Latest test output:\n\n{{ steps.run_tests.stderr }}"
       onDone: {target: failed}
   failed:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that the tests did not pass"
+          done: "reported that the tests did not pass"
+          next: "report that the tests did not pass"
     invoke:
       id: test_failure
       src: bruk.fail
       input: {message: "Tests failed after {{ context.attempt }} attempts."}
   launch_error:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that the test command could not start"
+          done: "reported that the test command could not start"
+          next: "report that the test command could not start"
     invoke:
       id: launch_failure
       src: bruk.fail

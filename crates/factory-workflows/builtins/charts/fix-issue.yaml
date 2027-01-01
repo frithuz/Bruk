@@ -16,7 +16,13 @@ context: {round: 0}
 initial: plan
 states:
   plan:
-    meta: {bruk: {name: Read issue & plan}}
+    meta:
+      bruk:
+        name: Read issue & plan
+        story:
+          doing: "planning a fix for the issue"
+          done: "planned a fix for the issue"
+          next: "plan a fix for the issue"
     invoke:
       id: read_plan
       src: bruk.agent
@@ -27,7 +33,13 @@ states:
           {{ inputs.issue }}
       onDone: {target: fix}
   fix:
-    meta: {bruk: {name: Fix until tests pass}}
+    meta:
+      bruk:
+        name: Fix until tests pass
+        story:
+          doing: "testing a fix for the problem"
+          done: "tested a fix for the problem"
+          next: "test a fix for the problem"
     invoke:
       id: fix_loop
       src: composite/fix-until-tests-pass
@@ -36,7 +48,13 @@ states:
         test_command: "{{ inputs.test_command }}"
       onDone: {target: polish}
   polish:
-    meta: {bruk: {name: Polish for review}}
+    meta:
+      bruk:
+        name: Polish for review
+        story:
+          doing: "preparing the fix for review"
+          done: "prepared the fix for review"
+          next: "prepare the fix for review"
     entry: [{type: bruk.increment, params: {field: round}}]
     invoke:
       id: polish
@@ -53,20 +71,35 @@ states:
           {{ steps.review_gate.output ?? '' }}
       onDone: {target: review}
   review:
-    meta: {bruk: {name: Review gate}}
+    meta:
+      bruk:
+        name: Review gate
+        story:
+          doing: "waiting for your review of the fix"
+          done: "waited for your review of the fix"
+          next: "wait for your review of the fix"
     invoke:
       id: review_gate
       src: bruk.gate
       input:
         prompt: Review the diff. Approve to open a pull request, or request changes with a note for the implementer.
       onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
+        - description: "You approve publication"
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'approve'"}}
           target: publish
-        - guard: {type: bruk.attempts_left, params: {field: round, limit: 3}}
+        - description: "You ask for changes before the third review"
+          guard: {type: bruk.attempts_left, params: {field: round, limit: 3}}
           target: polish
-        - target: report
+        - description: "You decline on the last round, so the run reports the decision and ends"
+          target: report
   report:
-    meta: {bruk: {name: Report review}}
+    meta:
+      bruk:
+        name: Report review
+        story:
+          doing: "posting the last review note on the issue"
+          done: "posted the last review note on the issue"
+          next: "post the last review note on the issue"
     invoke:
       id: report_review
       src: bruk.comment
@@ -74,12 +107,24 @@ states:
         body: "The review didn't pass after 3 rounds. The last note:\n\n{{ steps.review_gate.output }}"
       onDone: {target: exhausted}
   exhausted:
+    meta:
+      bruk:
+        story:
+          doing: "reporting that the review limit was reached"
+          done: "reported that the review limit was reached"
+          next: "report that the review limit was reached"
     invoke:
       id: exhausted
       src: bruk.fail
       input: {message: "Review did not pass after 3 attempts. {{ steps.review_gate.output }}"}
   publish:
-    meta: {bruk: {name: Open pull request}}
+    meta:
+      bruk:
+        name: Open pull request
+        story:
+          doing: "opening a pull request for the fix"
+          done: "opened a pull request for the fix"
+          next: "open a pull request for the fix"
     invoke:
       id: open_pr
       src: bruk.shell
@@ -117,16 +162,30 @@ states:
             END { if (url == "") exit 1; print url }
           ' || { echo "GitHub CLI returned no pull request URL." >&2; exit 1; }
       onDone:
-        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+        - description: "The pull request command succeeds"
+          guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
           target: done
-        - target: pr_failed
+        - description: "The command fails"
+          target: pr_failed
       onError: {target: pr_error}
   pr_failed:
+    meta:
+      bruk:
+        story:
+          doing: "reporting why the pull request did not open"
+          done: "reported why the pull request did not open"
+          next: "report why the pull request did not open"
     invoke:
       id: pr_failed
       src: bruk.fail
       input: {message: "Opening the pull request exited with status {{ steps.open_pr.exit_code }}."}
   pr_error:
+    meta:
+      bruk:
+        story:
+          doing: "reporting why publication could not start"
+          done: "reported why publication could not start"
+          next: "report why publication could not start"
     invoke:
       id: pr_error
       src: bruk.fail

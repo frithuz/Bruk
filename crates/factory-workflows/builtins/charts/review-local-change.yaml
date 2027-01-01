@@ -27,6 +27,12 @@ states:
         initial: read
         states:
           read:
+            meta:
+              bruk:
+                story:
+                  doing: "checking how the design fits the plan"
+                  done: "checked how the design fits the plan"
+                  next: "check how the design fits the plan"
             invoke:
               id: review_design
               src: bruk.agent
@@ -53,6 +59,12 @@ states:
         initial: read
         states:
           read:
+            meta:
+              bruk:
+                story:
+                  doing: "checking whether the tests cover the change"
+                  done: "checked whether the tests cover the change"
+                  next: "check whether the tests cover the change"
             invoke:
               id: review_tests
               src: bruk.agent
