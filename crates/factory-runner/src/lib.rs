@@ -1096,6 +1096,7 @@ fn preflight_workflow_secrets(
         ResolvedSecrets::default()
     };
 
+    env.redact_resolved(&resolved);
     if !resolved.failures.is_empty() {
         let mut msgs = Vec::new();
         for failure in resolved.failures.values() {
@@ -1114,8 +1115,6 @@ fn preflight_workflow_secrets(
             msgs.join("; ")
         )));
     }
-    env.redact_resolved(&resolved);
-
     Ok(())
 }
 

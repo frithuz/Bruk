@@ -1616,6 +1616,18 @@ impl ProjectDatabase {
         Ok(out)
     }
 
+    /// Header metadata without deserializing the displayed transcript twice.
+    pub fn run_started_at(&self, id: &str) -> Result<Option<i64>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT started_at FROM workflow_runs WHERE id=?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Loads run `run_id`'s record, its view with it, to open a run that ended; `None` when
     /// SQLite has no run of that id.
     pub fn get_workflow_run_by_id(

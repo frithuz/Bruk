@@ -329,6 +329,7 @@ pub(crate) fn set_app_state(loaded: AppState) {
         workspace().set(loaded.workspace);
         runs_overview().set(loaded.runs_overview);
         run_views().set(loaded.run_views);
+        crate::run_page::reset();
         chats().set(loaded.chats);
         queues().set(loaded.queues);
         dashboard().set(loaded.dashboard);

@@ -1314,6 +1314,65 @@ fn stop_saved_is_committed_once_and_legacy_journals_stay_unobserved() {
 }
 
 #[test]
+fn the_first_title_and_frozen_words_are_redacted_before_live_or_saved_display() {
+    let yaml = r#"
+id: test
+initial: check
+states:
+  check:
+    meta: {bruk: {name: Inspect PRIVATE_CANARY, story: {doing: checking PRIVATE_CANARY}}}
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: 'echo checked'}
+      onDone: {target: done}
+  done: {type: final}
+"#;
+    for pause in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Memory::default());
+        let (mut req, mut launch) = launch_for(dir.path(), yaml, &store);
+        req.secret_resolver =
+            Some(crate::tests::project_secret_resolver("KEY", "PRIVATE_CANARY").1);
+        launch.task = "Issue title with PRIVATE_CANARY".into();
+        if pause {
+            let control = RunControlHandle::new();
+            control.pause();
+            let (_, rx) = launch::spawn_with_control(req, launch, control);
+            let paused = rx.into_iter().collect::<Vec<_>>();
+            assert!(matches!(
+                paused.last(),
+                Some(RunnerEvent::RunFinished {
+                    status: RunExecutionState::Paused,
+                    ..
+                })
+            ));
+            assert!(
+                !serde_json::to_string(&paused)
+                    .unwrap()
+                    .contains("PRIVATE_CANARY")
+            );
+            (req, launch) = launch_for(dir.path(), yaml, &store);
+            req.secret_resolver =
+                Some(crate::tests::project_secret_resolver("KEY", "PRIVATE_CANARY").1);
+            launch.journal = Some(store.0.lock().unwrap().last().unwrap().clone());
+        }
+        let events = launch_events(req, launch);
+        for observed in [&events, &*store.1.lock().unwrap()] {
+            let view = run_view_from_history("app", "test", 1, observed);
+            let task = view.facts.task.as_deref().unwrap();
+            assert!(task.starts_with("Issue title with "));
+            assert!(view.chart.is_some());
+            assert!(
+                !serde_json::to_string(observed)
+                    .unwrap()
+                    .contains("PRIVATE_CANARY")
+            );
+        }
+    }
+}
+
+#[test]
 fn live_gate_times_and_saved_observations_agree() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Memory::default());
@@ -1336,6 +1395,7 @@ states:
         view.facts,
         run_view_from_history("app", "test", 1, &events).facts
     );
+    assert_eq!(view.facts.task.as_deref(), Some("original"));
     let attempt = &view.facts.tries[0];
     let description = factory_workflows::run_description::Description::from_view(&view);
     assert_eq!(description.visits[0].actor.as_deref(), Some("You"));

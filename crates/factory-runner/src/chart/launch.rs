@@ -366,9 +366,6 @@ fn execute(
             is_isolated_worktree: host.is_isolated_worktree,
             steps: vec![],
         });
-        let _ = tx.send(RunnerEvent::ChartStarted {
-            diagram: diagram.clone(),
-        });
     }
     let started = Instant::now();
     let start_ms = host.elapsed_ms;
@@ -448,23 +445,37 @@ fn execute(
         failed_step_index: None,
         limit: request.parallel_steps,
     };
+    // The initial save drains the title and diagram. Apply the same
+    // display redaction as to later observations before that drain.
+    let ready = d.held.is_none() && failure.is_none() && !d.env.control.is_paused();
+    if ready && let Err(e) = preflight_workflow_secrets(&mut d.env, d.session.execution.frozen()) {
+        failure = Some(e.to_string());
+    }
+    // A hold before preflight should neither read the keychain nor
+    // publish unverified text. It can supply the same frozen words
+    // on the first resume, before any step has started.
+    if (!resumed || request.resume.is_none() || d.host.rows.is_empty())
+        && ((ready && failure.is_none())
+            || request.secret_resolver.is_none()
+            || !crate::needs_environment(d.session.execution.frozen()))
+    {
+        let _ = d.env.tx.send(RunnerEvent::ChartStarted {
+            diagram: d.diagram.clone(),
+        });
+    }
     d.save(Phase::Running)?;
-    if d.held.is_none() && failure.is_none() && !d.env.control.is_paused() {
-        if let Err(e) = preflight_workflow_secrets(&mut d.env, d.session.execution.frozen()) {
-            failure = Some(e.to_string())
-        } else {
-            if request.pull_request.is_some() && request.resume.is_none() {
-                steps::emit_live_diffs(&d.env);
-            }
-            d.trace.executing(resumed);
-            if let Err(error) = d.drive() {
-                // As on interruption, a concurrent fork can temporarily
-                // retain the file even after this worker has returned.
-                lease
-                    .unlock()
-                    .map_err(|_| "Cannot release workflow lease")?;
-                return Err(error);
-            }
+    if ready && failure.is_none() && !d.env.control.is_paused() {
+        if request.pull_request.is_some() && request.resume.is_none() {
+            steps::emit_live_diffs(&d.env);
+        }
+        d.trace.executing(resumed);
+        if let Err(error) = d.drive() {
+            // As on interruption, a concurrent fork can temporarily
+            // retain the file even after this worker has returned.
+            lease
+                .unlock()
+                .map_err(|_| "Cannot release workflow lease")?;
+            return Err(error);
         }
     }
     d.terminal(failure, lease)

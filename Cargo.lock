@@ -2150,6 +2150,7 @@ dependencies = [
 name = "factory-ui-workflows"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "factory-config",
  "factory-module-api",
  "factory-store",

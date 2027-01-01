@@ -164,7 +164,7 @@ impl ProjectRun {
 }
 
 /// `secs` ago, in words: `just now`, `5 min ago`, `3 hr ago`, `2 days ago`.
-fn ago(secs: i64) -> String {
+pub fn ago(secs: i64) -> String {
     match secs.max(0) {
         0..60 => "just now".to_owned(),
         secs @ 60..3600 => format!("{} min ago", secs / 60),

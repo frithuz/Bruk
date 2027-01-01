@@ -90,11 +90,57 @@ impl<'a> Driver<'a> {
 
     fn flush_events(&mut self) -> Result<(), String> {
         for (at, mut event) in self.events.try_iter() {
-            if let RunnerEvent::ChartStarted { diagram } = &mut event {
-                diagram.redact(&|word| self.env.redactor.redact(word));
+            let redact = |word: &str| {
+                let word = self.env.redactor.redact(word);
+                match &self.env.request.secret_resolver {
+                    Some(resolver) => resolver.handled_secrets().redact(&word),
+                    None => word,
+                }
+            };
+            match &mut event {
+                RunnerEvent::ChartStarted { diagram } => diagram.redact(&redact),
+                RunnerEvent::StepStarted { title, .. }
+                | RunnerEvent::StepSkipped { title, .. }
+                | RunnerEvent::McpProblem {
+                    step_title: title, ..
+                }
+                | RunnerEvent::McpServerFailed {
+                    step_title: title, ..
+                }
+                | RunnerEvent::SecretProblem {
+                    step_title: title, ..
+                }
+                | RunnerEvent::McpServersBlocked {
+                    step_title: title, ..
+                }
+                | RunnerEvent::SessionOpenTimedOut {
+                    step_title: title, ..
+                }
+                | RunnerEvent::PermissionRequested {
+                    step_title: title, ..
+                }
+                | RunnerEvent::QuestionsRequested {
+                    step_title: title, ..
+                }
+                | RunnerEvent::ApprovalRequested {
+                    step_title: title, ..
+                } => *title = redact(title),
+                RunnerEvent::StepStatusChanged {
+                    planned: Some(step),
+                    ..
+                } => step.title = redact(&step.title),
+                _ => {}
             }
             self.recording.identify(&self.host.rows, at, &mut event);
-            let fact = self.recording.observe(&self.host.rows, at, &event);
+            let fact = if matches!(event, RunnerEvent::ChartStarted { .. }) {
+                Some(RunnerEvent::Recorded {
+                    fact: Box::new(factory_workflows::run_facts::RunFact::ContextV1 {
+                        task: redact(&self.host.task),
+                    }),
+                })
+            } else {
+                self.recording.observe(&self.host.rows, at, &event)
+            };
             for event in std::iter::once(event).chain(fact) {
                 self.batch
                     .push(event.to_history_json().map_err(|e| e.to_string())?);

@@ -100,6 +100,7 @@ impl RunDeletion {
 
 fn forget(db: &Mutex<ProjectDatabase>, deleted: &RunRemovalImpact) {
     let id = &deleted.id;
+    crate::run_page::forget(id);
     update_app_state(|s| {
         s.core
             .deleted_runs

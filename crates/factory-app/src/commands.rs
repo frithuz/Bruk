@@ -22,6 +22,14 @@ pub(crate) struct BuiltinCommand {
     pub(crate) run: fn(),
 }
 
+impl From<store::run_page::Command> for BuiltinCommand {
+    fn from(action: store::run_page::Command) -> Self {
+        Self::new(action.id, action.label, action.perform)
+            .shortcut(action.shortcut)
+            .keywords(&["run", "view"])
+    }
+}
+
 impl BuiltinCommand {
     const fn new(id: &'static str, title: &'static str, run: fn()) -> Self {
         Self {
@@ -216,6 +224,16 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_page_palette_uses_the_same_reserved_keys_as_the_menu() {
+        for (i, action) in store::run_page::COMMANDS.into_iter().enumerate() {
+            assert!(store::BUILTIN_SHORTCUTS.contains(&action.shortcut));
+            let command = BuiltinCommand::from(action);
+            assert!(command.matches_query("run"));
+            assert_eq!(command.shortcut_label(), Some(format!("⌘{}", i + 1)));
+        }
+    }
 
     #[test]
     fn every_builtin_command_shortcut_is_one_of_bruks_and_shows_as_macos_does() {

@@ -88,6 +88,9 @@ pub enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum RunFact {
+    ContextV1 {
+        task: String,
+    },
     OutputV1 {
         seal: crate::output::Seal,
     },
@@ -122,6 +125,7 @@ pub enum RunFact {
 #[serde(default)]
 pub struct RunFacts {
     pub sequence: u64,
+    pub task: Option<String>,
     pub storage: Option<crate::output::StoragePause>,
     pub tries: Vec<TryRecord>,
     pub route: crate::route::Route,
@@ -201,6 +205,7 @@ impl RunFacts {
         self.sequence += 1;
         let sequence = self.sequence;
         match fact {
+            RunFact::ContextV1 { task } => self.task = Some(task.clone()),
             RunFact::OutputV1 { .. } => {}
             RunFact::StorageV1 { pause } => self.storage = *pause,
             RunFact::FinalMessageV1 { attempt, text } => {

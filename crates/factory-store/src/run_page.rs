@@ -1,0 +1,339 @@
+//! Session-only navigation. The displayed run, a historical selection
+//! and the runner's live steering target have independent identities.
+pub use crate::runs::project_runs::ago;
+use crate::{
+    audit::active_run_id,
+    runs::{registry::runner_registry, view::run_views},
+};
+use factory_workflows::run_description::{EntryKey, StepKey, VisitId};
+use nsh_core::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Main {
+    #[default]
+    Story,
+    Route,
+    Timeline,
+}
+impl Main {
+    pub const ALL: [Self; 3] = [Self::Story, Self::Route, Self::Timeline];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Story => "Story",
+            Self::Route => "Route map",
+            Self::Timeline => "Timeline",
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Story => "story",
+            Self::Route => "route",
+            Self::Timeline => "timeline",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    Step(StepKey),
+    Visit(VisitId),
+    Gate(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Activity {
+    All,
+    Entry(EntryKey),
+    Step(StepKey),
+    Visit(VisitId),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Main(Main),
+    Activity(Activity),
+    /// Final/live changes, or the exact gate occurrence being reviewed.
+    Changes(Option<String>),
+    Module(String),
+}
+impl Screen {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Main(main) => main.label(),
+            Self::Activity(_) => "Activity",
+            Self::Changes(_) => "Changes",
+            Self::Module(name) => name,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    pub run: String,
+    pub screen: Screen,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Run(Destination, Option<Selection>),
+    Inbox(String),
+}
+#[derive(Clone, Default)]
+struct Navigation {
+    main: Main,
+    current: Option<Destination>,
+    history: Vec<Origin>,
+    selected: BTreeMap<String, Selection>,
+    find: u64,
+}
+impl Navigation {
+    fn at(&self, id: &str) -> Destination {
+        self.current
+            .as_ref()
+            .filter(|d| d.run == id)
+            .cloned()
+            .unwrap_or_else(|| Destination {
+                run: id.into(),
+                screen: Screen::Main(self.main),
+            })
+    }
+    fn show(&mut self, from: Origin, to: Destination) {
+        if let Origin::Run(d, _) = &from {
+            if d == &to {
+                return;
+            }
+            if self.current.as_ref().is_some_and(|c| c.run != d.run) {
+                self.history.clear();
+            }
+        } else {
+            self.history.clear();
+        }
+        self.history.push(from);
+        self.current = Some(to);
+    }
+    fn origin(&self, id: &str) -> Origin {
+        Origin::Run(self.at(id), self.selected.get(id).cloned())
+    }
+    fn select(&mut self, id: String, what: Option<Selection>) {
+        if let Some(selected) = what {
+            self.selected.insert(id, selected);
+        } else {
+            self.selected.remove(&id);
+        }
+    }
+}
+fn nav() -> Signal<Navigation> {
+    global::<Navigation>()
+}
+pub fn main_view() -> Main {
+    nav().with(|n| n.main)
+}
+pub fn screen() -> Screen {
+    let id = active_run_id().unwrap_or_default();
+    nav().with(|n| n.at(&id).screen)
+}
+pub fn selection() -> Option<Selection> {
+    let id = active_run_id()?;
+    nav().with(|n| n.selected.get(&id).cloned())
+}
+pub fn select(what: Option<Selection>) {
+    if let Some(id) = active_run_id() {
+        nav().update(|n| n.select(id, what));
+    }
+}
+pub fn switch(main: Main) {
+    nav().update(|n| {
+        n.main = main;
+        n.current = None;
+        n.history.clear();
+    });
+}
+
+pub fn open(screen: Screen) {
+    let Some(run) = active_run_id() else { return };
+    if let Screen::Module(name) = &screen {
+        crate::set_workflow_run_tab(factory_workflows::RunDetailTab::Module(name.clone()));
+    }
+    nav().update(|n| n.show(n.origin(&run), Destination { run, screen }));
+}
+
+/// Resolve the exact run before changing any destination. A deleted
+/// record must never be replaced by the latest run of that workflow.
+fn reveal(id: &str) -> bool {
+    if active_run_id().as_deref() != Some(id)
+        || crate::active_view() != crate::ActiveView::WorkflowRun
+    {
+        crate::open_workflow_run_by_id(id);
+    }
+    active_run_id().as_deref() == Some(id) && crate::active_view() == crate::ActiveView::WorkflowRun
+}
+pub fn follow(to: Destination, selection: Option<Selection>, inbox: Option<String>) -> bool {
+    let from = inbox
+        .map(Origin::Inbox)
+        .or_else(|| active_run_id().map(|id| nav().with_untracked(|n| n.origin(&id))));
+    batch(|| {
+        if !reveal(&to.run) {
+            return false;
+        }
+        nav().update(|n| {
+            if let Some(origin) = from {
+                n.show(origin, to.clone());
+            } else {
+                n.history.clear();
+                n.current = Some(to.clone());
+            }
+            n.select(to.run, selection);
+        });
+        true
+    })
+}
+pub fn return_label() -> String {
+    let run = active_run_id();
+    nav().with(|n| {
+        match n.history.last().filter(|_| {
+            n.current
+                .as_ref()
+                .is_some_and(|d| Some(&d.run) == run.as_ref())
+        }) {
+            Some(Origin::Inbox(_)) => "Back to Inbox".into(),
+            Some(Origin::Run(origin, _)) => format!("Back to {}", origin.screen.label()),
+            None => format!("Back to {}", n.main.label()),
+        }
+    })
+}
+pub fn back() {
+    batch(|| {
+        let origin = nav().with_untracked(|n| n.history.last().cloned());
+        match origin {
+            Some(Origin::Inbox(id)) => {
+                nav().update(|n| {
+                    n.history.clear();
+                    n.current = None;
+                });
+                crate::open_inbox_for_request(&id);
+            }
+            Some(Origin::Run(dest, selected)) => {
+                if reveal(&dest.run) {
+                    if let Screen::Module(name) = &dest.screen {
+                        crate::set_workflow_run_tab(factory_workflows::RunDetailTab::Module(
+                            name.clone(),
+                        ));
+                    }
+                    nav().update(|n| {
+                        n.history.pop();
+                        n.select(dest.run.clone(), selected);
+                        n.current = Some(dest);
+                    });
+                }
+            }
+            None => switch(main_view()),
+        }
+    });
+}
+pub fn find() {
+    if matches!(screen(), Screen::Activity(_)) {
+        nav().update(|n| n.find = n.find.wrapping_add(1));
+    }
+}
+pub fn find_revision() -> u64 {
+    nav().with(|n| n.find)
+}
+
+/// Scrolling a pane should never invalidate the page or move focus.
+#[derive(Clone, Default)]
+pub struct Memory {
+    pub scroll: BTreeMap<String, Point<Points>>,
+    pub folds: BTreeSet<String>,
+    pub drafts: BTreeMap<String, String>,
+    pub focus: BTreeMap<String, String>,
+}
+#[derive(Clone, Default)]
+struct Memories(BTreeMap<String, Memory>);
+pub fn recall<T>(id: &str, f: impl FnOnce(&Memory) -> T) -> T {
+    global::<Memories>().with_untracked(|m| match m.0.get(id) {
+        Some(memory) => f(memory),
+        None => f(&Memory::default()),
+    })
+}
+pub fn remember(id: &str, f: impl FnOnce(&mut Memory)) {
+    global::<Memories>().update(|m| f(m.0.entry(id.into()).or_default()));
+}
+pub(crate) fn reset() {
+    nav().set(Navigation::default());
+    global::<Memories>().set(Memories::default());
+}
+pub(crate) fn forget(id: &str) {
+    global::<Memories>().update(|m| {
+        m.0.remove(id);
+    });
+    nav().update(|n| {
+        n.selected.remove(id);
+        if n.current.as_ref().is_some_and(|d| d.run == id) {
+            n.current = None;
+            n.history.clear();
+        }
+        n.history
+            .retain(|o| !matches!(o,Origin::Run(dest,_) if dest.run==id));
+    });
+}
+
+pub fn started_at(id: &str) -> Option<i64> {
+    if let Some(at) = runner_registry()
+        .lock()
+        .ok()?
+        .active_runs
+        .get(id)
+        .map(|r| r.record.started_at)
+    {
+        return Some(at);
+    }
+    if let Some(at) = run_views().with_untracked(|v| {
+        v.demo_runs
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.started_at)
+    }) {
+        return Some(at);
+    }
+    crate::artifacts::database()?
+        .lock()
+        .ok()?
+        .run_started_at(id)
+        .ok()
+        .flatten()
+}
+
+pub struct Command {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub perform: fn(),
+}
+pub const COMMANDS: [Command; 5] = [
+    Command {
+        id: "run-story",
+        label: "Story",
+        shortcut: "mod+1",
+        perform: || switch(Main::Story),
+    },
+    Command {
+        id: "run-route-map",
+        label: "Route Map",
+        shortcut: "mod+2",
+        perform: || switch(Main::Route),
+    },
+    Command {
+        id: "run-timeline",
+        label: "Timeline",
+        shortcut: "mod+3",
+        perform: || switch(Main::Timeline),
+    },
+    Command {
+        id: "run-activity",
+        label: "Activity",
+        shortcut: "mod+4",
+        perform: || open(Screen::Activity(Activity::All)),
+    },
+    Command {
+        id: "run-changes",
+        label: "Changes",
+        shortcut: "mod+5",
+        perform: || open(Screen::Changes(None)),
+    },
+];

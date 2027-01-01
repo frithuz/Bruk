@@ -5,6 +5,7 @@ pub mod agent_editor;
 pub mod agents;
 pub mod chart_diagram;
 pub mod chart_editor;
+pub mod run_page;
 pub mod runs;
 mod table;
 pub mod workflow_run;
