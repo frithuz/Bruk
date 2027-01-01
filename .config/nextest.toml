@@ -5,7 +5,7 @@
 # passing test wrote to stdout and stderr. Pick one with `--profile verbose` or
 # `NEXTEST_PROFILE=debug`, or through pnpm with `VERBOSE=1 pnpm test` or `DEBUG=1 pnpm test`.
 
-# Nextest writes to target/nextest/<profile>/junit.xml. Give each additional
+# JUnit and Perfetto reports share target/nextest/<profile>/. Give each
 # invocation in the same job its own directory, even for the two help runs.
 [profile]
 ci-help-headless = { inherits = "ci" }
@@ -73,6 +73,13 @@ threads-required = 2
 filter = 'package(factory-desktop) & binary(=upgrade)'
 test-group = 'upgrade'
 
+# The pnpm scripts select local by default. Keep bare nextest runs (including
+# concurrent stress copies) from writing into the same report directory.
+[profile.local.junit]
+path = "junit.xml"
+store-failure-output = false
+report-skipped = "all"
+
 # CI uses the same report as a local timing run, with the full runner budget.
 [profile.ci]
 inherits = "timings"
@@ -80,17 +87,14 @@ test-threads = "num-cpus"
 
 # Finish the suite so one failure doesn't truncate its JUnit report.
 [profile.timings]
+inherits = "local"
 fail-fast = false
 
-# Leave captured stdout and stderr in the log when a test fails.
-[profile.timings.junit]
-path = "junit.xml"
-store-failure-output = false
-report-skipped = "all"
-
 [profile.verbose]
+inherits = "local"
 status-level = "pass"
 
 [profile.debug]
+inherits = "local"
 status-level = "pass"
 success-output = "immediate"

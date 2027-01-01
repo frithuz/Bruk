@@ -287,7 +287,7 @@ them all on for development.
 ## Tests
 
 Run the workspace with `pnpm test`. For one crate, use
-`pnpm exec cargo nextest run -p factory-manual`. The Rust test scripts use nextest so
+`pnpm exec bash scripts/nextest.sh -p factory-manual`. The Rust test scripts use nextest so
 each test runs in its own process, including UI flows that change global state.
 
 Besides unit tests, `factory-app` has headless UI tests that drive the app without a window. Git in
@@ -307,8 +307,11 @@ to each nextest invocation. Cargo build jobs and threads inside a test are separ
 The scheduling rules live in `.config/nextest.toml`. Give tests that use several CPUs extra
 slots, group tests that compete for the same resource, and start long waits early. For example,
 tests that call `package_example` share Cargo's build lock and belong in the `cargo` group.
-To compare local runs, `pnpm test --profile timings` writes individual durations and skips to
-`target/nextest/timings/junit.xml` with the local thread budget.
+
+`pnpm test` writes `junit.xml` and `trace.json` to `target/nextest/local/` and Cargo's build
+report to `target/cargo-timings/cargo-timing.html`. The `verbose` and `debug` profiles write
+their own reports under `target/nextest/<profile>/`. Use `--profile timings` to finish the
+whole suite even after a failure.
 
 CI's macOS job builds the workspace and its tests once, and the help and startup checks run the
 executables from that build. Cargo reuses a crate only when its features and profile match, and
@@ -317,17 +320,25 @@ target through `--workspace`, and the job sets debug info on the dev profile, wh
 profile inherits. The build has the test hooks turned on. `pnpm -C scripts lint:desktop` checks the app
 without them.
 
-Download JUnit reports from the workflow run's artifacts. Each nextest invocation
-in a job uses a separate profile in `.config/nextest.toml` so the reports can coexist
-under `target/nextest/<profile>/junit.xml`. A failed run can have partial results.
+Download JUnit reports and Perfetto traces from the workflow run's artifacts. Each nextest
+invocation in a job uses a separate profile in `.config/nextest.toml` so the reports can
+coexist under `target/nextest/<profile>/`. A failed run can have partial results.
 
 - `macos-test-timings-<attempt>` includes the workspace, headless help, desktop help
   and native SDK archive delivery reports, plus `cargo-timing.html` for the workspace build.
 - `linux-test-timings-<attempt>` covers licenses, core telemetry, Langfuse and Langfuse S3.
 - `release-test-timings-<platform>-<attempt>` covers the verifier on each release platform.
 
-JUnit records individual test durations and skips. The registry's task durations
-also include time waiting for pnpm's Cargo slot.
+JUnit records individual test durations and reasons for skips. Open `trace.json` in
+[Perfetto](https://ui.perfetto.dev/) to see which tests ran together and when slots sat idle.
+Each row represents a nextest slot. The trace covers test execution only. The registry's
+task durations also include time waiting for pnpm's Cargo slot.
+
+The test scripts enable [nextest recording](https://nexte.st/docs/features/record-replay-rerun/).
+The recording includes captured output and stays in nextest's local store. Replay a local run
+with `NEXTEST_USER_CONFIG_FILE=.config/nextest-record.toml pnpm exec cargo nextest replay -R <uuid>`
+using the UUID from JUnit. CI uploads only the reports and traces, which can include failure
+descriptions.
 
 GitHub sometimes has no macOS runner to give a job and cancels it after about 15 minutes. The Retry
 macOS workflow asks again, up to five attempts in all, unless the branch has a newer run.

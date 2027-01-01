@@ -1,0 +1,7 @@
+# nextest treats recording as a user setting. scripts/nextest.sh selects
+# this file only for runs that produce timing reports.
+[experimental]
+record = true
+
+[record]
+enabled = true

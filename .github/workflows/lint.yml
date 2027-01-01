@@ -118,10 +118,12 @@ jobs:
         if: always() && env.RUSTC_WRAPPER != ''
         run: pnpm exec sccache --show-stats
 
-      - name: Upload nextest JUnit reports
+      - name: Upload nextest JUnit reports and Perfetto traces
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-test-timings-${{ github.run_attempt }}
-          path: target/nextest/ci*/junit.xml
+          path: |
+            target/nextest/ci*/junit.xml
+            target/nextest/ci*/trace.json
           if-no-files-found: error
