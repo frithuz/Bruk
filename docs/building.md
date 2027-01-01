@@ -144,8 +144,9 @@ the current checkout. A failed audit blocks the commit.
 Each [pipeline](../pnpm-workspace.yaml) runs its tasks in the selected packages that
 define them. For example, `pnpm telemetry` checks both the exporter and the client.
 `pnpm --filter @bruk/langfuse run test:telemetry` selects the exporter alone. Filtered
-runs and pipelines follow `dependsOn`. CI uses direct package scripts when it already
-has the build, so the SDK checks can share one set of executables.
+runs and pipelines follow `dependsOn`. The `test-macos` pipeline shares one build of the
+standalone examples across the SDK and conformance checks. The job sets `BRUK_TEST_MODULES`
+to a fresh path for that build so parallel checks use the same executables.
 
 `pnpm pipeline` performs a frozen install and selects projects affected since
 `origin/main`. The root lists the private packages as `workspace:*` development dependencies
@@ -165,8 +166,9 @@ The default pipeline targets a macOS development checkout. CI also runs Linux ch
 selects a commit range and audits workflows with a GitHub token. Checks that need a
 packaged app, the Collector or a live service are opt-in.
 
-On pushes to `main`, `lint-checks` and `lint-linux` publish [pipeline runs](https://registry.frithuz.dev/-/pnpr/v0/pipeline)
-to the Frithuz registry using `PNPR_TOKEN` from the `CI Cache Write` environment. The summary
+On pushes to `main`, `lint-checks`, `lint-linux` and `test-macos` publish
+[pipeline runs](https://registry.frithuz.dev/-/pnpr/v0/pipeline) to the Frithuz registry
+using `PNPR_TOKEN` from the `CI Cache Write` environment. The summary
 and task events include failed checks. Pull requests skip reporting. A missing token on `main`
 or a failed upload produces a warning and leaves the pipeline exit status unchanged.
 

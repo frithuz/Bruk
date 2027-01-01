@@ -78,6 +78,18 @@ expect_lint_runs() {
     (task("test:startup:dev").dependsOn == task("test:help:desktop").dependsOn)'
 }
 
+@test "macOS CI shares the SDK build and gates only the workspace checks on nextest's build" {
+  plan native-modules --full > "$BATS_TEST_TMPDIR/native"
+  plan test-macos --full | jq -e --slurpfile native "$BATS_TEST_TMPDIR/native" '
+    def after($deps): map(select(.dependsOn == $deps) | .script) | sort;
+    (map(select(.project == "examples/native-module")) == $native[0]) and
+    (map(select(.project != "examples/native-module")) |
+      after([]) == ["build:tests", "lint", "lint:desktop", "test:ci:scripts", "test:rustfs"] and
+      after([{project: "scripts", script: "build:tests"}]) == [
+        "test:ci:help:desktop", "test:ci:help:headless", "test:ci:startup:dev", "test:ci:workspace"
+      ])'
+}
+
 @test "offline and Linux checks select the right Langfuse consumers" {
   plan telemetry --full | jq -e '
     [ .[] | select(.script == "test:telemetry").project ] | sort ==

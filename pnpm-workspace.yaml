@@ -193,6 +193,15 @@ tasks:
   test:help:desktop: { dependsOn: [^test:help:desktop, build:workspace], concurrencyGroup: cargo }
   test:startup:dev: { dependsOn: [^test:startup:dev, build:workspace], concurrencyGroup: cargo }
 
+  # On macOS CI, nextest builds both help executables with the workspace
+  # tests. Only a failed build should block these four checks.
+  build:tests: *cargo
+  test:ci:workspace: &built-tests { dependsOn: [build:tests], concurrencyGroup: cargo }
+  test:ci:help:headless: *built-tests
+  test:ci:help:desktop: *built-tests
+  test:ci:startup:dev: *built-tests
+  test:ci:scripts: *cargo
+
 # CI uses --full because Cargo dependencies cross pnpm project boundaries.
 # Each task name runs in every selected package that implements it.
 pipelines:
@@ -227,6 +236,23 @@ pipelines:
     - test:rustfs
     - test:telemetry:core
     - test:langfuse
+  test-macos:
+    - test:native-sdk:host
+    - test:native-sdk:relay
+    - test:native-sdk:vault
+    - test:native-sdk:archive
+    - test:native-sdk:delivery
+    - test:module-conformance:checks
+    - lint
+    # Check the shipping app without the workspace tests' hooks.
+    - lint:desktop
+    - test:rustfs
+    - test:ci:workspace
+    - test:ci:help:headless
+    - test:ci:help:desktop
+    - test:ci:startup:dev
+    # The workspace suite includes the Rust script tests.
+    - test:ci:scripts
   scripts:
     - test:scripts:bats
     - test:scripts:rust
