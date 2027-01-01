@@ -11,9 +11,17 @@ if ! command -v cargo-nextest >/dev/null 2>&1; then
   exit 1
 fi
 
-# Respect an explicit profile, including the JUnit profiles used by CI.
+# Some suites run both locally and in CI. Only select their JUnit profile
+# in CI, so the same pnpm command still leaves two CPUs free locally.
+ci_profile=ci
+if [[ ${1:-} == --ci-profile ]]; then
+  ci_profile=$2
+  shift 2
+fi
 if [[ -z "${NEXTEST_PROFILE:-}" ]]; then
-  if [[ -n "${DEBUG:-}" ]]; then
+  if [[ "${CI:-}" == true || "${CI:-}" == 1 ]]; then
+    export NEXTEST_PROFILE="$ci_profile"
+  elif [[ -n "${DEBUG:-}" ]]; then
     export NEXTEST_PROFILE=debug
   elif [[ -n "${VERBOSE:-}" ]]; then
     export NEXTEST_PROFILE=verbose
@@ -21,7 +29,7 @@ if [[ -z "${NEXTEST_PROFILE:-}" ]]; then
 fi
 
 # A misspelled name can go unnoticed when another filter still matches.
-# Use only options shared by list and run here (set threads via NEXTEST_TEST_THREADS).
+# Use only options shared by list and run here.
 if [[ ${1:-} == --expect-count ]]; then
   expected=$2
   shift 2

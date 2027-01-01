@@ -20,7 +20,6 @@ setup() {
   if [[ "$(cat build-channel 2>/dev/null)" != release ]]; then echo release > build-channel; fi
   unset CARGO_BUILD_BUILD_DIR
   export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=3 CARGO_NET_OFFLINE=true
-  export NEXTEST_TEST_THREADS=2
   export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=none CARGO_TERM_COLOR=never
 }
 

@@ -18,28 +18,72 @@ ci-langfuse-s3 = { inherits = "ci" }
 
 [profile.default]
 status-level = "fail"
+# Leave two logical CPUs available locally, including with verbose and debug.
+test-threads = -2
 
-# These build the standalone examples in examples/native-module with Cargo, which would each start
-# rustc processes of their own beside the other tests, or wait on each other's build lock. One runs at
-# a time, whatever the thread count. A new test that calls `package_example` belongs here too; in
-# factory-app's flows, a name that starts with `packaged_` puts it here.
 [test-groups]
 cargo = { max-threads = 1 }
+rustfs = { max-threads = 2 }
+upgrade = { max-threads = 2 }
 
+# Tests calling package_example share the standalone workspace's Cargo build lock.
+# Start the queue early so the first build overlaps unrelated tests.
 [[profile.default.overrides]]
 filter = '''
 (package(factory-app) & test(/::packaged_/))
 | (package(factory-modules) & test(=standalone_relay_and_direct_otlp_have_independent_grants_and_lifetimes))
 | (package(factory-storage) & test(=native_and_builtin_with_one_profile_across_disconnects_and_restarts))
+| (package(factory-test-support) & test(=packaged_archive_over_stdio))
+| (package(factory-bundle) & test(/^packaged_(archive|archive_collector|routes|viewer)$/))
 '''
 test-group = 'cargo'
+priority = 100
+
+# The receiver exercises real 5s and 10s timeouts. Start it while other
+# binaries still have work to do, especially on runners with many cores.
+[[profile.default.overrides]]
+filter = 'package(factory-test-support) & binary(=module_receive)'
+priority = 90
+
+# Starting many disposable RustFS servers at once slows each one down.
+# Start the longer store checks first and leave slots for unrelated work.
+[[profile.default.overrides]]
+filter = 'package(factory-store) & test(/^artifacts::access::tests::links::/)'
+test-group = 'rustfs'
+priority = 80
+
+[[profile.default.overrides]]
+filter = '''
+(package(factory-modules) & test(/^langfuse_s3_tests::/))
+| (package(factory-test-support) & test(/^rustfs::/))
+'''
+test-group = 'rustfs'
+
+# The worktree race starts 16 creators and 8 removers together. Each DMG
+# test compiles the Swift tool. Both can use more than one CPU per test.
+[[profile.default.overrides]]
+filter = '''
+(package(factory-modules) & test(=workspace::tests::many_copies_of_one_repository_made_at_once_while_others_go_all_succeed))
+| (package(factory-bundle) & binary(=dmg))
+'''
+threads-required = 2
+
+# Each upgrade fixture copies and signs an entire Release app in its own directory.
+[[profile.default.overrides]]
+filter = 'package(factory-desktop) & binary(=upgrade)'
+test-group = 'upgrade'
+
+# CI uses the same report as a local timing run, with the full runner budget.
+[profile.ci]
+inherits = "timings"
+test-threads = "num-cpus"
 
 # Finish the suite so one failure doesn't truncate its JUnit report.
-[profile.ci]
+[profile.timings]
 fail-fast = false
 
-# Leave captured stdout and stderr in the job log when a test fails.
-[profile.ci.junit]
+# Leave captured stdout and stderr in the log when a test fails.
+[profile.timings.junit]
 path = "junit.xml"
 store-failure-output = false
 report-skipped = "all"

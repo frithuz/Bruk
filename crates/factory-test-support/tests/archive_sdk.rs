@@ -178,7 +178,10 @@ fn export(host: &mut Host, archive: &mut Archive, case: Case, first: &[u8]) -> R
         case,
         Case::Inventory | Case::RefusedCommit | Case::BadAcknowledgement | Case::Complete
     ) {
-        let body = json!({"version":1,"artifact":delivery()["manifest"],"contents":contents});
+        // The standalone example serializes sorted keys even when the host's
+        // workspace build enables serde_json's preserve_order feature.
+        let mut body = json!({"version":1,"artifact":delivery()["manifest"],"contents":contents});
+        body.sort_all_objects();
         http(host, archive, case, None, &serde_json::to_vec(&body)?)?;
     }
     let expected = match case {

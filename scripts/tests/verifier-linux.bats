@@ -83,7 +83,7 @@ download() {
   [[ $status -eq 0 ]]
   cat > expected <<EOF
 build --locked --offline --release --target $HOST_ARCH-unknown-linux-gnu -p factory-verify --bin bruk-verify --message-format=json-render-diagnostics
-nextest run --profile ci --locked --offline -p factory-verify --test command --test-threads 1 $name
+nextest run --profile ci --locked --offline -p factory-verify --test command $name
 EOF
   diff -u expected calls
   [[ "$(ls -A "$VERIFIER_DIST")" == "$name"$'\n'"$name.sha256" ]]

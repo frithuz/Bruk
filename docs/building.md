@@ -298,8 +298,17 @@ run from a terminal with `RUST_LOG` set, the app also echoes matching log record
 Most of the time goes to building. Every test binary that uses the app links all of it, so
 `factory-app`'s flows are the modules of one binary, `tests/flows`: add a module there rather than a
 file beside it. Leave `CARGO_INCREMENTAL` unset, with sccache too: Cargo then rebuilds only what an edit
-changed. Tests run side by side, except the few that build the standalone examples with Cargo, which
-`.config/nextest.toml` runs one at a time.
+changed.
+
+Nextest budgets one test slot per logical CPU in CI and two fewer locally, with at least one
+slot. `NEXTEST_TEST_THREADS` or `--test-threads` overrides that budget for a run. The limit applies
+to each nextest invocation. Cargo build jobs and threads inside a test are separate.
+
+The scheduling rules live in `.config/nextest.toml`. Give tests that use several CPUs extra
+slots, group tests that compete for the same resource, and start long waits early. For example,
+tests that call `package_example` share Cargo's build lock and belong in the `cargo` group.
+To compare local runs, `pnpm test --profile timings` writes individual durations and skips to
+`target/nextest/timings/junit.xml` with the local thread budget.
 
 CI's macOS job builds the workspace and its tests once, and the help and startup checks run the
 executables from that build. Cargo reuses a crate only when its features and profile match, and

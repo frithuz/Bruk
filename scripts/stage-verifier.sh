@@ -114,7 +114,7 @@ case "$platform" in
 esac
 expected="$(cd "$work" && "${checksum[@]}" "$name")"
 if [[ "$platform" == macos-* ]]; then notarize_macos; fi
-BRUK_VERIFY_BIN="$binary" bash scripts/nextest.sh --profile ci --locked --offline -p factory-verify --test command --test-threads 1
+BRUK_VERIFY_BIN="$binary" bash scripts/nextest.sh --profile ci --locked --offline -p factory-verify --test command
 
 # Checksum the exact bytes that passed the checks. Keep the ZIP,
 # diagnostic files and incomplete results out of the release assets.

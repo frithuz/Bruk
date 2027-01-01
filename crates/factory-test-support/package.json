@@ -4,6 +4,6 @@
   "scripts": {
     "module:package": "cd ../.. && cargo run --quiet --offline --locked -p factory-test-support --bin module-package --",
     "build:receiver": "cargo build --quiet --offline --locked --bin module-receive --message-format=json-render-diagnostics",
-    "test:archive": "bash ../../scripts/nextest.sh --profile ci-archive --offline --locked --test archive --test archive_sdk --run-ignored all --test-threads 1"
+    "test:archive": "bash ../../scripts/nextest.sh --ci-profile ci-archive --offline --locked --test archive --test archive_sdk --run-ignored all"
   }
 }

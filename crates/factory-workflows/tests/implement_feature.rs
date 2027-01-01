@@ -64,7 +64,7 @@ fn suite(run: &mut Run, id: &str, code: i32) {
         "bash .agents/bruk/scripts/verify-workspace.sh"
     );
     assert_eq!(work.input["env"]["CARGO_BUILD_JOBS"], "3");
-    assert_eq!(work.input["env"]["NEXTEST_TEST_THREADS"], "3");
+    assert!(work.input["env"].get("NEXTEST_TEST_THREADS").is_none());
     finish(
         run,
         id,

@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "test:telemetry": "bash ../../scripts/nextest.sh --offline --locked",
-    "test:langfuse": "bash ../../scripts/nextest.sh --profile ci-langfuse --frozen --lib",
+    "test:langfuse": "bash ../../scripts/nextest.sh --ci-profile ci-langfuse --frozen --lib",
     "print": "cargo run --quiet --offline --locked --example langfuse --"
   }
 }

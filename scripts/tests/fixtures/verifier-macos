@@ -30,7 +30,7 @@ case "${0##*/}" in
         ;;
       nextest)
         step tests
-        [[ "$*" == "nextest run --profile ci --locked --offline -p factory-verify --test command --test-threads 1" ]]
+        [[ "$*" == "nextest run --profile ci --locked --offline -p factory-verify --test command" ]]
         [[ "$BRUK_VERIFY_BIN" == */"$NAME" && -x "$BRUK_VERIFY_BIN" ]]
         [[ "$(cat "$BRUK_VERIFY_BIN")" == "raw-stripped-signed" ]]
         case "${FAIL:-}" in

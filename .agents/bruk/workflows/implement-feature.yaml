@@ -335,15 +335,14 @@ states:
           {{ steps.green.output ?? '' }}
   # The verifier returns 100 for failing tests and 101 for build or lint failures.
   # Keep the repair request until the phase passes. All other failures stop.
-  # Three tests at a time leave most of the machine free in both phases. Those that
-  # build examples with Cargo still run one by one (.config/nextest.toml).
+  # Keep builds bounded and let .config/nextest.toml size each test run.
   test_green:
     meta: {bruk: {name: Lint and test the workspace after implementation}}
     invoke:
       id: test_green
       src: bruk.shell
       input:
-        env: {CARGO_BUILD_JOBS: "3", NEXTEST_TEST_THREADS: "3"}
+        env: {CARGO_BUILD_JOBS: "3"}
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
         - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
@@ -429,7 +428,7 @@ states:
       id: test_refactor
       src: bruk.shell
       input:
-        env: {CARGO_BUILD_JOBS: "3", NEXTEST_TEST_THREADS: "3"}
+        env: {CARGO_BUILD_JOBS: "3"}
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
         - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
@@ -595,7 +594,7 @@ states:
       id: test_fixes
       src: bruk.shell
       input:
-        env: {CARGO_BUILD_JOBS: "3", NEXTEST_TEST_THREADS: "3"}
+        env: {CARGO_BUILD_JOBS: "3"}
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
         - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}

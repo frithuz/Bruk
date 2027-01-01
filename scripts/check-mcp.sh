@@ -15,7 +15,6 @@ if (($#)); then shift; fi
 cd "$(dirname "$0")/.."
 # Only factory-mcp has a test named help. Selecting it through the workspace keeps the features the
 # workspace's test build uses, so Cargo reuses that build.
-export NEXTEST_TEST_THREADS=1
 tests=(--frozen --workspace --test help --run-ignored only)
 if (($#)); then
   for name in "$@"; do

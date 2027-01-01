@@ -2,7 +2,7 @@
   "name": "@bruk/modules",
   "private": true,
   "scripts": {
-    "test:telemetry:core": "bash ../../scripts/nextest.sh --profile ci-telemetry-core --frozen --no-default-features --lib telemetry::",
-    "test:langfuse": "bash ../../scripts/nextest.sh --profile ci-langfuse-s3 --frozen --lib langfuse_s3_tests::"
+    "test:telemetry:core": "bash ../../scripts/nextest.sh --ci-profile ci-telemetry-core --frozen --no-default-features --lib telemetry::",
+    "test:langfuse": "bash ../../scripts/nextest.sh --ci-profile ci-langfuse-s3 --frozen --lib langfuse_s3_tests::"
   }
 }
