@@ -330,6 +330,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::start_provider_bindings,
     ProjectDatabase::index_request_events,
     ProjectDatabase::keep_tool_output,
+    ProjectDatabase::keep_output_retention,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -337,6 +338,8 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
 pub enum StorageError {
     #[error("{0}")]
     Artifact(&'static str),
+    #[error("{0}")]
+    ToolOutput(&'static str),
     #[error("Workflow audit evidence: {0}")]
     Audit(&'static str),
     #[error("workflow recovery: {0}")]
@@ -454,6 +457,10 @@ impl ProjectDatabase {
             && db.reconcile_artifacts().is_err()
         {
             log::warn!(target: "bruk::storage", "db.artifact_cleanup_deferred");
+        }
+        if db.schema_version()? == SCHEMA_MIGRATIONS.len() as i64 && db.reconcile_output().is_err()
+        {
+            log::warn!(target: "bruk::storage","db.output_cleanup_deferred");
         }
         db.ensure_unique_project_names()?;
         log::info!("db.open path={}", path.display());
@@ -1185,6 +1192,9 @@ impl ProjectDatabase {
                 }
                 if deleted && self.reconcile_artifacts().is_err() {
                     log::warn!(target: "bruk::storage", "db.artifact_cleanup_deferred");
+                }
+                if deleted && self.reconcile_output().is_err() {
+                    log::warn!(target: "bruk::storage","db.output_cleanup_deferred");
                 }
                 log::info!("db.delete_project id={id} deleted={deleted}");
                 Ok(deleted)
@@ -2484,7 +2494,9 @@ impl ProjectDatabase {
         if redactor.is_empty() {
             return Ok(0);
         }
-        let mut scrubbed = 0usize;
+        // Checkpoints and signed audit evidence have independent
+        // integrity checks. Rewrite display records and result files only.
+        let mut scrubbed = self.scrub_tool_output(redactor)?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let res = (|| -> Result<(), StorageError> {
             // 1. workflow_runs
@@ -2499,7 +2511,7 @@ impl ProjectDatabase {
                 let new_summary = redactor.redact(&summary);
                 let new_view_json = match serde_json::from_str::<serde_json::Value>(&view_json) {
                     Ok(mut val) => {
-                        redactor.redact_json_value(&mut val);
+                        output::scrub::scrub_display(&mut val, redactor);
                         serde_json::to_string(&val)?
                     }
                     Err(_) => view_json.clone(),
@@ -2525,7 +2537,7 @@ impl ProjectDatabase {
                 let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&event_json) else {
                     continue;
                 };
-                redactor.redact_json_value(&mut val);
+                output::scrub::scrub_display(&mut val, redactor);
                 let new_event_json = serde_json::to_string(&val)?;
                 if new_event_json != event_json {
                     self.conn.execute(

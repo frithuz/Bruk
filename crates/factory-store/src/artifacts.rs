@@ -19,8 +19,8 @@ pub mod access;
 mod delivery;
 pub mod export;
 mod retention;
-pub(crate) use retention::sweep_on_startup;
 pub use retention::{CleanupPreview, preview_cleanup};
+pub(crate) use retention::{database, sweep_on_startup};
 const UNAVAILABLE: &str = "Cannot read local files. Check storage and refresh.";
 pub(crate) const REJECTED: &str = "Review not accepted. The gate changed or a required file could not be verified. Refresh the review.";
 

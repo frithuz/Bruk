@@ -16,6 +16,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod retention;
+pub(super) mod scrub;
+
 const MAX_PENDING: usize = 4 * 1024 * 1024;
 const MAX_WRITES: usize = 1024;
 const PAGE_PARTS: usize = 4;
@@ -23,7 +26,7 @@ const PAGE_PARTS: usize = 4;
 #[derive(Default)]
 pub(super) struct Buffers {
     temp: RefCell<Option<tempfile::TempDir>>,
-    waiting: BTreeMap<String, Pending>,
+    waiting: RefCell<BTreeMap<String, Pending>>,
 }
 
 #[derive(Default)]
@@ -62,8 +65,8 @@ impl Results {
 
 impl Sink for Results {
     fn write(&self, run: &str, chunk: Chunk) -> Result<(), Failure> {
-        let mut db = self.db.lock().map_err(|_| Failure::Lost)?;
-        if let Some(pending) = db.output.waiting.get_mut(run) {
+        let db = self.db.lock().map_err(|_| Failure::Lost)?;
+        if let Some(pending) = db.output.waiting.borrow_mut().get_mut(run) {
             return Err(pending.keep(chunk, pending.reason.unwrap_or(Failure::Unavailable)));
         }
         match db.put_output(self.project, run, &chunk, false) {
@@ -72,6 +75,7 @@ impl Sink for Results {
             Err(reason) => Err(db
                 .output
                 .waiting
+                .borrow_mut()
                 .entry(run.to_owned())
                 .or_default()
                 .keep(chunk, reason)),
@@ -81,18 +85,19 @@ impl Sink for Results {
     fn retry(&self, run: &str) -> Result<(), Failure> {
         // Release the profile between chunks, including on slow storage.
         loop {
-            let mut db = self.db.lock().map_err(|_| Failure::Unavailable)?;
-            let Some(chunk) = db
+            let db = self.db.lock().map_err(|_| Failure::Unavailable)?;
+            let next = db
                 .output
                 .waiting
+                .borrow()
                 .get(run)
-                .and_then(|p| p.writes.front().cloned())
-            else {
-                db.output.waiting.remove(run);
+                .and_then(|p| p.writes.front().cloned());
+            let Some(chunk) = next else {
+                db.output.waiting.borrow_mut().remove(run);
                 return db.probe_output(self.project, run);
             };
             db.put_output(self.project, run, &chunk, true)?;
-            if let Some(pending) = db.output.waiting.get_mut(run) {
+            if let Some(pending) = db.output.waiting.borrow_mut().get_mut(run) {
                 pending.writes.pop_front();
                 pending.bytes -= chunk.text().len();
             }
@@ -243,6 +248,12 @@ impl ProjectDatabase {
         part: &Chunk,
         retry: bool,
     ) -> Result<(), Failure> {
+        if self
+            .output_ended(project, run)
+            .map_err(|_| Failure::Unavailable)?
+        {
+            return Err(Failure::Lost);
+        }
         let entry = part.entry.to_string();
         if part.sequence == 1 {
             // Reserve the file name before creating the file. An interrupted
@@ -251,19 +262,20 @@ impl ProjectDatabase {
                 .map_err(sql_error)?;
         }
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
-        let (key, bytes, count, expected): (String, u64, u64, Option<u64>) = tx.query_row(
-            "SELECT file_key,bytes,chunks,expected FROM tool_outputs o
+        let (key, bytes, count, expected,extra): (String, u64, u64, Option<u64>, u64) = tx.query_row(
+            "SELECT file_key,bytes,chunks,expected,extra FROM tool_outputs o
              JOIN workflow_runs r ON r.id=o.run_id WHERE r.project_id=?1 AND o.run_id=?2 AND entry=?3 AND removed_at IS NULL",
             params![project as i64, run, entry],
             |row| Ok((
                 row.get(0)?, index(row, 1)?, index(row, 2)?,
-                row.get::<_, Option<i64>>(3)?.map(|n| n as u64),
+                row.get::<_, Option<i64>>(3)?.map(|n| n as u64), index(row,4)?,
             )),
         ).optional().map_err(sql_error)?.ok_or(Failure::Lost)?;
         let body = part.text().as_bytes();
         let digest = sha256(body);
         let stream = serde_json::to_string(&part.stream).map_err(|_| Failure::Lost)?;
-        if count >= part.sequence {
+        let sequence = part.sequence.checked_add(extra).ok_or(Failure::Lost)?;
+        if count >= sequence {
             let same: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM tool_chunks WHERE
@@ -271,7 +283,7 @@ impl ProjectDatabase {
                     params![
                         run,
                         entry,
-                        part.sequence as i64,
+                        sequence as i64,
                         stream,
                         part.generation as i64,
                         digest
@@ -281,8 +293,8 @@ impl ProjectDatabase {
                 .map_err(sql_error)?;
             return if same { Ok(()) } else { Err(Failure::Lost) };
         }
-        if part.sequence != count + 1
-            || expected.is_some_and(|n| !retry || n < part.sequence)
+        if sequence != count + 1
+            || expected.is_some_and(|n| !retry || n < sequence)
             || !valid_key(&key)
         {
             return Err(Failure::Lost);
@@ -307,7 +319,7 @@ impl ProjectDatabase {
             params![
                 run,
                 entry,
-                part.sequence as i64,
+                sequence as i64,
                 stream,
                 part.generation as i64,
                 bytes as i64,
@@ -347,7 +359,7 @@ impl ProjectDatabase {
         let entry = seal.entry.to_string();
         self.reserve_output(project, run, &entry)?;
         self.conn.execute(
-            "UPDATE tool_outputs SET expected=?3,complete=?4,version=version+1
+            "UPDATE tool_outputs SET expected=?3+extra,complete=?4,version=version+1
             WHERE run_id=?1 AND entry=?2 AND expected IS NULL AND removed_at IS NULL
             AND EXISTS(SELECT 1 FROM workflow_runs WHERE id=?1 AND project_id=?5)",
             params![run, entry, seal.count as i64, seal.complete, project as i64],

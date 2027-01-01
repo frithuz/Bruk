@@ -535,6 +535,9 @@ impl Deletion {
             db.delete_artifacts_for_reset().map_err(|_| ResetFailure::new(
                 "Some local workflow files could not be removed. Bruk kept its database. Close any open exports, check storage and reset Bruk again to finish.",
             ))?;
+            db.delete_tool_output_for_reset().map_err(|_| ResetFailure::new(
+                "Some tool output could not be removed. Bruk kept its database. Check storage and reset Bruk again to finish.",
+            ))?;
             db.close_file().map_err(|err| {
                 ResetFailure::new(format!(
                     "Bruk couldn't close its database to delete it ({err}). Everything else Bruk made is gone. Reset Bruk again to finish."

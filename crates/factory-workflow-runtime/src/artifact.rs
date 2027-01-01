@@ -133,6 +133,11 @@ impl Directory {
         if !write || !create {
             return Err(io::ErrorKind::NotFound.into());
         }
+        self.create_result(name)
+    }
+
+    /// Reserve a new private result without ever overwriting an existing file.
+    pub fn create_result(&self, name: &str) -> io::Result<File> {
         let mut options = at::OpenOptions::new();
         options.write(true).read(true).create_new(true);
         #[cfg(unix)]

@@ -1241,4 +1241,15 @@ exit 9"#,
     let last = read(2);
     assert_eq!(last[&Stream::Stdout], "done");
     assert_eq!(last[&Stream::Stderr], "error");
+    let mut record = db.get_workflow_run_by_id(&run).unwrap().unwrap();
+    record.status = RunExecutionState::Succeeded;
+    record.finished_at = Some(2);
+    db.save_workflow_run(&record).unwrap();
+    assert_eq!(db.sweep_tool_output(2 + 30 * 86400).unwrap(), 3);
+    for call in calls {
+        assert_eq!(
+            db.tool_output(project.id, &run, call.id, None).state,
+            State::Expired { days: 30 }
+        );
+    }
 }

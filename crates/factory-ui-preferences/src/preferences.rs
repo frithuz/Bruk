@@ -3252,7 +3252,7 @@ fn advanced_tab(surface: Signal<Size<Points>>) -> impl IntoElement {
                     .child(card_divider())
                     .child(setting_row(
                         "Log retention",
-                        "Days to keep each run's folder in Run workspaces. Older ones are deleted when Bruk starts, except worktrees with uncommitted changes.",
+                        "Days to keep full tool results and edits after a run succeeds, fails or stops. Previews, final diffs and Retry Step stay. Bruk also checks old run folders at startup and keeps worktrees with uncommitted changes.",
                         integer_setting(
                             "Log retention in days",
                             || store::preferences().advanced.log_retention_days,

@@ -187,3 +187,139 @@ fn a_signal_retains_bytes_without_a_successful_seal() {
             .any(|c| c.entry == result.entry && c.stream == Stream::Stdout && c.text() == "before")
     );
 }
+
+#[test]
+fn failed_shell_retry_after_expiry_uses_the_new_end_and_retains_the_final_diff() {
+    use factory_storage::{JournalStore, PersistedWorkflowRun, ProjectDatabase};
+    use factory_workflows::{WorkflowRunViewData, output::State};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("tracked"), "original\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "user@example.invalid"],
+        &["add", "."],
+        &["commit", "-qm", "initial", "--no-gpg-sign"],
+    ] {
+        crate::tests::git_ok(&repo, args);
+    }
+    let path = tmp.path().join("profile.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = db.register_project("repo", &repo, "main", "").unwrap();
+    let yaml = r#"
+id: test
+initial: check
+states:
+  check:
+    invoke:
+      id: check
+      src: bruk.shell
+      input: {command: 'echo changed > tracked; echo result; test -e allow'}
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: failed
+  failed:
+    invoke: {id: denied, src: bruk.fail, input: {message: denied}}
+  done: {type: final}
+"#;
+    let (mut req, mut launch) = launch_for(&repo, yaml, &Arc::new(Memory::default()));
+    req.runtime_root = tmp.path().join("rt");
+    let run = req.run_id.clone();
+    let mut saved = PersistedWorkflowRun {
+        id: run.clone(),
+        project_id: project.id,
+        project_name: "repo".into(),
+        workflow_id: "test".into(),
+        workflow_name: "Test".into(),
+        run_number: 1,
+        status: RunExecutionState::Running,
+        provider: "agent".into(),
+        work_key: None,
+        branch_name: "main".into(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 0,
+        summary: String::new(),
+        view: WorkflowRunViewData::empty("repo", "Test"),
+        started_at: 1,
+        finished_at: None,
+    };
+    let entry = |events: &[RunnerEvent]| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                RunnerEvent::TranscriptReplaced { entry, .. } => entry.id(),
+                _ => None,
+            })
+            .expect("a recorded shell call")
+    };
+    launch.store = Arc::new(
+        JournalStore::new(Arc::new(Mutex::new(db)), project.id).with_initial(saved.clone()),
+    );
+    let mut events = launch_events(req.clone(), launch);
+    let first = entry(&events);
+    let db = ProjectDatabase::open(&path).unwrap();
+    saved.view = run_view_from_history("repo", "Test", 1, &events);
+    saved.status = RunExecutionState::Failed;
+    saved.finished_at = Some(10);
+    db.save_workflow_run(&saved).unwrap();
+    const MONTH: i64 = 30 * 86_400;
+    assert_eq!(db.sweep_tool_output(10 + MONTH).unwrap(), 1);
+    assert_eq!(
+        db.tool_output(project.id, &run, first, None).state,
+        State::Expired { days: 30 }
+    );
+    let (_, mut retry) = launch_for(&repo, yaml, &Arc::new(Memory::default()));
+    retry.journal = db.workflow_journal(project.id, &run).unwrap();
+    retry.journal.as_ref().unwrap().verify().unwrap();
+    retry.store = Arc::new(JournalStore::new(Arc::new(Mutex::new(db)), project.id));
+    req.resume = events.iter().find_map(|e| match e {
+        RunnerEvent::RunFailedAtStep { report } => Some(report.resume.clone()),
+        _ => None,
+    });
+    assert!(req.resume.is_some());
+    fs::write(repo.join("allow"), "").unwrap();
+    let next = launch_events(req, retry);
+    assert!(
+        matches!(
+            next.last(),
+            Some(RunnerEvent::RunFinished {
+                status: RunExecutionState::Succeeded,
+                ..
+            })
+        ),
+        "{:?}",
+        next.last()
+    );
+    let second = entry(&next);
+    assert_ne!(first, second);
+    events.extend(next);
+    let db = ProjectDatabase::open(&path).unwrap();
+    saved.status = RunExecutionState::Succeeded;
+    saved.view = run_view_from_history("repo", "Test", 1, &events);
+    saved.finished_at = Some(50 + MONTH);
+    db.save_workflow_run(&saved).unwrap();
+    assert_eq!(db.sweep_tool_output(49 + 2 * MONTH).unwrap(), 0);
+    assert_eq!(
+        db.tool_output(project.id, &run, second, None).state,
+        State::Complete
+    );
+    assert_eq!(db.sweep_tool_output(50 + 2 * MONTH).unwrap(), 1);
+    drop(db);
+    fs::remove_dir_all(&repo).unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    let loaded = db.get_workflow_run_by_id(&run).unwrap().unwrap();
+    assert_eq!(loaded.view, saved.view);
+    assert!(
+        loaded
+            .view
+            .facts
+            .changes
+            .patches
+            .values()
+            .any(|patch| patch.iter().any(|line| line.text.contains("changed")))
+    );
+}

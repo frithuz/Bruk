@@ -383,6 +383,7 @@ pub fn init_default(launch: Launch, runner: impl Runner + 'static) {
     }
     sweep_secret_tombstones_async();
     crate::artifacts::sweep_on_startup();
+    crate::tool_output::sweep();
     sweep_old_run_folders_async();
     // Bruk's own agents are named before the host has loaded them; the host names the rest.
     crate::agent_pages::remember_builtin_agent_names();
@@ -460,6 +461,7 @@ pub(crate) fn install_state(loaded: AppState) {
     apply_appearance_settings(&appearance);
     sweep_secret_tombstones_async();
     crate::artifacts::sweep_on_startup();
+    crate::tool_output::sweep();
     sweep_old_run_folders_async();
     // The host starts first, so the checks below wait for it rather than finding none.
     start_module_host();

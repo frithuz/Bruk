@@ -219,6 +219,17 @@ label marks the stream many tools use for progress and warnings. Check the exit 
 on the command to see whether it succeeded. For long output, Bruk shows the beginning
 and end of each stream and counts the lines omitted in between.
 
+**Settings › Advanced › Log retention** controls how long Bruk keeps full tool results and
+edits, including source code. The default is 30 days from when a run succeeds, fails or
+stops. Bruk checks at startup, hourly while open and when you change this setting.
+Extending the period can't restore removed output. A paused, held or interrupted run keeps
+its output until it ends. You can still **Retry Step** after a failed run's output expires.
+
+Run history keeps the short previews and the full redacted final diff. Review snapshots
+stay available for pending decisions. [Local artifacts](#keeping-local-artifacts) have
+their own retention setting. Removing a project or [resetting Bruk](../projects/resetting.md)
+also removes its saved output and edits.
+
 For a run with agents, compare **Configured** at launch with **Used** for actual attempts.
 An account on a skipped path can be configured without being used. Check any
 [account changes](held-runs.md#account-changes) and select a step to see its **Account**

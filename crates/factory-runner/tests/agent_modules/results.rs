@@ -337,4 +337,20 @@ fn multi_file_edit_reopens_with_all_hunks_even_after_storage_recovers() {
     assert!(
         missing.contains("missing.txt") && missing.contains("Bruk didn’t receive the edited lines")
     );
+    let db = &saved.db;
+    let mut record = db.get_workflow_run_by_id(&saved.run).unwrap().unwrap();
+    record.status = RunExecutionState::Succeeded;
+    record.finished_at = Some(2);
+    record.view = factory_runner_api::run_view_from_history("repo", "Test", 1, &events);
+    db.save_workflow_run(&record).unwrap();
+    assert_eq!(db.sweep_tool_output(2 + 30 * 86400).unwrap(), 2);
+    assert_eq!(
+        db.tool_output(1, &saved.run, calls[0].id().unwrap(), None)
+            .state,
+        State::Expired { days: 30 }
+    );
+    assert_eq!(
+        db.get_workflow_run_by_id(&saved.run).unwrap().unwrap().view,
+        record.view
+    );
 }

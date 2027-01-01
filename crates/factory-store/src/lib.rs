@@ -53,6 +53,7 @@ mod shell;
 mod state;
 mod step_types;
 pub mod telemetry;
+pub mod tool_output;
 mod updater;
 mod work_queue;
 mod workflow_editor;

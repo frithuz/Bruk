@@ -473,7 +473,7 @@ states:
       id: report
       src: bruk.shell
       input:
-        command: 'printf pass > "$BRUK_OUTPUT_DIR/report"'
+        command: 'printf pass > "$BRUK_OUTPUT_DIR/report"; printf checked'
         artifacts: {outputs: {report: {path: report, media_type: text/plain}}}
       onDone: {target: done}
   done: {type: final}
@@ -770,4 +770,51 @@ fn offline_export_selects_two_runs_and_verifies_after_project_removal() {
     check(None);
     fs::remove_file(package.join("COMPLETE")).unwrap();
     check(Some("incomplete package"));
+}
+
+#[test]
+fn tool_output_expires_on_startup_during_a_session_and_after_changing_log_retention() {
+    use factory_workflows::output::State;
+    for trigger in ["launch", "timer", "setting"] {
+        let temp = TempDir::new().unwrap();
+        let (mut app, db, id, artifact) = run_with_report(&temp);
+        let mut saved = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+        let entry = saved
+            .view
+            .steps
+            .iter()
+            .flat_map(|step| step.transcript.iter())
+            .find_map(|e| match e {
+                factory_workflows::StepTranscriptEntry::ToolCall { .. } => e.id(),
+                _ => None,
+            })
+            .unwrap();
+        let state = || db.tool_output(1, &id, entry, None).state;
+        assert_eq!(state(), State::Complete);
+        let days = if trigger == "setting" { 7 } else { 30 };
+        saved.finished_at = Some(saved.finished_at.unwrap() - (days + 1) * 86_400);
+        db.save_workflow_run(&saved).unwrap();
+        match trigger {
+            "launch" => {
+                drop(app);
+                app = start_with_db(temp.path().join("bruk.db"));
+            }
+            "timer" => app.wait(std::time::Duration::from_secs(3601)).unwrap(),
+            _ => {
+                app.press_key("mod+,").unwrap();
+                app.press("id:prefs-tab-advanced").unwrap();
+                let input = "role:spinbutton[Log retention in days]";
+                app.wait_for(input).unwrap();
+                app.clear(input).unwrap();
+                app.type_text(input, "7").unwrap();
+            }
+        }
+        app.wait_until_idle().unwrap();
+        assert_eq!(state(), State::Expired { days: days as u32 }, "{trigger}");
+        assert!(artifact.exists());
+        assert_eq!(
+            db.get_workflow_run_by_id(&id).unwrap().unwrap().view,
+            saved.view
+        );
+    }
 }

@@ -578,6 +578,7 @@ pub fn step_log_retention_days(delta: i32) {
             })
         })
     });
+    crate::tool_output::sweep();
 }
 
 pub fn step_artifact_retention_days(delta: i32) {

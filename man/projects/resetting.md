@@ -7,6 +7,7 @@ choice and any staged Bruk update in place. Shared provider logins stay signed i
 - **Reset Settings to Defaults** restores Bruk's settings, takes every agent off the list, and
   deletes the secrets only the settings referred to, with those modules keep for their agents.
   Projects, chats, runs, project secrets and installed agents stay. This restores the
+  [30-day log retention period](../workflows/README.md#a-runs-view) and the
   [90-day artifact retention period](../workflows/README.md#keeping-local-artifacts)
   without deleting files immediately. It doesn't ask first.
 - **Reset Bruk…** deletes everything Bruk alone controls and starts over at first-launch setup, as
@@ -26,6 +27,7 @@ choice and any staged Bruk update in place. Shared provider logins stay signed i
 - Installed agents, Bruk's Node.js and pnpm, and the agents' private homes with their logins.
   Bruk asks active providers and built-in modules to sign out Bruk-only accounts first.
 - Everything in `runs/` and `chats/` that isn't a worktree, such as step bundles and attachments.
+- Saved tool output and edits, including partial results, run previews, final diffs and review snapshots.
 - The open profile's local workflow artifacts, including versions set to keep forever.
   Bruk shows how many [archive deliveries](../workflows/publishing-artifacts.md#check-one-version)
   are queued or in progress before deleting the queue. Reset cannot recall copies
