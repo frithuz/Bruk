@@ -239,6 +239,18 @@ impl RunViews {
         }
     }
 
+    /// The tab, inspector, and module workspace must agree on the step.
+    pub(crate) fn module_index(&self, run: &WorkflowRunViewData) -> Option<usize> {
+        if let Some(selection) = crate::run_page::selection() {
+            crate::run_page::module_row(run, &selection).filter(|i| *i < run.steps.len())
+        } else {
+            Some(
+                self.workflow_run_selected_step
+                    .min(run.steps.len().checked_sub(1)?),
+            )
+        }
+    }
+
     /// The step selected in the run view, as modules learn of it, without copying the run's view;
     /// `None` while the run view has no run.
     pub(crate) fn selected_run_step(&self) -> Option<SelectedStep> {
@@ -246,9 +258,7 @@ impl RunViews {
             if run.is_empty() {
                 return None;
             }
-            let index = self
-                .workflow_run_selected_step
-                .min(run.steps.len().checked_sub(1)?);
+            let index = self.module_index(run)?;
             let step = run.steps.get(index)?;
             let selected =
                 SelectedStep::new(step.step_id.clone(), step.title.clone()).with_number(index + 1);
@@ -620,6 +630,10 @@ pub fn stop_workflow_run() {
 /// Steers the step the run view has selected. With several steps running at once (BRUK-175), the
 /// note goes to that one, which has to be one of them; otherwise to the one that runs.
 pub fn steer_workflow_run_step(instruction: &str) -> bool {
+    steer_to(None, instruction)
+}
+
+pub(crate) fn steer_to(picked: Option<usize>, instruction: &str) -> bool {
     let mut sent = false;
     let mut control = None;
     let mut to_step = None;
@@ -631,11 +645,11 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
                     .get(&run_views.active_workflow_run_key)
                     .cloned()
                     .zip(run_views.active_run().map(|run| run.control));
-                let step_index = run_views.workflow_run_selected_step;
+                let step_index = picked.unwrap_or(run_views.workflow_run_selected_step);
                 let (project, workflow) = run_views.active_workflow_run_key.clone();
                 let run = run_views.ensure_workflow_run_mut(&project, &workflow);
                 let running = run.running_steps();
-                if running > 1 {
+                if running > 1 || picked.is_some() {
                     let selected_runs = run
                         .steps
                         .get(step_index)
@@ -648,7 +662,21 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
                     }
                     to_step = Some(step_index);
                 }
-                match run.steer_step(step_index, instruction) {
+                // A live runner records the redacted note when the agent
+                // accepts it. The fixture simulates its own transcript.
+                let result = if picked.is_some() && active_control.is_some() {
+                    if instruction.trim().is_empty()
+                        || run.execution_state.is_held()
+                        || run.execution_state.is_terminal()
+                        || run.execution_state == RunExecutionState::Interrupted
+                    {
+                        return;
+                    }
+                    Ok(())
+                } else {
+                    run.steer_step(step_index, instruction)
+                };
+                match result {
                     Ok(()) => {
                         let target = to_step.or_else(|| {
                             run.steps

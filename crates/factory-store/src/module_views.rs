@@ -653,6 +653,11 @@ mod tests {
         let second = ViewContext::read(&host, MODULE);
         run_views().update(|views| views.workflow_run_selected_step = 1);
         assert!(!second.current(&host, MODULE));
+        let first_try = ViewContext::read(&host, MODULE);
+        crate::run_page::select(Some(crate::run_page::Selection::Visit(
+            factory_workflows::run_description::VisitId::Attempt("another-try".into()),
+        )));
+        assert!(!first_try.current(&host, MODULE));
         let step = ViewContext::read(&host, MODULE);
         core().update(|core| core.selected_project = Some(2));
         assert!(!step.current(&host, MODULE));

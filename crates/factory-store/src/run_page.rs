@@ -56,6 +56,16 @@ pub enum Screen {
     Module(String),
 }
 impl Screen {
+    pub fn display(&self) -> String {
+        if let Self::Module(name) = self
+            && let Some(tab) = crate::module_run_tabs()
+                .into_iter()
+                .find(|tab| tab.reference() == *name)
+        {
+            return tab.title.to_string();
+        }
+        self.label().to_owned()
+    }
     pub fn label(&self) -> &str {
         match self {
             Self::Main(main) => main.label(),
@@ -203,7 +213,7 @@ pub fn return_label() -> String {
                 .is_some_and(|d| Some(&d.run) == run.as_ref())
         }) {
             Some(Origin::Inbox(_)) => "Back to Inbox".into(),
-            Some(Origin::Run(origin, _)) => format!("Back to {}", origin.screen.label()),
+            Some(Origin::Run(origin, _)) => format!("Back to {}", origin.screen.display()),
             None => format!("Back to {}", n.main.label()),
         }
     })
@@ -249,6 +259,7 @@ pub fn find_revision() -> u64 {
 /// Scrolling a pane should never invalidate the page or move focus.
 #[derive(Clone, Default)]
 pub struct Memory {
+    pub steering: Option<VisitId>,
     pub scroll: BTreeMap<String, Point<Points>>,
     pub folds: BTreeSet<String>,
     pub drafts: BTreeMap<String, String>,
@@ -348,3 +359,54 @@ pub const COMMANDS: [Command; 5] = [
         perform: || open(Screen::Changes(None)),
     },
 ];
+
+/// Locate the actual visit in the displayed snapshot again at Send.
+/// A lane may have ended or retried while its draft was being edited.
+pub fn steer(run: &str, visit: &VisitId, text: &str) -> bool {
+    if active_run_id().as_deref() != Some(run) {
+        return false;
+    }
+    let row = run_views().with_untracked(|views| {
+        let view = views
+            .workflow_runs_detail
+            .get(&views.active_workflow_run_key)?;
+        let row = visit_row(view, visit)?;
+        (view.steps.get(row)?.status == factory_workflows::RunStepStatus::Running).then_some(row)
+    });
+    row.is_some_and(|row| crate::runs::view::steer_to(Some(row), text))
+}
+
+fn visit_row(view: &factory_workflows::WorkflowRunViewData, id: &VisitId) -> Option<usize> {
+    let row = match id {
+        VisitId::Row(i) => *i,
+        VisitId::Attempt(id) => view.facts.tries.iter().find(|t| t.id == *id)?.row,
+    };
+    // A newer dispatch may have replaced this row's context.
+    match (id, view.facts.tries.iter().rev().find(|t| t.row == row)) {
+        (VisitId::Row(_), None) => Some(row),
+        (VisitId::Attempt(id), Some(t)) if *id == t.id => Some(row),
+        _ => None,
+    }
+}
+
+pub(crate) fn module_row(
+    view: &factory_workflows::WorkflowRunViewData,
+    selection: &Selection,
+) -> Option<usize> {
+    match selection {
+        Selection::Gate(id) => view
+            .steps
+            .iter()
+            .position(|s| s.gate_id.as_ref() == Some(id)),
+        Selection::Visit(id) => visit_row(view, id),
+        Selection::Step(StepKey::Path(path)) => view
+            .facts
+            .tries
+            .iter()
+            .rev()
+            .find(|t| t.path == *path)
+            .map(|t| t.row)
+            .or_else(|| view.steps.iter().rposition(|s| s.node_path == *path)),
+        Selection::Step(StepKey::Row(row)) => Some(*row),
+    }
+}

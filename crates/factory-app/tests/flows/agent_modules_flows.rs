@@ -11016,3 +11016,106 @@ fn pausing_all_work_preserves_the_queue_owner_and_refills_once_after_restart() {
         settings.intakes
     );
 }
+
+#[test]
+fn direct_run_page_sends_a_live_question_round_once() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    add_agents(
+        &temp.path().join("factory.db"),
+        &[AgentProviderId::from_static("claude")],
+    );
+    init_repo(&temp.path().join("project"));
+    let responses = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&responses);
+    fake.script(move |turn| {
+        if turn.text == "Make a plan" {
+            let reply = turn.bruk().call(
+                "ask_questions",
+                json!({"questions":[{"question":"Which branch?", "options":["main","next"]}]}),
+            );
+            assert!(reply.contains("recorded"), "{reply}");
+            turn.reply("Waiting for your answer.");
+        } else {
+            seen.lock().unwrap().push(turn.text.clone());
+            turn.reply("Plan ready.");
+        }
+        done()
+    });
+    let mut app = crate::run_page::launch(
+        &temp,
+        r#"id: release
+meta: {bruk: {name: Release}}
+initial: plan
+states:
+  plan:
+    invoke:
+      id: planner
+      src: bruk.agent
+      input: {provider: claude, prompt: Make a plan, conversation: true}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
+    app.wait_for_within("id:wf-run-suggestion-0-0", WAIT)
+        .unwrap();
+    app.press("id:wf-run-suggestion-0-0").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press_key("mod+3").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:wf-run-answer-0").unwrap(),
+        Some("main")
+    );
+    app.press("id:wf-run-send-answers").unwrap();
+    wait_for_run_saved(&mut app, 1, factory_workflows::RunExecutionState::Succeeded);
+    let seen = responses.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("main"));
+}
+
+#[test]
+fn direct_run_page_opens_setup_requests_even_with_the_inspector_hidden() {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    add_agents(
+        &temp.path().join("factory.db"),
+        &[AgentProviderId::from_static("claude")],
+    );
+    let repo = temp.path().join("project");
+    std::fs::create_dir_all(repo.join(".agents")).unwrap();
+    std::fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"broken":{"command":"nope"}}}"#,
+    )
+    .unwrap();
+    init_repo(&repo);
+    let mut app = crate::run_page::launch(
+        &temp,
+        r#"id: release
+meta: {bruk: {name: Release}}
+initial: review
+states:
+  review:
+    invoke:
+      id: check
+      src: bruk.agent
+      input: {provider: claude, agent: builtin/reviewer, prompt: Review changes, mcp: [broken]}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
+    app.wait_for_within("id:wf-mcp-start-without", WAIT)
+        .unwrap();
+    app.press_key("alt+mod+i").unwrap();
+    app.wait_for("id:rp-heading >> text:Your help is needed with setup")
+        .unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-request-0").unwrap();
+    app.wait_for("id:wf-inspector-panel >> id:wf-mcp-gate")
+        .unwrap();
+    app.press("id:wf-mcp-start-without").unwrap();
+    wait_for_run_saved(&mut app, 1, factory_workflows::RunExecutionState::Succeeded);
+    assert!(!app.screen().matches("id:wf-mcp-gate").unwrap());
+}

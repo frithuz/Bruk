@@ -573,6 +573,7 @@ pub(super) fn panel(page: Page, id: &str) -> impl IntoElement + use<> {
                     ))
                     .child(dynamic(move || facts.with(summary)))
                     .child(review::requests(page, row))
+                    .child(factory_ui_common::module_slots::module_inspector_panels())
                     .child(technical(page, facts)),
             ),
         )

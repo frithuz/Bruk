@@ -14,6 +14,7 @@ mod header;
 mod inspector;
 mod latest;
 mod review;
+mod work;
 
 #[derive(Clone, Copy)]
 struct Page {
@@ -40,19 +41,39 @@ impl Page {
 
 pub fn run_page_view() -> impl IntoElement {
     let page = Page::new();
+    let empty = computed(move || page.run.with(WorkflowRunViewData::is_empty));
     view()
         .test_id("rp-page")
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
         .bg(palette::canvas_bg())
-        .child(header::toolbar(page))
-        .child(panes(page))
+        .child(when(
+            move || empty.get(),
+            move || {
+                scroll().flex_1().child(dynamic(move || {
+                    page.run
+                        .with(|r| crate::workflow_run::workflow_run_empty_state(&r.workflow_name))
+                }))
+            },
+        ))
+        .child(when(
+            move || !empty.get(),
+            move || {
+                view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .child(header::toolbar(page))
+                    .child(panes(page))
+            },
+        ))
 }
 
 fn panes(page: Page) -> impl IntoElement {
     use factory_ui_common::split;
     let narrow = signal(false);
+    let shown = computed(store::workflow_run_inspector_visible);
     view()
         .flex_1()
         .min_h(px(0.))
@@ -60,7 +81,7 @@ fn panes(page: Page) -> impl IntoElement {
         .on_layout(move |b: &Bounds<Points>| narrow.set(b.size.width.0 < 660.))
         .child(dynamic(move || {
             let id = page.id.get();
-            let visible = store::workflow_run_inspector_visible;
+            let visible = move || shown.get();
             if narrow.get() {
                 if visible() {
                     split::stacked(
@@ -108,12 +129,14 @@ fn remembered_scroll(id: &str, pane: &'static str) -> Scroll {
 }
 
 fn content(page: Page) -> impl IntoElement {
+    // Module renders update the slot store. Only changes to the name
+    // can affect this label, and none should remount the module.
+    let title = computed(move || page.screen.with(Screen::display));
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
-        .child(header::heading(page))
-        .child(inspector::requests(page))
+        .child(work::heading(page))
         .child(dynamic(move || {
             let screen = page.screen.get();
             let mut area = view()
@@ -121,12 +144,17 @@ fn content(page: Page) -> impl IntoElement {
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .role(AccessibilityRole::TabPanel)
-                .label(screen.label().to_owned());
+                .label(move || title.get());
             if !matches!(screen, Screen::Main(_)) {
                 area = area.child(back_button());
             }
+            if let Screen::Module(reference) = screen {
+                area = area.child(work::module(page, reference));
+            }
             area
         }))
+        .child(work::questions())
+        .child(work::steering(page))
 }
 fn back_button() -> impl IntoElement {
     button()

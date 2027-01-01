@@ -131,20 +131,9 @@ pub fn workflow_run_view() -> impl IntoElement {
     .bg(palette::canvas_bg())
 }
 
-/// The run's canvas (`wf-run-canvas`): its header, why it's held or why it failed, fixed above a
-/// split people resize between its diagram and its tabs with the Output or Diff tab or a module's
-/// tab, each drawn from what it shows of `run` (BRUK-915).
-fn run_canvas(
-    run: Memo<WorkflowRunViewData>,
-    tab: Memo<RunDetailTab>,
-    module_tab: Memo<Option<String>>,
-    ui: CanvasUi,
-) -> impl IntoElement {
-    // The step selected, among those the run has.
-    let selected = computed(move || {
-        let steps = run.with(|run| run.steps.len());
-        store::workflow_run_selected_step().min(steps.saturating_sub(1))
-    });
+/// Share recovery actions across all presentations. The actions stay
+/// alive while the selected step or the main view changes.
+pub(super) fn banners(run: Memo<WorkflowRunViewData>, collapsed: Signal<BTreeSet<String>>) -> View {
     let recovery = computed(store::active_recovery_banner);
     let held = computed(|| {
         store::active_held_run_banner().map(|banner| {
@@ -154,12 +143,9 @@ fn run_canvas(
     });
     let failed = computed(store::active_failed_run_banner);
     let storage = computed(move || run.with(WorkflowRunViewData::output_warning));
-    let header = view()
-        .flex_shrink_0()
-        .px(px(22.0))
-        .pt(px(18.0))
-        .gap(px(14.0))
-        .child(run_header(run))
+    view()
+        .min_w(px(0.))
+        .gap(px(10.))
         .child(dynamic(move || {
             storage.get().filter(|_| held.get().is_none()).map(|pause| {
                 view()
@@ -179,15 +165,33 @@ fn run_canvas(
         .child(dynamic(move || recovery.get().map(recovery_banner)))
         .child(dynamic(move || {
             held.get().map(|(banner, offers)| {
-                held_run_banner(
-                    banner,
-                    offers,
-                    ui.collapsed_settings_files,
-                    storage.get().is_some(),
-                )
+                held_run_banner(banner, offers, collapsed, storage.get().is_some())
             })
         }))
-        .child(dynamic(move || failed.get().map(failed_run_banner)));
+        .child(dynamic(move || failed.get().map(failed_run_banner)))
+}
+
+/// The run's canvas (`wf-run-canvas`): its header, why it's held or why it failed, fixed above a
+/// split people resize between its diagram and its tabs with the Output or Diff tab or a module's
+/// tab, each drawn from what it shows of `run` (BRUK-915).
+fn run_canvas(
+    run: Memo<WorkflowRunViewData>,
+    tab: Memo<RunDetailTab>,
+    module_tab: Memo<Option<String>>,
+    ui: CanvasUi,
+) -> impl IntoElement {
+    // The step selected, among those the run has.
+    let selected = computed(move || {
+        let steps = run.with(|run| run.steps.len());
+        store::workflow_run_selected_step().min(steps.saturating_sub(1))
+    });
+    let header = view()
+        .flex_shrink_0()
+        .px(px(22.0))
+        .pt(px(18.0))
+        .gap(px(14.0))
+        .child(run_header(run))
+        .child(banners(run, ui.collapsed_settings_files));
     let diagram = view()
         .test_id("wf-run-diagram-panel")
         .flex_1()
@@ -279,7 +283,7 @@ fn tab_content(
     })
 }
 
-fn workflow_run_empty_state(workflow_name: &str) -> impl IntoElement + use<> {
+pub(super) fn workflow_run_empty_state(workflow_name: &str) -> impl IntoElement + use<> {
     let title = if workflow_name.trim().is_empty() {
         "No workflow runs yet".to_owned()
     } else {
@@ -1386,7 +1390,7 @@ fn tab_button(
 
 /// The view of the module tab people chose, in its card under the module's badge, drawn while it
 /// shows in the tabs' panel.
-fn module_tab_content(module_tab: Memo<Option<String>>) -> impl IntoElement {
+pub(super) fn module_tab_content(module_tab: Memo<Option<String>>) -> impl IntoElement {
     view().px(px(22.0)).pb(px(16.0)).child(dynamic(move || {
         match module_tab
             .get()
@@ -2619,20 +2623,17 @@ fn diff_tab_body(run: &RunDiffs, collapsed_files: Signal<BTreeSet<String>>) -> A
 
 /// The question rounds the run's agents wait on (BRUK-911), answered here as in the Inbox: the
 /// drafts and the sending are the round's, so either view sends them once and both stop asking.
-fn question_rounds_bar() -> impl IntoElement {
+pub(super) fn question_rounds_bar() -> impl IntoElement {
     // Read in place: copying the whole run view on every runner event isn't needed for this.
     let rounds = computed(store::workflow_run_question_rounds);
-    view()
-        .px(px(22.0))
-        .pt(px(8.0))
-        .gap(px(10.0))
-        .child(dynamic(move || {
-            let mut list = view().gap(px(10.0));
-            for (title, round) in rounds.get() {
-                list = list.child(question_round_card(&title, &round));
-            }
-            list.into_element()
-        }))
+    view().px(px(22.0)).pt(px(8.0)).gap(px(10.0)).child(each(
+        move || rounds.get(),
+        |(_, round): &(String, QuestionRound)| round.id.clone(),
+        |item, _| {
+            let (title, round) = item.get_untracked();
+            question_round_card(&title, &round).into_element()
+        },
+    ))
 }
 
 fn question_round_card(title: &str, round: &QuestionRound) -> impl IntoElement {
@@ -2752,12 +2753,28 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
         }
     };
 
+    composer(
+        steer_draft,
+        steering_target_picker(),
+        || "Steer this step".to_owned(),
+        submit,
+        || store::active_workflow_run_state().is_terminal(),
+    )
+}
+
+pub(super) fn composer(
+    steer_draft: Signal<String>,
+    target: impl IntoElement,
+    label: impl Fn() -> String + Copy + 'static,
+    submit: impl Fn() + Copy + 'static,
+    disabled: impl Fn() -> bool + 'static,
+) -> impl IntoElement {
     view()
         .px(px(22.0))
         .pt(px(8.0))
         .pb(px(14.0))
         .gap(px(6.0))
-        .child(steering_target_picker())
+        .child(target)
         .child(
             view()
                 // Pressing Send leaves the box ready for the next note, as in a chat's composer.
@@ -2773,7 +2790,7 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
                 .border_color(palette::border_color())
                 .bg(palette::card_bg())
                 .child(
-                    input("Steer this step")
+                    input(label)
                         .test_id("wf-run-steer-input")
                         .value(move || steer_draft.get())
                         .on_change(move |value: &str| steer_draft.set(value.to_owned()))
@@ -2788,8 +2805,7 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
                         .test_id("wf-run-steer-send")
                         .accessibility_label("Send")
                         .disabled(move || {
-                            steer_draft.with(|text| text.trim().is_empty())
-                                || store::active_workflow_run_state().is_terminal()
+                            steer_draft.with(|text| text.trim().is_empty()) || disabled()
                         })
                         .on_press(submit)
                         .px(px(14.0))

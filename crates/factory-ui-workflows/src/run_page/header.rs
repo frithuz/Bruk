@@ -3,6 +3,7 @@ use chrono::{DateTime, Local};
 use factory_types::current_unix_seconds;
 
 pub(super) fn toolbar(page: Page) -> impl IntoElement {
+    let width = signal(0f32);
     let title = computed(move || {
         page.run.with(|r| {
             (
@@ -14,6 +15,7 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
     let calls = computed(move || page.description.with(|d| d.calls));
     view()
         .test_id("rp-toolbar")
+        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -43,6 +45,7 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
                 ),
         )
         .child(switcher(page))
+        .child(work::tabs(page, width))
         .child(
             control()
                 .test_id("rp-activity")

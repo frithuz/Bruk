@@ -155,6 +155,10 @@ impl Module for RunInsights {
 
 /// Puts a Run Insights module beside Bruk's offline built-in modules in the apps this test starts
 /// while it holds the first of what this returns, and gives what the module does.
+pub(super) fn run_insights_for_test() -> ModulesInPlace {
+    with_run_insights().0
+}
+
 fn with_run_insights() -> (ModulesInPlace, Insights) {
     let insights = Insights::default();
     let mut modules = factory_store::offline_builtin_modules();

@@ -945,3 +945,28 @@ fn audit_export_previews_the_interrupted_run_and_does_not_advance_it() {
     );
     assert_eq!(fs::read_to_string(export).unwrap(), data);
 }
+
+#[test]
+fn direct_run_page_keeps_recovery_stop_and_evidence_on_every_view() {
+    let temp = TempDir::new().unwrap();
+    run_child(temp.path(), "many");
+    let path = temp.path().join("bruk.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let id = db.list_all_workflow_runs().unwrap()[0].id.clone();
+    let mut app = crate::run_page::saved(path, id.clone());
+    for key in ["mod+1", "mod+2", "mod+3"] {
+        app.press_key(key).unwrap();
+        app.wait_for("id:wf-recovery-banner").unwrap();
+        app.wait_for("id:wf-recovery-check").unwrap();
+        assert!(!app.screen().matches("id:wf-run-steer-input").unwrap());
+    }
+    app.press("id:rp-technical").unwrap();
+    app.wait_for("id:audit-panel").unwrap();
+    app.tab_to("id:wf-recovery-stop");
+    app.press_key("space").unwrap();
+    app.wait_until_idle().unwrap();
+    assert_eq!(
+        db.get_workflow_run_by_id(&id).unwrap().unwrap().status,
+        RunExecutionState::Stopped
+    );
+}

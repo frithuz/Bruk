@@ -93,8 +93,7 @@ pub(crate) fn capture_window() {
             if run.is_empty() {
                 return (None, None);
             }
-            let selected = (!run.steps.is_empty())
-                .then(|| views.workflow_run_selected_step.min(run.steps.len() - 1));
+            let selected = views.module_index(&run);
             (Some(Arc::new(run)), selected)
         })
     });
@@ -116,6 +115,7 @@ pub(crate) struct SelectionKey {
     // Two live runs of the same workflow share the key above, even at the same step.
     run_id: Option<String>,
     selected_step: usize,
+    selection: Option<crate::run_page::Selection>,
     run_state: Option<RunExecutionState>,
     active_step: Option<usize>,
     editor_step: Option<String>,
@@ -150,6 +150,7 @@ pub(crate) fn selection_key() -> SelectionKey {
         run,
         run_id,
         selected_step,
+        selection: crate::run_page::selection(),
         run_state,
         active_step,
         editor_step,

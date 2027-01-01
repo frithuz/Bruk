@@ -20,8 +20,14 @@ use tempfile::TempDir;
 
 #[component]
 fn RunWindow() -> impl IntoElement {
+    store::watch_window_for_module_views();
     effect(|| {
         let mut commands = view_menu_items(true);
+        commands.push(
+            MenuItem::new("Refresh fixture")
+                .shortcut("mod+r")
+                .on_select(|| store::open_workflow_run_by_id("run-1")),
+        );
         commands.push(
             MenuItem::new("Inspector")
                 .shortcut("alt+mod+i")
@@ -508,4 +514,205 @@ fn silence_before_work_agent_silence_and_a_storage_hold_are_distinct() {
     let dir = setup(run);
     let app = start(&dir);
     assert_eq!(call_name(&app), "The disk is full, Step 1");
+}
+
+fn in_progress() -> WorkflowRunViewData {
+    let mut run = fixture(1);
+    run.execution_state = RunExecutionState::Running;
+    let first = &mut run.steps[0];
+    first.step_kind = "agent_task".into();
+    first.step_id = "read".into();
+    first.agent.agent_name = "Reader".into();
+    first.status = RunStepStatus::Running;
+    run
+}
+
+fn refresh(app: &mut App, dir: &TempDir, run: WorkflowRunViewData) {
+    save(
+        &ProjectDatabase::open(dir.path().join("factory.db")).unwrap(),
+        run,
+    );
+    app.press_key("mod+r").unwrap();
+}
+#[test]
+fn questions_and_gates_keep_the_draft_and_its_recipient() {
+    let mut run = in_progress();
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    let input = "id:wf-run-steer-input";
+    app.wait_for("Tell Reader something while it works")
+        .unwrap();
+    app.type_text(input, "Check totals").unwrap();
+    let before = app.screen().id(input).unwrap();
+    run.steps.push(RunStepDetail {
+        title: "Propose a fix".into(),
+        step_kind: "agent_task".into(),
+        number: 2,
+        status: RunStepStatus::WaitingForAnswers,
+        node_path: "patch/job".parse().unwrap(),
+        question_round: Some(factory_workflows::QuestionRound {
+            id: "question-1".into(),
+            questions: vec![factory_types::AgentQuestion {
+                question: "Which branch?".into(),
+                options: vec!["main".into()],
+            }],
+        }),
+        ..Default::default()
+    });
+    run.steps.push(RunStepDetail {
+        title: "Review a patch".into(),
+        step_kind: "approval_gate".into(),
+        number: 3,
+        status: RunStepStatus::NeedsApproval,
+        node_path: "review/job".parse().unwrap(),
+        gate_id: Some("review-1".into()),
+        ..Default::default()
+    });
+    run.active_step_index = 2;
+    refresh(&mut app, &dir, run.clone());
+    app.wait_for("id:wf-run-questions").unwrap();
+    assert_eq!(before, app.screen().id(input).unwrap());
+    app.press_key("x").unwrap();
+    assert_eq!(
+        app.screen().input_text(input).unwrap(),
+        Some("Check totalsx")
+    );
+    app.wait_for("id:wf-run-suggestion-0-0").unwrap();
+    app.press("id:rp-request-1").unwrap();
+    app.wait_for("id:rp-explanation >> text:Review a patch")
+        .unwrap();
+    app.wait_for("Tell Reader something while it works")
+        .unwrap();
+    app.press_key("mod+3").unwrap();
+    app.wait_for("id:wf-run-answer-0").unwrap();
+    run.steps[0].status = RunStepStatus::Done;
+    run.steps[1].status = RunStepStatus::Running;
+    run.steps[1].agent.agent_name = "Patcher".into();
+    run.steps[1].question_round = None;
+    run.active_step_index = 1;
+    refresh(&mut app, &dir, run);
+    app.wait_for("id:wf-run-steer-select").unwrap();
+    assert!(
+        app.screen()
+            .accessibility_state("id:wf-run-steer-send")
+            .unwrap()
+            .disabled
+    );
+    app.press("id:wf-run-steer-select").unwrap();
+    app.press("role:option[Propose a fix]").unwrap();
+    app.wait_for("Tell Patcher something while it works")
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text(input).unwrap(),
+        Some("Check totalsx")
+    );
+}
+
+#[test]
+fn modules_follow_the_selected_step_and_remain_available_at_narrow_widths() {
+    let _modules = crate::module_slots_flows::run_insights_for_test();
+    let mut run = in_progress();
+    run.steps.push(RunStepDetail {
+        step_id: "gate".into(),
+        title: "Read changes".into(),
+        step_kind: "approval_gate".into(),
+        number: 2,
+        status: RunStepStatus::NeedsApproval,
+        node_path: "review/job".parse().unwrap(),
+        gate_id: Some("review-1".into()),
+        ..Default::default()
+    });
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.wait_for("Cost of Read the issue").unwrap();
+    app.press("id:wf-tab-module-acme-insights-coverage")
+        .unwrap();
+    app.wait_for("Coverage at Read the issue").unwrap();
+    app.press("id:rp-request-0").unwrap();
+    app.wait_for("Notes on Read changes").unwrap();
+    app.wait_for("Coverage at Read changes").unwrap();
+    app.press_key("mod+4").unwrap();
+    app.wait_for("Back to Coverage").unwrap();
+    app.press("id:rp-back").unwrap();
+    app.wait_for("Coverage at Read changes").unwrap();
+    app.press_key("mod+2").unwrap();
+    resize_window_holding(&mut app, "id:rp-page", Size::new(px(700.), px(800.)));
+    app.press("id:rp-more").unwrap();
+    app.press("role:option[Coverage · Run Insights]").unwrap();
+    app.wait_for("Coverage at Read changes").unwrap();
+}
+
+pub(super) fn saved(path: std::path::PathBuf, id: String) -> App {
+    start_window(Root::new::<RunWindow>(|| ()), move || {
+        store::init_with_database_path(&path, factory_runner::LocalRunner);
+        store::open_workflow_run_by_id(&id);
+    })
+}
+
+pub(super) fn launch(dir: &TempDir, definition: &str) -> App {
+    crate::common::look_for_relay_flag();
+    let path = dir.path().join("factory.db");
+    let repo = dir.path().join("project");
+    let defs = repo.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&defs).unwrap();
+    std::fs::write(defs.join("release.yaml"), definition).unwrap();
+    let db = ProjectDatabase::open(&path).unwrap();
+    db.register_project("project", &repo, "main", "").unwrap();
+    start_window(Root::new::<RunWindow>(|| ()), move || {
+        store::init_with_database_path(&path, factory_runner::LocalRunner);
+        store::open_workflows_for_project(1);
+        store::open_workflows_run_form("release");
+        assert!(store::start_run_from_form("release"));
+    })
+}
+
+#[test]
+fn output_storage_hold_works_in_each_view_and_resume_saves_the_affected_output() {
+    use crate::common::wait_for_run_saved;
+    let temp = TempDir::new().unwrap();
+    let output = temp.path().join("tool-output");
+    std::fs::write(&output, "unavailable").unwrap();
+    let mut app = launch(
+        &temp,
+        r#"id: release
+meta: {bruk: {name: Release}}
+initial: Report
+states:
+  Report:
+    invoke:
+      id: report
+      src: bruk.shell
+      input: {command: 'printf checked'}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
+    let id = wait_for_run_saved(&mut app, 1, RunExecutionState::Paused);
+    let db = ProjectDatabase::open(temp.path().join("factory.db")).unwrap();
+    let paused = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    let entry = paused.view.facts.storage.unwrap().entry;
+    for key in ["mod+1", "mod+2", "mod+3"] {
+        app.press_key(key).unwrap();
+        app.wait_for("id:wf-output-cleanup").unwrap();
+        app.wait_for("id:wf-held-message").unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|s| s.contains("Check step 1") && s.contains("Resume"))
+        );
+        assert!(!app.screen().matches("id:wf-run-steer-input").unwrap());
+        assert!(
+            !app.screen()
+                .accessibility_state("id:wf-header-stop")
+                .unwrap()
+                .disabled
+        );
+    }
+    std::fs::remove_file(output).unwrap();
+    app.press("id:wf-header-pause").unwrap();
+    wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
+    let page = db.tool_output(1, &id, entry, None);
+    assert_eq!(page.state, factory_workflows::output::State::Complete);
+    assert!(page.parts.iter().any(|part| part.text == "checked"));
 }
