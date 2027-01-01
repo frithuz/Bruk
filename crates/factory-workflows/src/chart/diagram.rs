@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 use super::Document;
 
+mod routes;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Diagram {
     pub cards: Vec<Card>,
@@ -59,6 +61,11 @@ pub struct Call {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edge {
+    /// A note is display text, never evidence that this route was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
     pub trigger: String,
     pub invoke_id: Option<String>,
     pub guard: Option<String>,
@@ -68,11 +75,13 @@ pub struct Edge {
 impl Diagram {
     pub fn build(doc: &Document, projection: &Projection) -> Self {
         let mut calls = BTreeMap::<_, Vec<Call>>::new();
-        for site in sites(doc.machine())
-            .into_iter()
-            .filter(|site| site.kind == Kind::Invoke)
-        {
-            calls.entry(site.state).or_default().push(Call {
+        let declarations = sites(doc.machine());
+        let mut invocations = BTreeMap::new();
+        for site in declarations.iter().filter(|site| site.kind == Kind::Invoke) {
+            if let Some(id) = site.value["id"].as_str() {
+                invocations.insert((&site.state, id), site.value);
+            }
+            calls.entry(site.state.clone()).or_default().push(Call {
                 id: site.value["id"].as_str().unwrap_or("?").into(),
                 src: site.value["src"].as_str().unwrap_or("?").into(),
             });
@@ -86,7 +95,13 @@ impl Diagram {
                     .unwrap_or("?")
                     .into()
             });
+            let invoke = edge
+                .invoke_id
+                .as_deref()
+                .and_then(|id| invocations.get(&(&edge.from, id)).copied());
             routes.entry(&edge.from).or_default().push(Edge {
+                note: doc.description(&edge.pointer).map(|(s, _)| s.to_owned()),
+                condition: routes::condition(edge, invoke, projection, doc),
                 trigger: edge.trigger.clone(),
                 invoke_id: edge.invoke_id.clone(),
                 guard,

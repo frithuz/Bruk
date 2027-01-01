@@ -102,6 +102,23 @@ impl Expression {
         parser::parse(source, &mut remaining)
     }
 
+    /// Recognize exactly a comparison of a result field with a literal.
+    /// Keep compound conditions, partial matches and computed values opaque.
+    pub(crate) fn result_equality(&self, invoke: &str) -> Option<(&str, &Value)> {
+        let Node::Binary("==", a, b) = &self.node else {
+            return None;
+        };
+        let (path, value) = match (&a.node, &b.node) {
+            (Node::Path(p), Node::Literal(v)) | (Node::Literal(v), Node::Path(p)) => (p, v),
+            _ => return None,
+        };
+        let [Key::Field(root), Key::Field(id), Key::Field(field)] = path.as_slice() else {
+            return None;
+        };
+        ((root == "event" && id == "output") || (root == "steps" && id == invoke))
+            .then_some((field, value))
+    }
+
     pub fn references(&self) -> Vec<Vec<String>> {
         let mut refs = Vec::new();
         self.collect(&mut refs);
