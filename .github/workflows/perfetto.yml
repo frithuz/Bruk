@@ -1,0 +1,80 @@
+name: Update Perfetto
+
+on:
+  schedule:
+    - cron: "23 11 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: update-perfetto
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  update:
+    name: Propose a Perfetto update
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the update branch
+      pull-requests: write # propose the two pins together
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for a newer release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh api repos/google/perfetto/releases/latest --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          current="$(jq -er '.devDependencies.perfetto | split("@") | last' package.json)"
+          if printf '%s\n' "${tag#v}" "$current" | sort -V -C; then
+            echo "Perfetto $current is already current."
+            exit 0
+          fi
+
+          # A closed PR also counts as a decision on this release.
+          previous="$(gh pr list --base main --head "deps/perfetto-$tag" --state all --json url --jq '.[0].url // empty')"
+          if [ -n "$previous" ]; then
+            echo "Already proposed $tag in $previous"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Install the pinned tools using public registries
+        if: steps.release.outputs.tag
+        uses: $/.github/actions/setup-rust
+
+      - name: Update and verify both pins
+        if: steps.release.outputs.tag
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          pnpm perfetto:update "$TAG"
+          unset GITHUB_TOKEN
+          pnpm install --frozen-lockfile --offline --ignore-scripts
+          pnpm exec bats scripts/tests/perfetto.bats
+          test -s .agents/skills/perfetto/SKILL.md
+
+      - name: Open the update pull request
+        if: steps.release.outputs.tag
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch="deps/perfetto-$TAG"
+          title="tools: update the Perfetto CLI and skill to $TAG"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package.json pnpm-lock.yaml
+          git commit -m "$title"
+          git -c 'credential.helper=!gh auth git-credential' push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "$title" \
+            --body "Update both pins to [Perfetto $TAG](https://github.com/google/perfetto/releases/tag/$TAG)."

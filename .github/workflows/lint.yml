@@ -127,3 +127,4 @@ jobs:
             target/nextest/ci*/junit.xml
             target/nextest/ci*/trace.json
           if-no-files-found: error
+          retention-days: 90

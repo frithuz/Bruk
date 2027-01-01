@@ -18,6 +18,13 @@ packages:
   - scripts
 includeWorkspaceRoot: true
 
+# Expose only the Perfetto skill, alongside the repository's own skills.
+skills:
+  dirs: [.agents/skills]
+permissions:
+  perfetto-skill@git+https://github.com/google/perfetto.git:
+    skills: [perfetto]
+
 # The platforms Bruk is built on: resolving fails if a tool stops publishing for one of them.
 supportedArchitectures:
   required:
@@ -27,6 +34,20 @@ supportedArchitectures:
 
 # What pnpm can't pick from a gh-release: tool's assets on its own.
 ghReleaseTools:
+  # Perfetto puts the recorder and SQL shell in a folder named after the platform.
+  google/perfetto:
+    asset: "{{.OS}}-{{.Arch}}.zip"
+    replacements:
+      darwin: mac
+    files:
+      - name: perfetto
+        src: "{{.OS}}-{{.Arch}}/perfetto"
+      - name: trace_processor
+        src: "{{.OS}}-{{.Arch}}/trace_processor_shell"
+    supported_envs:
+      - darwin/arm64
+      - linux/amd64
+      - linux/arm64
   # The Contrib distribution includes the OTLP receiver and JSON file exporter.
   open-telemetry/opentelemetry-collector-releases:
     asset: otelcol-contrib_{{trimV .Version}}_{{.OS}}_{{.Arch}}.tar.gz

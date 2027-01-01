@@ -96,6 +96,10 @@ Developer ID, notarization and the configured updater keys.
   packages the `.app` bundle (`pnpm package`) and runs the app through nsh (`pnpm -C scripts dev:nsh`), from
   nsh's GitHub release: `ghReleaseTools` in `pnpm-workspace.yaml` names the asset, and pnpm keeps
   the runtimes nsh looks for next to it.
+- pnpm links the [Perfetto skill](https://perfetto.dev/docs/getting-started/using-ai) into
+  `.agents/skills/perfetto`. Use `pnpm perfetto:update <version>` to move it with the CLI.
+  Perfetto publishes the skill under a separate Git ref, so `pnpm update --latest` can leave it
+  behind. The Update Perfetto workflow checks weekly and proposes both pins in one pull request.
 - The nsh CLI in `package.json` (`gh-release:longbridge/nsh@<version>`) must match the single
   copy of `nsh-core` in `Cargo.lock`. The tasks that run nsh through `scripts/nsh-cli.sh`,
   `pnpm -C scripts lint:nsh`, `pnpm pipeline` and CI reject a mismatch or duplicate. To upgrade nsh,
@@ -320,6 +324,7 @@ target through `--workspace`, and the job sets debug info on the dev profile, wh
 profile inherits. The build has the test hooks turned on. `pnpm -C scripts lint:desktop` checks the app
 without them.
 
+GitHub Actions keeps test timing artifacts for 90 days so you can compare runs across revisions.
 Download JUnit reports and Perfetto traces from the workflow run's artifacts. Each nextest
 invocation in a job uses a separate profile in `.config/nextest.toml` so the reports can
 coexist under `target/nextest/<profile>/`. A failed run can have partial results.
@@ -331,8 +336,10 @@ coexist under `target/nextest/<profile>/`. A failed run can have partial results
 
 JUnit records individual test durations and reasons for skips. Open `trace.json` in
 [Perfetto](https://ui.perfetto.dev/) to see which tests ran together and when slots sat idle.
-Each row represents a nextest slot. The trace covers test execution only. The registry's
-task durations also include time waiting for pnpm's Cargo slot.
+Each row represents a nextest slot. To query the same trace with SQL, use
+`pnpm exec trace_processor target/nextest/local/trace.json`. The `perfetto` command records
+new traces. Nextest traces cover test execution only. The registry's task durations also
+include time waiting for pnpm's Cargo slot.
 
 The test scripts enable [nextest recording](https://nexte.st/docs/features/record-replay-rerun/).
 The recording includes captured output and stays in nextest's local store. Replay a local run

@@ -163,6 +163,7 @@ jobs:
             target/nextest/ci/junit.xml
             target/nextest/ci/trace.json
           if-no-files-found: error
+          retention-days: 90
 
       - name: Upload verifier and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -495,6 +496,7 @@ jobs:
             target/nextest/ci/junit.xml
             target/nextest/ci/trace.json
           if-no-files-found: error
+          retention-days: 90
 
       - name: Generate Native Shell update manifest
         env:

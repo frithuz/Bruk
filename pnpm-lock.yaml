@@ -181,6 +181,7 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
   ghReleaseTools:
+    google/perfetto: sha256-RoXUpMC/wnJrABVkpG3LP1a4CuShXUMYT7QYzYnfeXg=
     longbridge/nsh: sha256-4T+8E2iQkWlfhrMQsfPaEnyPo4XnsxXp2X54WuBLAU8=
     open-telemetry/opentelemetry-collector-releases: sha256-bEXxowAg9HF0IZOo7oRG4zLBh7fx/sX7nX4bP54HArI=
     rustfs/rustfs: sha256-TOwOCBEuC0TOr2h1rAbKLCQN0IVlLBx5cHpmfl2eKq0=
@@ -188,6 +189,9 @@ settings:
 importers:
 
   .:
+    dependenciesMeta:
+      perfetto:
+        tool: true
     devDependencies:
       '@bruk/bundle':
         specifier: workspace:*
@@ -240,6 +244,12 @@ importers:
       otelcol-contrib:
         specifier: gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0
         version: gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0
+      perfetto:
+        specifier: gh-release:google/perfetto@60.0
+        version: gh-release:google/perfetto@60.0
+      perfetto-skill:
+        specifier: github:google/perfetto#refs/ai-agent-tag/v60.0&path:/plugins/perfetto
+        version: https://codeload.github.com/google/perfetto/tar.gz/a9a11cae4195faa35b70680c4f6832e55e08aec2#path:/plugins/perfetto
       rustfs:
         specifier: gh-release:rustfs/rustfs@1.1.0
         version: gh-release:rustfs/rustfs@1.1.0
@@ -858,6 +868,56 @@ packages:
     version: 0.167.0
     hasBin: true
 
+  perfetto-skill@https://codeload.github.com/google/perfetto/tar.gz/a9a11cae4195faa35b70680c4f6832e55e08aec2#path:/plugins/perfetto:
+    resolution: {gitHosted: true, integrity: sha512-PiGCRF6OkEGbReyXcg3IQ7NOukuJ/8GBzM7ynDiie8ferSm7yjUpu9C4trVsfTwVaTSoiajiyAUIOVLm2ayn6A==, path: /plugins/perfetto, tarball: https://codeload.github.com/google/perfetto/tar.gz/a9a11cae4195faa35b70680c4f6832e55e08aec2}
+    version: 0.0.0
+
+  perfetto@gh-release:google/perfetto@60.0:
+    resolution:
+      type: variations
+      variants:
+        - resolution:
+            archive: zip
+            bin:
+              perfetto: linux-amd64/perfetto
+              trace_processor: linux-amd64/trace_processor_shell
+            integrity: sha256-YshI+6IuZvuHDigy9pe6Cmp86RMFsrFkVNrfIAUdjhA=
+            type: binary
+            url: https://github.com/google/perfetto/releases/download/v60.0/linux-amd64.zip
+          targets:
+            - cpu: x64
+              os: linux
+            - cpu: x64
+              os: linux
+              libc: musl
+        - resolution:
+            archive: zip
+            bin:
+              perfetto: linux-arm64/perfetto
+              trace_processor: linux-arm64/trace_processor_shell
+            integrity: sha256-UYHHb0xixNNPRAt+ZguGYZY9uK875D0i7ggsJt2t7ns=
+            type: binary
+            url: https://github.com/google/perfetto/releases/download/v60.0/linux-arm64.zip
+          targets:
+            - cpu: arm64
+              os: linux
+            - cpu: arm64
+              os: linux
+              libc: musl
+        - resolution:
+            archive: zip
+            bin:
+              perfetto: mac-arm64/perfetto
+              trace_processor: mac-arm64/trace_processor_shell
+            integrity: sha256-MkdJ8Fhw0V7nLrftwUz7qcxcMpujZYCaTDP4hlQ0NPM=
+            type: binary
+            url: https://github.com/google/perfetto/releases/download/v60.0/mac-arm64.zip
+          targets:
+            - cpu: arm64
+              os: darwin
+    version: '60.0'
+    hasBin: true
+
   require-from-string@2.0.2:
     resolution: {integrity: sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw==}
     engines: {node: '>=0.10.0'}
@@ -1049,6 +1109,10 @@ snapshots:
   nsh@gh-release:longbridge/nsh@0.12.0: {}
 
   otelcol-contrib@gh-release:open-telemetry/opentelemetry-collector-releases@0.167.0: {}
+
+  perfetto-skill@https://codeload.github.com/google/perfetto/tar.gz/a9a11cae4195faa35b70680c4f6832e55e08aec2#path:/plugins/perfetto: {}
+
+  perfetto@gh-release:google/perfetto@60.0: {}
 
   require-from-string@2.0.2: {}
 
