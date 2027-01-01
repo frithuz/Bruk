@@ -51,6 +51,7 @@
 //! out, or the branch's history rewritten) holds the run at it, frozen, for people to put the
 //! checkout back and Retry Step.
 
+mod edits;
 mod questions;
 mod results;
 mod tools;
@@ -514,6 +515,11 @@ fn step_children(
 /// every so often.
 enum Signal {
     Event(AgentEvent),
+    Edits {
+        child: Option<String>,
+        id: String,
+        preview: edits::Preview,
+    },
     Recording {
         child: Option<String>,
         id: String,
@@ -647,6 +653,13 @@ impl<'a> StepTranscript<'a> {
     /// Takes in one signal from the agent or its subagents (a turn's `Done` is the caller's).
     fn hear(&mut self, env: &StepEnv<'_>, signal: Signal) {
         match signal {
+            Signal::Edits { child, id, preview } => {
+                let tools = match child {
+                    Some(child) => &mut self.children.entry(child).or_default().tools,
+                    None => &mut self.tools,
+                };
+                tools.edits.insert(id, preview);
+            }
             Signal::Recording {
                 child,
                 id,
@@ -995,20 +1008,6 @@ fn tool_verb(kind: ToolKind) -> &'static str {
         ToolKind::SwitchMode => "Switch mode",
         _ => "Tool",
     }
-}
-
-/// Lines added and removed between two versions of a file, around their common start and end.
-fn changed_lines(old: Option<&str>, new: &str) -> (usize, usize) {
-    let old: Vec<&str> = old.map(|text| text.lines().collect()).unwrap_or_default();
-    let new: Vec<&str> = new.lines().collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    (new.len() - prefix - suffix, old.len() - prefix - suffix)
 }
 
 /// Sends the drained steering notes to the running turn, one at a time. Says whether steering
@@ -3341,6 +3340,10 @@ mod tests {
 
     #[test]
     fn changed_lines_count_around_the_common_start_and_end() {
+        let changed_lines = |old: Option<&str>, new: &str| {
+            crate::changes::TextChanges::between(old.unwrap_or("").as_bytes(), new.as_bytes())
+                .counts()
+        };
         assert_eq!(changed_lines(None, "a\nb\n"), (2, 0));
         assert_eq!(changed_lines(Some("a\nb\nc\n"), "a\nB\nc\n"), (1, 1));
         assert_eq!(changed_lines(Some("a\nb\n"), "a\nb\nc\nd\n"), (2, 0));

@@ -33,6 +33,7 @@ struct Capture {
     last: Option<Instant>,
     unsupported: bool,
     preview: usize,
+    edits: super::edits::Edits,
 }
 
 impl Recording {
@@ -82,12 +83,13 @@ impl Results {
                 if hidden {
                     return None;
                 }
-                let source = self.source.as_ref()?;
+                let source = self.source.as_ref();
                 let entry = EntryId::new_v4();
                 let recording = Recording {
                     entry,
                     capture: Arc::new(Mutex::new(Capture {
-                        writer: Some(source.writer(entry)),
+                        writer: source.map(|src| src.writer(entry)),
+                        edits: Default::default(),
                         last: None,
                         unsupported: false,
                         preview: 0,
@@ -107,6 +109,18 @@ impl Results {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+        let mut edited = false;
+        if let Some(Capture { edits, writer, .. }) = capture.as_deref_mut() {
+            let id = id.clone();
+            if let Some(preview) = edits.observe(event, writer.as_mut()) {
+                edited = true;
+                let _ = tx.send(Signal::Edits {
+                    child: child.map(str::to_owned),
+                    id,
+                    preview,
+                });
+            }
+        }
         let (title, text, append, status, unsupported) = match event {
             AgentEvent::ToolCallStarted(call) => {
                 if !hidden {
@@ -121,7 +135,7 @@ impl Results {
                 let omitted = update.unsupported_output
                     || (update.raw_output.is_some()
                         && update.output_text.is_none()
-                        && update.diffs.is_empty()
+                        && !edited
                         && update.exit_code.is_none());
                 update.raw_output = None;
                 update.locations.clear();
@@ -141,6 +155,7 @@ impl Results {
             last,
             unsupported: missing,
             preview,
+            ..
         }) = capture.as_deref_mut()
         {
             if let Some(label) = title.as_deref() {
@@ -179,6 +194,7 @@ impl Results {
                 tools::bounded(std::mem::take(body), budget)
             };
         }
-        !matches!(event,AgentEvent::ToolCallUpdated(u) if append && budget==0 && u.title.is_none()&&u.exit_code.is_none()&&u.status.is_none()&&u.diffs.is_empty())
+        edited
+            || !matches!(event,AgentEvent::ToolCallUpdated(u) if append && budget==0 && u.title.is_none()&&u.exit_code.is_none()&&u.status.is_none()&&u.diffs.is_empty())
     }
 }

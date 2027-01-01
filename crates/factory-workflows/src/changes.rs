@@ -26,6 +26,38 @@ pub struct File {
     pub content: Option<String>,
 }
 
+/// Half-open, zero-based ranges in the original and resulting text.
+/// The header uses one-based positions except at empty insertion points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hunk {
+    pub before: std::ops::Range<u32>,
+    pub after: std::ops::Range<u32>,
+}
+impl std::fmt::Display for Hunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let start = |r: &std::ops::Range<u32>| r.start + u32::from(!r.is_empty());
+        write!(
+            f,
+            "@@ -{},{} +{},{} @@",
+            start(&self.before),
+            self.before.len(),
+            start(&self.after),
+            self.after.len()
+        )
+    }
+}
+
+/// The same coordinates can be streamed into a tool result or retained
+/// in a review. An absent old coordinate is an addition.
+pub enum PatchPart<'a> {
+    Header(Hunk),
+    Row {
+        old: Option<u32>,
+        new: Option<u32>,
+        text: &'a str,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub old: Option<u32>,

@@ -79,20 +79,51 @@ setters!(FileLocation {
     with_line(line): some_exact u32;
 });
 
+/// Only the provider can identify a deletion or rename. Empty text is
+/// a valid file body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EditOperation {
+    Create,
+    Modify,
+    Delete,
+    Rename,
+}
+
 /// A change to one file. `old_text` is `None` for a new file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FileDiff {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<EditOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing_text: bool,
     #[serde(default)]
     pub old_text: Option<String>,
     pub new_text: String,
 }
 
 impl FileDiff {
+    pub fn unavailable(path: impl Into<PathBuf>) -> Self {
+        Self {
+            missing_text: true,
+            ..Self::new(path, "")
+        }
+    }
+
     pub fn new(path: impl Into<PathBuf>, new_text: impl Into<String>) -> Self {
         Self {
             path: path.into(),
+            old_path: None,
+            operation: None,
+            binary: None,
+            missing_text: false,
             old_text: None,
             new_text: new_text.into(),
         }
@@ -101,6 +132,8 @@ impl FileDiff {
 
 setters!(FileDiff {
     with_old_text(old_text): some String;
+    with_operation(operation): some_exact EditOperation;
+    with_binary(binary): some_exact bool;
 });
 
 /// A tool call the agent started.
@@ -156,7 +189,7 @@ setters!(ToolCall {
 });
 
 /// A change to a tool call. Fields left `None` or empty are unchanged; locations and diffs add to
-/// the earlier ones.
+/// the earlier ones unless replace_diffs is set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ToolCallUpdate {
@@ -175,6 +208,10 @@ pub struct ToolCallUpdate {
     /// replacement snapshot, including a snapshot containing zero bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub append_output: bool,
+    /// A supplied snapshot replaces every previous edit in this call.
+    /// Other modules can instead report consecutive edits to one file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_diffs: bool,
     /// The provider reported content Bruk cannot display as text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsupported_output: bool,
@@ -204,6 +241,7 @@ impl ToolCallUpdate {
             mcp_server: None,
             output_text: None,
             append_output: false,
+            replace_diffs: false,
             unsupported_output: false,
             exit_code: None,
             raw_output: None,

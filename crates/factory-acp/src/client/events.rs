@@ -306,6 +306,7 @@ pub(crate) fn convert(update: &acp::SessionUpdate, state: &mut EventState) -> Ve
             // ACP content replaces the previous collection, even when
             // the replacement is empty. Omission leaves it alone.
             if let Some(content) = fields.content.as_deref() {
+                event.replace_diffs = true;
                 event.unsupported_output = unsupported(content);
                 event.output_text = Some(text.unwrap_or_default());
             }

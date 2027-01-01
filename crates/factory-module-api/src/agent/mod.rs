@@ -33,9 +33,9 @@ pub use descriptor::{
 };
 pub use error::AgentError;
 pub use events::{
-    AgentEvent, AgentSessionCallbacks, FileDiff, FileLocation, McpServerState, NativeTrace,
-    PlanEntry, PlanEntryStatus, PlanPriority, ToolCall, ToolCallStatus, ToolCallUpdate,
-    ToolEvidence, ToolKind, UsageReport, UsageScope,
+    AgentEvent, AgentSessionCallbacks, EditOperation, FileDiff, FileLocation, McpServerState,
+    NativeTrace, PlanEntry, PlanEntryStatus, PlanPriority, ToolCall, ToolCallStatus,
+    ToolCallUpdate, ToolEvidence, ToolKind, UsageReport, UsageScope,
 };
 pub use install::{AgentStatus, DownloadPreview, InstallRequest, InstallStatus};
 pub use model::{offered_model, pins_model_version};

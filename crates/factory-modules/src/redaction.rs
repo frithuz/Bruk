@@ -59,10 +59,13 @@ impl EventRedactor {
     fn diffs(&self, diffs: &mut [FileDiff]) {
         for diff in diffs {
             self.path(&mut diff.path);
-            if let Some(old) = &mut diff.old_text {
-                *old = self.redactor.redact(old);
+            if let Some(old) = &mut diff.old_path {
+                self.path(old);
             }
-            diff.new_text = self.redactor.redact(&diff.new_text);
+            if let Some(old) = &mut diff.old_text {
+                *old = self.redactor.redact_lines(old);
+            }
+            diff.new_text = self.redactor.redact_lines(&diff.new_text);
         }
     }
 

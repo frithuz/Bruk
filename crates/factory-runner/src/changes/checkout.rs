@@ -1,9 +1,10 @@
 //! Git supplies names, renames, modes and original blobs. Keep uncommitted
 //! bytes in memory only. Never write a worktree snapshot for a display diff.
+use super::TextChanges;
 use crate::git::{diff_git_command, mark_untracked_files};
 use factory_secrets::SecretRedactor;
+use factory_workflows::changes::PatchPart;
 use factory_workflows::changes::{Coverage, File, Line, Patch};
-use imara_diff::{Algorithm, Diff, InternedInput};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -65,67 +66,21 @@ impl Image {
         if binary || self.identity == to.identity {
             return (file, Patch::default());
         }
-        let input = InternedInput::new(self.bytes.as_ref(), to.bytes.as_ref());
-        let mut diff = Diff::compute(Algorithm::Histogram, &input);
-        diff.postprocess_lines(&input);
-        file.additions = diff.count_additions() as usize;
-        file.deletions = diff.count_removals() as usize;
+        let diff = TextChanges::between(&self.bytes, &to.bytes);
+        (file.additions, file.deletions) = diff.counts();
         let mut patch = Vec::new();
         if retain {
             let old = redactor.redact_lines(std::str::from_utf8(&self.bytes).expect("text"));
             let new = redactor.redact_lines(std::str::from_utf8(&to.bytes).expect("text"));
-            let old: Vec<_> = old.split_inclusive('\n').collect();
-            let new: Vec<_> = new.split_inclusive('\n').collect();
-            let context = |a: u32, b: u32| {
-                let left = old.get(a as usize);
-                let right = new.get(b as usize);
-                let safe = if left == right {
-                    right.copied().unwrap_or("")
-                } else {
-                    "[redacted]"
-                };
-                Line {
-                    old: Some(a + 1),
-                    new: Some(b + 1),
-                    text: safe.into(),
-                }
-            };
-            let mut previous: Option<(u32, u32)> = None;
-            for h in diff.hunks() {
-                if let Some((a, b)) = previous {
-                    let gap = h.before.start - a;
-                    for i in 0..gap.min(3) {
-                        patch.push(context(a + i, b + i));
-                    }
-                    for i in gap.saturating_sub(3).max(3)..gap {
-                        patch.push(context(a + i, b + i));
-                    }
-                } else {
-                    for i in (1..=h.before.start.min(3)).rev() {
-                        patch.push(context(h.before.start - i, h.after.start - i));
-                    }
-                }
-                previous = Some((h.before.end, h.after.end));
-                for i in h.before {
+            diff.visit(&old, &new, |part| {
+                if let PatchPart::Row { old, new, text } = part {
                     patch.push(Line {
-                        old: Some(i + 1),
-                        new: None,
-                        text: old.get(i as usize).copied().unwrap_or("[redacted]").into(),
+                        old,
+                        new,
+                        text: text.into(),
                     });
                 }
-                for i in h.after {
-                    patch.push(Line {
-                        old: None,
-                        new: Some(i + 1),
-                        text: new.get(i as usize).copied().unwrap_or("[redacted]").into(),
-                    });
-                }
-            }
-            if let Some((a, b)) = previous {
-                for i in 0..(input.before.len() as u32 - a).min(3) {
-                    patch.push(context(a + i, b + i));
-                }
-            }
+            });
         }
         (file, Arc::new(patch))
     }

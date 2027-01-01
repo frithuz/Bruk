@@ -637,6 +637,9 @@ impl RunningTool {
                 other => format_tool_input(other),
             });
         }
+        if update.replace_diffs {
+            self.diffs.clear();
+        }
         self.diffs.extend(update.diffs);
     }
 

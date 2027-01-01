@@ -1,10 +1,10 @@
 //! One log per session and turn. Provider IDs never leave this map.
 //! Start, result and terminal status can arrive independently.
 use super::{
-    NodePath, RunnerEvent, StepEnv, StepTranscriptEntry, changed_lines, emit_live_diffs,
+    NodePath, RunnerEvent, StepEnv, StepTranscriptEntry, edits::Preview, emit_live_diffs,
     results::Recording, tool_verb,
 };
-use factory_module_api::agent::{FileDiff, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind};
+use factory_module_api::agent::{ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind};
 use factory_workflows::{
     transcript::{EntryId, EntryRecord},
     workflow_run::{TerminalBadgeTone, TerminalLine, ToolStatusTone},
@@ -17,7 +17,6 @@ use std::{
 pub(super) const WINDOW: Duration = Duration::from_millis(100);
 pub(super) const PREVIEW_BYTES: usize = 8192;
 const PREVIEW_LINES: usize = 20;
-const MAX_PATHS: usize = 10;
 
 pub(super) struct Destination<'a, 'b> {
     pub env: &'a StepEnv<'b>,
@@ -56,6 +55,7 @@ impl Destination<'_, '_> {
 #[derive(Default)]
 pub(super) struct ToolLog {
     calls: HashMap<String, Call>,
+    pub edits: HashMap<String, Preview>,
     recordings: HashMap<String, Recording>,
     hidden: HashSet<String>,
     dirty: HashSet<String>,
@@ -85,7 +85,7 @@ impl ToolLog {
         tool.title = bounded(call.title, 1024);
         tool.kind = call.kind;
         tool.status = call.status;
-        tool.edits(call.diffs);
+        tool.edits = self.edits.remove(&call.id).unwrap_or_default();
         self.insert(to, call.id, tool);
     }
 
@@ -105,15 +105,16 @@ impl ToolLog {
         if self.hidden.contains(&update.id) {
             return;
         }
+        let previews = self.edits.remove(&id);
         let Some(tool) = self.calls.get_mut(&update.id) else {
             let mut tool = Call::new(&to, self.recordings.get(&id));
-            tool.apply(update);
+            tool.apply(update, previews);
             self.insert(to, id, tool);
             return;
         };
         let done = tool.done();
-        let edits = !update.diffs.is_empty();
-        if !tool.apply(update) {
+        let edits = previews.is_some();
+        if !tool.apply(update, previews) {
             return;
         }
         if !done && tool.done() {
@@ -174,8 +175,7 @@ struct Call {
     kind: ToolKind,
     status: ToolCallStatus,
     output: String,
-    paths: Vec<TerminalLine>,
-    omitted: usize,
+    edits: Preview,
 }
 
 impl Call {
@@ -188,8 +188,7 @@ impl Call {
             kind: ToolKind::Other,
             status: ToolCallStatus::Pending,
             output: String::new(),
-            paths: vec![],
-            omitted: 0,
+            edits: Preview::default(),
         }
     }
 
@@ -201,47 +200,26 @@ impl Call {
     }
 
     fn changes_files(&self) -> bool {
-        !self.paths.is_empty()
+        !self.edits.paths.is_empty()
             || matches!(
                 self.kind,
                 ToolKind::Edit | ToolKind::Delete | ToolKind::Move
             )
     }
 
-    fn edits(&mut self, diffs: Vec<FileDiff>) {
-        for diff in diffs {
-            if self.paths.len() == MAX_PATHS {
-                self.omitted += 1;
-                continue;
-            }
-            let (added, removed) = changed_lines(diff.old_text.as_deref(), &diff.new_text);
-            self.paths.push(TerminalLine {
-                badge: Some(
-                    if diff.old_text.is_none() {
-                        "New"
-                    } else {
-                        "Edit"
-                    }
-                    .into(),
-                ),
-                badge_tone: TerminalBadgeTone::Info,
-                text: bounded(diff.path.display().to_string(), 512),
-                muted_suffix: Some(format!("+{added} −{removed}")),
-            });
-        }
-    }
-
-    fn apply(&mut self, update: ToolCallUpdate) -> bool {
+    fn apply(&mut self, update: ToolCallUpdate, previews: Option<Preview>) -> bool {
         let ToolCallUpdate {
             title,
             status,
             output_text: output,
-            diffs,
             append_output,
             exit_code,
             ..
         } = update;
-        let mut changed = !diffs.is_empty();
+        let mut changed = previews.is_some();
+        if let Some(previews) = previews {
+            self.edits = previews;
+        }
         if self.record.exit_code.is_none() && exit_code.is_some() {
             self.record.exit_code = exit_code;
             changed = true;
@@ -270,7 +248,6 @@ impl Call {
                 self.output = text;
             }
         }
-        self.edits(diffs);
         changed
     }
 
@@ -283,7 +260,7 @@ impl Call {
             ToolCallStatus::Pending => ("pending", ToolStatusTone::Running),
             _ => ("running", ToolStatusTone::Running),
         };
-        let mut output_lines = self.paths.clone();
+        let mut output_lines = self.edits.paths.clone();
         let mut line = |text| {
             output_lines.push(TerminalLine {
                 badge: None,
@@ -292,8 +269,8 @@ impl Call {
                 muted_suffix: None,
             })
         };
-        if self.omitted > 0 {
-            line(format!("… {} more edits", self.omitted));
+        if self.edits.omitted > 0 {
+            line(format!("… {} more edits", self.edits.omitted));
         }
         let mut lines = self.output.lines();
         for text in lines.by_ref().take(PREVIEW_LINES) {

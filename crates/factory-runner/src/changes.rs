@@ -1,6 +1,8 @@
 //! Record checkout boundaries in worker order. No file contents, command
 //! arguments or Git errors escape the collector before redaction.
 mod checkout;
+mod text;
+pub(crate) use text::TextChanges;
 
 use crate::{RunnerEvent, StepEnv};
 use checkout::Checkout;

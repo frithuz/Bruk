@@ -53,7 +53,7 @@ pub(super) fn profile(
 fn exercise(
     mut req: WorkflowRunRequest,
     observe: impl FnMut(&RunControlHandle, &RunnerEvent),
-    inject: Option<(char, Option<Failure>)>,
+    inject: Option<(Stream, char, Option<Failure>)>,
 ) -> (Vec<RunnerEvent>, Saved) {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("profile.db");
@@ -83,9 +83,9 @@ fn exercise(
         finished_at: None,
     };
     let journal = JournalStore::new(Arc::new(Mutex::new(db)), project.id).with_initial(saved);
-    let fault = inject.map(|(starts, error)| {
+    let fault = inject.map(|(stream, starts, error)| {
         Arc::new(output::Fault {
-            stream: Stream::Result,
+            stream,
             folder: home.path().into(),
             starts,
             error,
@@ -266,7 +266,7 @@ fn parent_and_child_wait_for_slow_storage_and_resume_after_failed_writes() {
         let (events, saved) = exercise(
             f.request_with(ProjectSandboxMode::WorkspaceWrite, "lead"),
             |_, _| {},
-            Some((initial, failure)),
+            Some((Stream::Result, initial, failure)),
         );
         assert_eq!(dispatched.load(Ordering::SeqCst), 2);
         let view = factory_runner_api::run_view_from_history("repo", "Test", 1, &events);
@@ -282,4 +282,59 @@ fn parent_and_child_wait_for_slow_storage_and_resume_after_failed_writes() {
             saved.check(entry, State::Complete, &start.repeat(200_000));
         }
     }
+}
+
+#[test]
+fn multi_file_edit_reopens_with_all_hunks_even_after_storage_recovers() {
+    let agent = BuiltinAgent::Claude;
+    let f=fixture(agent,agent.fake().on_prompt(|turn|{
+        turn.tool_call(json!({"toolCallId":"edit","title":"Update","kind":"edit","status":"in_progress",
+            "content":[{"type":"diff","path":"one","oldText":"old","newText":"superseded"}]}));
+        let old=(1..=50).map(|n|format!("original {n}\n")).collect::<String>().replace("original 5\n","PRIVATE_CANARY\n");
+        let new=old.replace("original 4\n","top\n").replace("original 25\n","middle PRIVATE_CANARY\n")
+            .replace("original 50\n","end\n");
+        let mut content=vec![
+            json!({"type":"diff","path":"one","oldText":old,"newText":new}),
+            json!({"type":"diff","path":"large","newText":format!("{}marker{}last","z".repeat(1_300_000),"z".repeat(1_300_000))})
+        ];
+        for i in 0..16{
+            content.push(json!({"type":"diff","path":"same","oldText":i.to_string(),"newText":(i+1).to_string()}));
+        }
+        turn.tool_call_update(json!({"toolCallId":"edit","status":"completed","content":content}));
+        turn.tool_call(json!({"toolCallId":"missing","title":"Edit","kind":"edit","status":"completed","locations":[{"path":"missing.txt"}]}));
+        turn.message("Done.");
+        FakeTurnEnd::end_turn().with_usage(usage())
+    }));
+    let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+    req.secret_resolver = Some(project_secret_resolver("KEY", "PRIVATE_CANARY"));
+    let (events, saved) = exercise(
+        req,
+        |_, _| {},
+        Some((Stream::Edits, 'z', Some(Failure::DiskFull))),
+    );
+    fs::write(f.repo.join("one"), "later change").unwrap();
+    let calls = shown(&events);
+    let patch = saved.read(&calls[0], State::Complete, Stream::Edits);
+    assert!(!patch.contains("later change") && !patch.contains("superseded"));
+    assert!(patch.contains("@@ -1,7 +1,7 @@"));
+    assert!(patch.contains(" [secret:KEY]\n"));
+    assert!(patch.contains("@@ -22,7 +22,7 @@"));
+    assert!(patch.contains("+middle [secret:KEY]\n"));
+    assert!(patch.contains("@@ -47,4 +47,4 @@"));
+    assert_eq!(patch.matches("Edit  same\n").count(), 16);
+    assert!(patch.contains(&format!(
+        "+{}marker{}last\n",
+        "z".repeat(1_300_000),
+        "z".repeat(1_300_000)
+    )));
+    let StepTranscriptEntry::ToolCall { output_lines, .. } = &calls[0] else {
+        panic!()
+    };
+    assert_eq!(output_lines.len(), 11);
+    assert_eq!(output_lines[0].muted_suffix.as_deref(), Some("+3 −3"));
+    assert!(output_lines.last().unwrap().text.contains("8 more edits"));
+    let missing = saved.read(&calls[1], State::Complete, Stream::Edits);
+    assert!(
+        missing.contains("missing.txt") && missing.contains("Bruk didn’t receive the edited lines")
+    );
 }
