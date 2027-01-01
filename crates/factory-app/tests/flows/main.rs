@@ -26,6 +26,7 @@ mod providers_and_settings_flows;
 mod quit_flows;
 mod recovery_flows;
 mod reset_flows;
+mod run_page_bench;
 mod shell_and_ops_flows;
 mod workflow_files_flows;
 mod workflow_manual;
