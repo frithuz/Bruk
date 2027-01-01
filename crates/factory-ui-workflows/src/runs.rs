@@ -280,6 +280,7 @@ fn plain_button<F: Fn() + 'static>(
 /// for a project without runs, `runs-no-match` when the filters keep none), and the pages
 /// (`runs-pagination`).
 fn runs_card(page: Memo<store::RunsPage>) -> impl IntoElement {
+    let selected = signal(None::<String>);
     // Reset the scroll offset only on explicit changes of page or filters.
     // A newly started or finished run updates the current grid in place.
     let shown = computed(move || {
@@ -327,9 +328,29 @@ fn runs_card(page: Memo<store::RunsPage>) -> impl IntoElement {
                                 .text_color(palette::text_muted()),
                         ),
                 )
-                .child(page_size_picker(page)),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(dynamic(move || {
+                            let id = selected.get()?;
+                            let number = page.with(|p| {
+                                p.runs
+                                    .iter()
+                                    .find(|r| r.id == id && can_delete(r))
+                                    .map(|r| r.run_number)
+                            })?;
+                            Some(plain_button(
+                                "runs-delete-selected",
+                                &format!("Delete Run #{number}…"),
+                                move || confirm_delete(&id),
+                            ))
+                        }))
+                        .child(page_size_picker(page)),
+                ),
         )
-        .child(dynamic(move || shown.with(|_| runs_table(page))))
+        .child(dynamic(move || shown.with(|_| runs_table(page, selected))))
         .child(when(
             move || page.with(|page| page.page_count > 1),
             move || pages(page),
@@ -361,8 +382,7 @@ fn page_size_picker(page: Memo<store::RunsPage>) -> impl IntoElement {
 
 /// The selected record follows its ID as live runs change order. Arrow
 /// navigation only moves the highlight. Enter or a pointer press opens it.
-fn runs_table(page: Memo<store::RunsPage>) -> impl IntoElement {
-    let selected = signal(None::<String>);
+fn runs_table(page: Memo<store::RunsPage>, selected: Signal<Option<String>>) -> impl IntoElement {
     let open = move |index: u32| {
         if let Some(id) =
             page.with_untracked(|page| page.runs.get(index as usize).map(|r| r.id.clone()))
@@ -381,6 +401,7 @@ fn runs_table(page: Memo<store::RunsPage>) -> impl IntoElement {
             column("source", "Workflow and source", 150.0, 1.0),
             column("status", "Status", 120.0, 0.0),
             column("timing", "Timing and usage", 180.0, 0.5),
+            column("delete", "Actions", 104.0, 0.0),
         ])
         .data(move || {
             page.with(|page| {
@@ -400,6 +421,11 @@ fn runs_table(page: Memo<store::RunsPage>) -> impl IntoElement {
                         }),
                     )
                     .texts("status", runs.iter().map(store::ProjectRun::status_label))
+                    .texts(
+                        "delete",
+                        runs.iter()
+                            .map(|r| if can_delete(r) { "Delete Run…" } else { "" }),
+                    )
                     .texts(
                         "timing",
                         runs.iter().map(|run| {
@@ -427,7 +453,20 @@ fn runs_table(page: Memo<store::RunsPage>) -> impl IntoElement {
             });
             selected.set(id);
         })
-        .on_row_press(move |press: &DataTablePress| open(press.row))
+        .on_row_press(move |press: &DataTablePress| {
+            if press.column == Some(4) {
+                if let Some(id) = page.with_untracked(|p| {
+                    p.runs
+                        .get(press.row as usize)
+                        .filter(|r| can_delete(r))
+                        .map(|r| r.id.clone())
+                }) {
+                    confirm_delete(&id);
+                }
+            } else {
+                open(press.row);
+            }
+        })
         .on_row_activate(move |index: &u32| open(*index))
         .render_cell(move |cell: &DataTableCell| {
             page.with_untracked(|page| {
@@ -507,6 +546,9 @@ fn run_cell(run: &store::ProjectRun, cell: &DataTableCell) -> AnyElement {
         "status" => content
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(run_status_color(run.state)),
+        "delete" if can_delete(run) => content
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::link_blue()),
         "timing" => content.tabular_nums().text_color(palette::text_muted()),
         _ => content.text_color(palette::text_secondary()),
     };
@@ -594,4 +636,35 @@ fn page_item(state: &PaginationItemState) -> AnyElement {
                 }),
         )
         .into_element()
+}
+
+fn can_delete(run: &store::ProjectRun) -> bool {
+    run.kind == store::ProjectRunKind::Saved && run.state.is_terminal() && !store::demo_mode()
+}
+
+fn confirm_delete(id: &str) {
+    let review = match store::review_run_deletion(id) {
+        Ok(review) => review,
+        Err(why) => return store::set_status_message(why),
+    };
+    let run = &review.impact;
+    let mut detail = format!(
+        "{} · {}. This can’t be undone. Bruk will remove the history, previews, tool results and edits, final diff, reviews, drafts, Seen marks, local artifacts, Retry Step, audit evidence and delivery queue.\n\nTokens and cost stay in totals. Protected worktrees and branches, saved copies, delivered records and all other runs stay.",
+        run.project, run.workflow
+    );
+    if let Some(warning) = &run.audit_warning {
+        detail.push_str(&format!("\n\n{warning}"));
+    }
+    if run.pending_archives != 0 {
+        detail.push_str(&format!(
+            "\n\nPending artifact deliveries to remove: {}.",
+            run.pending_archives
+        ));
+    }
+    factory_ui_common::confirmation::confirm_destructive(
+        format!("Delete Run #{}?", run.number),
+        detail,
+        "Delete Run",
+        move || review.delete(),
+    );
 }

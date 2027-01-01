@@ -12,7 +12,6 @@ use factory_config::{
 use factory_modules::PermissionAnswer;
 use factory_runner_api::GateDecision;
 use factory_types::ProviderLabel;
-use factory_workflows::RunDetailTab;
 use nsh_core::prelude::*;
 
 use crate::host::module_host;
@@ -20,8 +19,7 @@ use crate::inbox::setup::{inbox_dismiss_setup_item, inbox_fix_setup_item};
 use crate::main_window::main_window;
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::resolve_runner_gate_by_id;
-use crate::runs::view::run_views;
-use crate::shell::{ActiveView, shell};
+use crate::shell::shell;
 use crate::state::core;
 
 /// The Inbox: what runs and chats ask of the user, and what is selected and being answered.
@@ -822,7 +820,7 @@ pub fn inbox_open_selected_run() {
             })
         }
     });
-    let Some((project_name, workflow_name, run_number)) = target else {
+    let Some((project_name, _workflow_name, run_number)) = target else {
         return;
     };
     if crate::demo::runs::open_run(&project_name, run_number) {
@@ -832,31 +830,40 @@ pub fn inbox_open_selected_run() {
     if crate::projects::redirect_archived_project(&project_name) {
         return;
     }
-    batch(|| {
-        core().update(|core| {
-            shell().update(|shell| {
-                run_views().update(|run_views| {
-                    if let Some(project) = core
-                        .factory
-                        .projects()
-                        .iter()
-                        .find(|p| p.name == project_name)
-                    {
-                        core.selected_project = Some(project.id);
-                        shell.expanded_projects.insert(project.id);
-                    }
-                    let step_index = run_views
-                        .ensure_workflow_run_mut(&project_name, &workflow_name)
-                        .active_step_index;
-                    run_views.active_workflow_run_key = (project_name, workflow_name);
-                    run_views.workflow_run_selected_step = step_index;
-                    run_views.workflow_run_tab = RunDetailTab::Output;
-                    shell.active_view = ActiveView::WorkflowRun;
-                    shell.status_message = None;
-                })
+    let id = core().with_untracked(|core| {
+        let project = core
+            .factory
+            .projects()
+            .iter()
+            .find(|p| p.name == project_name)?;
+        if core.deleted_runs.contains(&(project.id, run_number)) {
+            return None;
+        }
+        let live = runner_registry().lock().ok().and_then(|reg| {
+            reg.active_runs.iter().find_map(|(id, r)| {
+                (r.record.project_id == project.id
+                    && r.record.started_in(core.db.as_ref())
+                    && r.record.run_number == run_number)
+                    .then(|| id.clone())
             })
+        });
+        live.or_else(|| {
+            core.db
+                .as_ref()?
+                .lock()
+                .ok()?
+                .run_id_by_number(project.id, run_number)
+                .ok()
+                .flatten()
         })
     });
+    if let Some(id) = id {
+        crate::runs::view::open_workflow_run_by_id(&id);
+    } else if crate::run_deleted(&project_name, run_number) {
+        crate::set_status_message(format!("Run #{run_number} was deleted."));
+    } else {
+        crate::set_status_message(format!("Run #{run_number} is unavailable."));
+    }
     main_window().focus();
 }
 

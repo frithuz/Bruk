@@ -9419,6 +9419,15 @@ states:
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
     assert_view_rebuilds_from_history(&mut app, &db_path, &runs[0]);
+
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.open_alert("id:runs-row-1-delete");
+    app.choose_alert("Delete Run");
+    app.wait_for("id:runs-empty").unwrap();
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.press("id:inbox-answered-toggle").unwrap();
+    app.wait_for("Run deleted").unwrap();
+    assert!(!app.screen().shows("Approve the release"));
 }
 
 /// Keep each lane running until its own file is removed so the list of
@@ -10816,6 +10825,13 @@ states:
         number == 1 && status == factory_core::RunExecutionState::Succeeded
     });
     assert_eq!(runs.len(), 1);
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.open_alert("id:runs-row-1-delete");
+    app.choose_alert("Delete Run");
+    app.wait_for("id:runs-empty").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("Run #1 was deleted").unwrap();
+    assert!(!app.screen().matches("id:wq-inspector-retry").unwrap());
 }
 
 /// Every event of a run is saved as Bruk receives it, in order (BRUK-165), and the view saved with

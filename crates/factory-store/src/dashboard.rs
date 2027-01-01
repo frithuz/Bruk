@@ -39,10 +39,11 @@ impl Dashboard {
         runs: &[WorkflowRunSummary],
         chats: &[ChatUsageRecord],
         requests: &RequestHistory,
+        deleted: &[factory_storage::DeletedRunUsage],
     ) {
         self.saved_work = live::saved_work(runs);
         self.dashboard_dataset =
-            DashboardDataset::from_records(runs, chats, requests, &self.merges);
+            DashboardDataset::including_deleted(runs, chats, requests, &self.merges, deleted);
     }
 
     /// Rebuilds the Dashboard from every recorded workflow run and chat turn, reading runs
@@ -52,7 +53,7 @@ impl Dashboard {
         if core.demo_mode || core.using_sample_projects {
             return;
         }
-        let (runs, mut chat_usage, requests) = {
+        let (runs, mut chat_usage, requests, deleted) = {
             let Some(db) = core.db.as_ref().and_then(|arc| arc.lock().ok()) else {
                 return;
             };
@@ -70,12 +71,13 @@ impl Dashboard {
                     log::error!(target:"bruk::storage","db.dashboard_requests_failed err={}",err.diagnostic());
                     Default::default()
                 }),
+                db.deleted_run_usage().unwrap_or_default(),
             )
         };
         for turn in &mut chat_usage {
             turn.deleted = !chats.chat_sessions.contains_key(&turn.chat_id);
         }
-        self.record_activity(&runs, &chat_usage, &requests);
+        self.record_activity(&runs, &chat_usage, &requests, &deleted);
     }
 }
 

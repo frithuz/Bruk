@@ -10,6 +10,7 @@ pub(crate) mod overview;
 pub(crate) mod project_runs;
 pub(crate) mod recovery;
 pub(crate) mod registry;
+pub(crate) mod removal;
 pub(crate) mod retry;
 pub(crate) mod spawn;
 pub(crate) mod view;

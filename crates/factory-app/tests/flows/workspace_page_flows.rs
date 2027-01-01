@@ -1653,3 +1653,31 @@ states:
         "{badge:?} isn't beside {name:?}"
     );
 }
+
+#[test]
+fn keyboard_selection_deletes_only_the_requested_failed_run() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("payments");
+    std::fs::create_dir_all(&repo).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let project = db.register_project("payments", &repo, "main", "").unwrap();
+    save_ended_runs(&db_path, &project, 1..=3);
+    let mut app = start_with_db(db_path);
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-3").unwrap();
+    app.tab_to("id:runs-table");
+    app.press_key("home").unwrap();
+    app.wait_for("Delete Run #3…").unwrap();
+    app.answer_dialogs_myself();
+    app.tab_to("id:runs-delete-selected");
+    app.press_key("space").unwrap();
+    app.choose_alert("Delete Run");
+    app.wait_for("Showing 1–2 of 2").unwrap();
+    assert!(!app.screen().matches("id:runs-row-3").unwrap());
+    assert!(db.get_workflow_run_by_id("run-fix-2").unwrap().is_some());
+    assert!(db.run_was_deleted("run-fix-3").unwrap());
+    app.press("id:runs-row-2").unwrap();
+    app.wait_for("id:wf-run-state-pill").unwrap();
+    assert!(app.screen().shows("Run #2"));
+}

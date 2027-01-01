@@ -298,6 +298,7 @@ pub use runs::recovery::actions::{
     RecoveryAction, RecoveryBanner, active_recovery_banner, confirm_uncertain_retry,
     continue_recovered_run, recover_run,
 };
+pub use runs::removal::{RunDeletion, review_run_deletion, run_deleted, selected_run_deleted};
 pub use runs::retry::{
     FailedRunBanner, active_failed_run_banner, queue_failed_run_banner, retry_failed_run,
 };

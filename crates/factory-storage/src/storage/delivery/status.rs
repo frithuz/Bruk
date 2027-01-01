@@ -112,19 +112,31 @@ impl ProjectDatabase {
         &self,
         project_id: Option<ProjectId>,
     ) -> Result<Option<String>, StorageError> {
+        self.audit_removal_warning(project_id, None)
+    }
+
+    pub(in crate::storage) fn audit_removal_warning(
+        &self,
+        project_id: Option<ProjectId>,
+        run: Option<&str>,
+    ) -> Result<Option<String>, StorageError> {
         let project = project_id.map(|id| id as i64);
         let pending: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM audit_delivery d JOIN audit_runs USING(run_id)
-             WHERE d.state!='accepted' AND (?1 IS NULL OR project_id=?1)",
-            [project],
+             WHERE d.state!='accepted' AND (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR run_id=?2)",
+            params![project,run],
             |r| r.get(0),
         )?;
         let gaps: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM audit_runs r WHERE (?1 IS NULL OR project_id=?1)
+             AND (?2 IS NULL OR r.run_id=?2)
              AND (gap IS NOT NULL OR count!=(SELECT COUNT(*) FROM audit_events e WHERE e.run_id=r.run_id))",
-            [project], |r| r.get(0),
+            params![project,run], |r| r.get(0),
         )?;
         for id in self.audit_failures.borrow().iter() {
+            if run.is_some_and(|r| r != id) {
+                continue;
+            }
             if project.is_none()
                 || self.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE id=?1 AND project_id=?2)",

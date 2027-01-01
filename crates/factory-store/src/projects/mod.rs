@@ -535,6 +535,7 @@ fn project_removed(id: ProjectId, name: &str) {
             .filter(|(home, project)| home.is_managed_project(&project.root_path))
             .map(|(_, project)| display_with_tilde(&project.root_path));
         s.secrets.refresh_secrets_state(s.core);
+        s.core.deleted_runs.retain(|(project, _)| *project != id);
         s.core.factory.remove_project(id);
         s.core.archived_projects.remove(&id);
         s.shell.expanded_projects.remove(&id);

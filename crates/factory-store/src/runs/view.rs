@@ -321,7 +321,15 @@ pub fn open_workflow_run_by_id(run_id: &str) {
         return;
     }
     let Some(run) = run_to_open(run_id) else {
-        set_status_message(format!("Run {run_id} isn't there any more"));
+        if core().with_untracked(|c| {
+            c.db.as_ref()
+                .and_then(|db| db.lock().ok()?.run_was_deleted(run_id).ok())
+                .unwrap_or(false)
+        }) {
+            set_status_message("This run was deleted.".to_owned());
+        } else {
+            set_status_message(format!("Run {run_id} isn't there any more"));
+        }
         return;
     };
     if let RunToOpen::Saved(saved) = &run

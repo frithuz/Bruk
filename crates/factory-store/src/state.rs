@@ -84,6 +84,7 @@ impl PathLookup {
 #[derive(Clone, Default)]
 pub(crate) struct Core {
     pub(crate) pause: crate::pause::ProfilePause,
+    pub(crate) deleted_runs: BTreeSet<(ProjectId, u32)>,
     /// Only active projects are eligible for selection, watches and new work.
     pub(crate) factory: FactoryState,
     pub(crate) archived_projects: BTreeMap<ProjectId, Project>,
@@ -384,6 +385,7 @@ pub fn init_default(launch: Launch, runner: impl Runner + 'static) {
     sweep_secret_tombstones_async();
     crate::artifacts::sweep_on_startup();
     crate::tool_output::sweep();
+    crate::runs::removal::finish_folders();
     sweep_old_run_folders_async();
     // Bruk's own agents are named before the host has loaded them; the host names the rest.
     crate::agent_pages::remember_builtin_agent_names();
@@ -462,6 +464,7 @@ pub(crate) fn install_state(loaded: AppState) {
     sweep_secret_tombstones_async();
     crate::artifacts::sweep_on_startup();
     crate::tool_output::sweep();
+    crate::runs::removal::finish_folders();
     sweep_old_run_folders_async();
     // The host starts first, so the checks below wait for it rather than finding none.
     start_module_host();

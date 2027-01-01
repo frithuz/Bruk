@@ -206,6 +206,22 @@ To inspect a run's signed observations or save a file, see
 [manage audit delivery](audit-delivery.md) and
 [verify an evidence file](audit-format.md).
 
+### Deleting one run
+
+In **Run history**, choose **Delete Run…** beside a completed, failed or stopped run. With
+the keyboard, use the arrow keys to select the row, then move to **Delete Run** with its
+number. Stop a running, paused, held or interrupted run first.
+
+Check the project, workflow and run number. Export any audit evidence you need before
+confirming, especially if Bruk warns about undelivered records. **Delete Run** permanently
+removes the run's history, previews, full tool results and edits, final diff, review
+snapshots, drafts and Seen marks. Its local artifacts, Retry Step, audit evidence and
+delivery queue also go. You can't undo this.
+
+The tokens and cost still count in totals. Bruk keeps protected worktrees and branches,
+including uncommitted changes. Saved copies, records already delivered elsewhere and
+other runs stay. Bruk won't reuse the number. Old links show that the run was deleted.
+
 ## A run's view
 
 Open a run from the workflow, Run history or the Inbox. The diagram shows the saved machine.

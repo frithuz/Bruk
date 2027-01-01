@@ -732,6 +732,7 @@ fn empty_detail_surface() -> impl IntoElement {
 }
 
 fn answered_detail_surface(item: &AnsweredInboxItem) -> impl IntoElement {
+    let deleted = store::run_deleted(&item.project_name, item.run_number);
     let mut card = view()
         .p(px(16.0))
         .rounded(px(10.0))
@@ -802,9 +803,10 @@ fn answered_detail_surface(item: &AnsweredInboxItem) -> impl IntoElement {
                 view().flex_row().items_center().gap(px(10.0)).child(
                     button()
                         .test_id("inbox-open-run")
+                        .disabled(deleted)
                         .on_press(store::inbox_open_selected_run)
                         .child(
-                            text("Open run")
+                            text(if deleted { "Run deleted" } else { "Open run" })
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::link_blue()),

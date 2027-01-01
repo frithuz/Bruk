@@ -414,7 +414,7 @@ impl AppStateMut<'_> {
             }
         }
         let requests = RequestHistory::simulated(runs, &self.inbox.inbox);
-        self.dashboard.record_activity(runs, &[], &requests);
+        self.dashboard.record_activity(runs, &[], &requests, &[]);
     }
 }
 

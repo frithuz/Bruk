@@ -731,6 +731,9 @@ fn issue_card(item: &WorkQueueItem, label: Option<String>, is_selected: bool) ->
     let held = wait.as_ref().is_some_and(store::QueueWait::blocks_manual);
 
     let workflow_line = match item.run_number {
+        Some(run_no) if store::selected_run_deleted(run_no) => {
+            format!("{} · run #{run_no} was deleted", item.workflow_name)
+        }
         Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
         None => item.workflow_name.clone(),
     };
@@ -1103,6 +1106,9 @@ impl ListRow {
     fn new(item: &WorkQueueItem, labels: &QueueLabels) -> Self {
         let workflow = match item.run_number {
             _ if item.completed_in_tracker() && item.run_outcome.is_none() => String::new(),
+            Some(run_no) if store::selected_run_deleted(run_no) => {
+                format!("{} · run #{run_no} was deleted", item.workflow_name)
+            }
             Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
             None => item.workflow_name.clone(),
         };
@@ -1724,6 +1730,9 @@ fn inspector_content(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl Int
         }
         WorkQueueStage::InProgress => {
             let wf = match item.run_number {
+                Some(run_no) if store::selected_run_deleted(run_no) => {
+                    format!("{} · run #{run_no} was deleted", item.workflow_name)
+                }
                 Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
                 None => item.workflow_name.clone(),
             };
@@ -1737,6 +1746,9 @@ fn inspector_content(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl Int
         }
         WorkQueueStage::NeedsYou => {
             let wf = match item.run_number {
+                Some(run_no) if store::selected_run_deleted(run_no) => {
+                    format!("{} · run #{run_no} was deleted", item.workflow_name)
+                }
                 Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
                 None => item.workflow_name.clone(),
             };
@@ -1771,7 +1783,11 @@ fn inspector_content(queue: &ProjectWorkQueue, item: &WorkQueueItem) -> impl Int
                     ))
                     .child(metadata_row(
                         "Run outcome",
-                        outcome.status(run),
+                        if store::selected_run_deleted(run) {
+                            format!("Run #{run} was deleted")
+                        } else {
+                            outcome.status(run)
+                        },
                         palette::text_secondary(),
                     ));
             }

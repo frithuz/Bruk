@@ -51,6 +51,8 @@ pub use audit::AuditStatus;
 pub use delivery::AuditPreferences;
 pub mod inspection;
 mod journal;
+mod removal;
+pub use removal::{DeletedRunUsage, RunRemovalImpact};
 mod output;
 pub use output::{OutputRemoval, OutputUsage};
 mod project_records;
@@ -332,6 +334,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::index_request_events,
     ProjectDatabase::keep_tool_output,
     ProjectDatabase::keep_output_retention,
+    ProjectDatabase::keep_deleted_run_numbers,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -341,6 +344,8 @@ pub enum StorageError {
     Artifact(&'static str),
     #[error("{0}")]
     ToolOutput(&'static str),
+    #[error("{0}")]
+    RunRemoval(&'static str),
     #[error("Workflow audit evidence: {0}")]
     Audit(&'static str),
     #[error("workflow recovery: {0}")]
@@ -1338,11 +1343,19 @@ impl ProjectDatabase {
     /// Returns the next sequential run number for `project_id`.
     pub fn next_run_number_for_project(&self, project_id: ProjectId) -> Result<u32, StorageError> {
         let max_no: Option<i64> = self.conn.query_row(
-            "SELECT MAX(run_number) FROM workflow_runs WHERE project_id = ?1",
+            "SELECT MAX(n) FROM (
+                SELECT MAX(run_number) AS n FROM workflow_runs WHERE project_id = ?1
+                UNION ALL SELECT MAX(run_number) FROM deleted_runs WHERE project_id = ?1)",
             params![project_id as i64],
             |row| row.get(0),
         )?;
-        Ok((max_no.unwrap_or(0) + 1) as u32)
+        max_no
+            .unwrap_or(0)
+            .checked_add(1)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(StorageError::RunRemoval(
+                "This project is out of run numbers.",
+            ))
     }
 
     /// Inserts or updates a real workflow run snapshot and telemetry record in SQLite.

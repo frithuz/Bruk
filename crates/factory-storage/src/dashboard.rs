@@ -13,7 +13,9 @@ use factory_types::{AgentProviderId, ProviderLabel, WorkKey, micros_to_cents};
 use factory_workflows::workflow_run::RunExecutionState;
 
 use crate::storage::requests::{Request, Resolution};
-use crate::storage::{ChatUsageRecord, PersistedWorkflowRun, RequestHistory, WorkflowRunSummary};
+use crate::storage::{
+    ChatUsageRecord, DeletedRunUsage, PersistedWorkflowRun, RequestHistory, WorkflowRunSummary,
+};
 
 /// Time bucket granularity for the dashboard overview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -499,6 +501,29 @@ impl DashboardDataset {
         merges: &BTreeMap<String, MergeHistory>,
         now: &DateTime<Tz>,
     ) -> Self {
+        Self::including_deleted_at(runs, chats, requests, merges, &[], now)
+    }
+
+    /// Deleted runs contribute usage in their original period, without
+    /// appearing in history, performance data or links to individual runs.
+    pub fn including_deleted(
+        runs: &[WorkflowRunSummary],
+        chats: &[ChatUsageRecord],
+        requests: &RequestHistory,
+        merges: &BTreeMap<String, MergeHistory>,
+        deleted: &[DeletedRunUsage],
+    ) -> Self {
+        Self::including_deleted_at(runs, chats, requests, merges, deleted, &Local::now())
+    }
+
+    fn including_deleted_at<Tz: TimeZone>(
+        runs: &[WorkflowRunSummary],
+        chats: &[ChatUsageRecord],
+        requests: &RequestHistory,
+        merges: &BTreeMap<String, MergeHistory>,
+        deleted: &[DeletedRunUsage],
+        now: &DateTime<Tz>,
+    ) -> Self {
         let today = now.date_naive();
         let zone = now.timezone();
         let day = |at: i64| {
@@ -521,6 +546,9 @@ impl DashboardDataset {
                     ));
                 }
             }
+        }
+        for usage in deleted {
+            records.push((day(usage.started_at), Activity::Deleted(usage)));
         }
         for chat in chats {
             records.push((day(chat.recorded_at), Activity::Chat(chat)));
@@ -2277,6 +2305,25 @@ impl LiveCalendar {
                 Activity::Run(run, incomplete) => {
                     tally.add_run(run, self.bucket_of(*day), *incomplete)
                 }
+                Activity::Deleted(usage) => {
+                    tally
+                        .projects
+                        .entry(usage.project_name.clone())
+                        .or_default()
+                        .add_usage(UsageAdded {
+                            provider: if usage.provider.trim().is_empty() {
+                                "Claude"
+                            } else {
+                                &usage.provider
+                            },
+                            tokens: usage.tokens,
+                            cost_micros: usage.cost_micros,
+                            estimated_micros: usage.estimated_micros,
+                            cost_is_estimate: usage.cost_is_estimate,
+                            cost_unreported: usage.cost_unreported,
+                        });
+                    tally.add_tokens(self.bucket_of(*day), &usage.project_name, usage.tokens);
+                }
                 Activity::Chat(turn) => tally.add_chat_turn(turn, self.bucket_of(*day)),
                 Activity::Request(name, kind, request, incomplete) => {
                     tally.waits.add(*kind, request, *incomplete);
@@ -2335,6 +2382,7 @@ fn tenths_of_hours(ms: u64) -> u32 {
 
 enum Activity<'a> {
     Run(&'a WorkflowRunSummary, bool),
+    Deleted(&'a DeletedRunUsage),
     Chat(&'a ChatUsageRecord),
     Request(&'a str, InboxRequestKind, &'a Request, bool),
     Merge(Vec<&'a str>),

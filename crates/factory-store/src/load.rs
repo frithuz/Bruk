@@ -85,6 +85,22 @@ fn load_workflow_history(
     }
 }
 
+pub(crate) fn reload_run_history(
+    workflows: &mut Workflows,
+    db: &Mutex<ProjectDatabase>,
+    project: &Project,
+) {
+    if let Some(overview) = workflows.workflows_overviews.get_mut(&project.name) {
+        for entry in &mut overview.workflows {
+            entry.recent_runs.clear();
+            entry.last_ten_runs.clear();
+            entry.last_run_caption = "Never run".to_owned();
+            entry.last_run_order = u32::MAX;
+        }
+    }
+    restore_workflow_history(workflows, db, project);
+}
+
 pub(crate) fn restore_workflow_history(
     workflows: &mut Workflows,
     db: &Mutex<ProjectDatabase>,
@@ -642,7 +658,11 @@ impl AppState {
                 load_workflow_history(&mut workflows_overviews, &summaries);
                 let requests = db.as_ref().and_then(|db| read_db(db, ProjectDatabase::dashboard_requests)
                     .inspect_err(|err| log::error!(target:"bruk::storage","db.dashboard_requests_failed err={err}")).ok()).unwrap_or_default();
-                dashboard.record_activity(&summaries, &chat_usage, &requests);
+                let deleted = db
+                    .as_ref()
+                    .and_then(|db| read_db(db, ProjectDatabase::deleted_run_usage).ok())
+                    .unwrap_or_default();
+                dashboard.record_activity(&summaries, &chat_usage, &requests, &deleted);
             }
             let mut runs_detail = BTreeMap::new();
             let mut active_key = (String::new(), String::new());
@@ -711,6 +731,13 @@ impl AppState {
         let mut app = Self {
             core: Core {
                 pause: crate::pause::ProfilePause::load(db.as_ref()),
+                deleted_runs: if demo_mode {
+                    BTreeSet::new()
+                } else {
+                    db.as_ref()
+                        .and_then(|db| read_db(db, ProjectDatabase::deleted_run_numbers).ok())
+                        .unwrap_or_default()
+                },
                 factory,
                 archived_projects,
                 db,

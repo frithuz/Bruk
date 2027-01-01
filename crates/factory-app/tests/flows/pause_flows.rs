@@ -919,3 +919,45 @@ states:
     assert_eq!(page.state, factory_workflows::output::State::Complete);
     assert!(page.parts.iter().any(|p| p.text == "checked"));
 }
+
+#[test]
+fn deleting_the_open_run_keeps_the_worktree_and_removes_results_and_local_artifacts() {
+    use std::fs;
+    let temp = TempDir::new().unwrap();
+    let (mut app, db, id, artifact) = run_with_report(&temp);
+    let saved = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    let dir = factory_core::BrukHome::at(temp.path()).run_dir(&id);
+    let tree = dir.join("worktree");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(tree.join("mine"), "uncommitted").unwrap();
+    fs::write(dir.join("scratch"), "private").unwrap();
+    assert!(db.tool_output_usage().unwrap().bytes > 0);
+    assert!(!db.list_run_events(&id).unwrap().is_empty());
+    app.press("id:sidebar-run-history-1").unwrap();
+    let delete = "id:runs-row-1-delete";
+    app.open_alert(delete);
+    app.choose_alert("Cancel");
+    assert!(artifact.exists());
+    assert_eq!(db.get_workflow_run_by_id(&id).unwrap(), Some(saved));
+    app.open_alert(delete);
+    app.choose_alert("Delete Run");
+    app.wait_for("id:runs-empty").unwrap();
+    app.wait_until_idle().unwrap();
+    assert!(db.get_workflow_run_by_id(&id).unwrap().is_none());
+    assert!(!artifact.exists());
+    assert_eq!(db.tool_output_usage().unwrap().bytes, 0);
+    assert!(db.list_run_events(&id).unwrap().is_empty());
+    assert!(db.workflow_journal(1, &id).unwrap().is_none());
+    assert!(db.artifact_versions(1, &id).unwrap().is_empty());
+    assert!(!dir.join("scratch").exists());
+    assert_eq!(
+        fs::read_to_string(tree.join("mine")).unwrap(),
+        "uncommitted"
+    );
+    drop(app);
+    let mut app = start_with_db(temp.path().join("bruk.db"));
+    launch(&mut app, 1);
+    let next = wait_for_run_saved(&mut app, 2, factory_workflows::RunExecutionState::Succeeded);
+    assert_ne!(next, id);
+    assert!(db.get_workflow_run_by_id(&id).unwrap().is_none());
+}

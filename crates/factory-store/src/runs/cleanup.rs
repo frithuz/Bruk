@@ -533,6 +533,43 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     })
 }
 
+/// A finished run has already passed through its worktree and branch
+/// policy. Keep any checkout it left behind (including uncommitted work)
+/// while discarding only Bruk's scratch files. Retry safely after a crash.
+pub(super) fn remove_deleted_run_files(
+    root: &Path,
+    id: &str,
+    runner: &dyn Runner,
+) -> std::io::Result<()> {
+    if Path::new(id).file_name().is_none_or(|name| name != id) || root.is_symlink() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let folder = root.join(id);
+    match fs::symlink_metadata(&folder) {
+        Ok(meta) if meta.is_dir() => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+    }
+    runner.remove_lane_copies(&lane_copies_in(&folder));
+    let mut kept = false;
+    for entry in fs::read_dir(&folder)? {
+        let entry = entry?;
+        if entry.file_name() == RUN_WORKTREE_DIR {
+            kept = true;
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    if !kept {
+        fs::remove_dir(folder)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
