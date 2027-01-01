@@ -554,6 +554,22 @@ you use. Bruk can use the step name wherever a phrase is missing. The words and
 the state's description stay with the run that started with them. They do not
 change what runs or get sent as instructions to an agent.
 
+### Group steps into parts
+
+Put a short name in `meta.bruk.part` to group related steps together.
+
+```yaml
+red:
+  meta: {bruk: {name: Write failing tests, part: "Build it, tests first"}}
+```
+
+Use the same name on each step in the part. Bruk lists parts in the order you
+first mention them, even if a later step returns to an earlier part. Nested
+states inherit the closest parent's part unless you give them one of their own.
+A composite belongs to the part of the step that calls it each time. Use up to
+60 characters per name. If only some steps have parts, Bruk warns about the
+others and keeps them visible. Leave all parts out to keep a workflow together.
+
 ## Notes and payloads
 
 A YAML comment can sit beside any line. A multiline `description` on an invocation travels with

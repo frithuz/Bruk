@@ -81,6 +81,10 @@ impl Document {
                 projected = true;
                 self.validate_story(&child(&base, "story"), &story);
             }
+            if let Some(part) = bruk.shift_remove("part") {
+                projected = true;
+                self.validate_phrase(&child(&base, "part"), &part, 60);
+            }
             // A first phrase must not add empty objects to the execution digest.
             // Leave pre-existing metadata in place, in its original order.
             if projected && bruk.is_empty() {
@@ -159,6 +163,19 @@ impl Document {
                 format!("expected nonempty text of at most {limit} characters"),
             ));
         }
+    }
+
+    /// Closest named part in the state tree, in authored data only.
+    pub(crate) fn part(&self, path: &crate::NodePath) -> Option<&str> {
+        let mut node = self.authored();
+        let mut part = None;
+        for id in path.ids() {
+            node = &node["states"][id];
+            if let Some(name) = node["meta"]["bruk"]["part"].as_str() {
+                part = Some(name);
+            }
+        }
+        part
     }
 
     /// The author note and its location on the object at `pointer`.

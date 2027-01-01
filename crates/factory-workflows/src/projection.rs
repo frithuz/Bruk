@@ -164,6 +164,23 @@ impl Projection {
         let mut view = Self::structure(doc, &declarations);
         view.check(doc, registry, &declarations);
         view.check_cycles(doc);
+        // A partially grouped workflow still runs. Call out each omission
+        // at its state so the editor can show it beside the step.
+        if view
+            .states
+            .iter()
+            .any(|state| doc.part(&state.path).is_some())
+        {
+            for site in declarations
+                .iter()
+                .filter(|site| site.kind == Kind::Invoke && doc.part(&site.state).is_none())
+            {
+                view.warnings.push(doc.diagnostic(
+                    &site.pointer,
+                    format!("{} has no part", site.title(doc.machine())),
+                ));
+            }
+        }
         view
     }
 

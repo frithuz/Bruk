@@ -18,6 +18,8 @@ pub struct Diagram {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     #[serde(default, skip_serializing_if = "Story::is_empty")]
     pub story: Story,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +116,7 @@ impl Diagram {
                     StateKind::Final => "Final",
                 };
                 Card {
+                    part: doc.part(&state.path).map(str::to_owned),
                     story: doc
                         .authored()
                         .pointer(&format!("{}/meta/bruk/story", state.pointer))
@@ -133,6 +136,31 @@ impl Diagram {
             })
             .collect();
         Self { cards }
+    }
+
+    /// First mention determines the order, even across retries or a return
+    /// to an earlier part. Ungrouped work has its own unnamed part.
+    pub fn parts(&self) -> Vec<Option<&str>> {
+        let mut parts = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for card in &self.cards {
+            if (card.part.is_some() || !card.invocations.is_empty())
+                && seen.insert(card.part.as_deref())
+            {
+                parts.push(card.part.as_deref());
+            }
+        }
+        parts
+    }
+
+    /// Look up a visit by path, never by the composite's reusable name.
+    pub fn part_for(&self, path: &NodePath) -> Option<&str> {
+        let owner = self.owners([path]).pop()?;
+        self.cards
+            .iter()
+            .find(|card| card.path == owner)?
+            .part
+            .as_deref()
     }
 
     /// Associate a run row with the nearest visible invocation. The row
@@ -303,6 +331,74 @@ states:
             assert_eq!(card.title, long);
             assert!(card.entry);
             assert!(diagram.cards[2 * index + 1].lane);
+        }
+    }
+
+    #[test]
+    fn parts_are_inherited_ordered_and_scoped_to_the_call() {
+        let yaml = r#"
+id: parts
+initial: outer
+states:
+  outer:
+    meta: {bruk: {part: Build}}
+    initial: one
+    states:
+      one:
+        invoke: {id: first, src: composite/work}
+      two:
+        meta: {bruk: {part: Review}}
+        invoke: {id: second, src: composite/work}
+  back:
+    meta: {bruk: {part: Build}}
+    invoke: {id: third, src: composite/work}
+  last:
+    meta: {bruk: {name: Publish}}
+    invoke: {id: fourth, src: bruk.shell, input: {command: test}}
+"#;
+        let doc = Document::parse(yaml).unwrap();
+        let projection = Projection::build(&doc, &Registry::default());
+        assert!(
+            projection
+                .warnings
+                .iter()
+                .any(|w| w.message == "Publish has no part")
+        );
+        let diagram = Diagram::build(&doc, &projection);
+        assert_eq!(diagram.parts(), [Some("Build"), Some("Review"), None]);
+        for (path, part) in [
+            ("outer/one/first/test/do", Some("Build")),
+            ("outer/two/second/test/do", Some("Review")),
+            ("back/third/test/do", Some("Build")),
+            ("last/fourth", None),
+        ] {
+            assert_eq!(diagram.part_for(&path.parse().unwrap()), part);
+        }
+        let plain = yaml
+            .replace("    meta: {bruk: {part: Build}}\n", "")
+            .replace("        meta: {bruk: {part: Review}}\n", "");
+        assert_eq!(doc.digest(), Document::parse(&plain).unwrap().digest());
+        assert_eq!(draw(&plain).parts(), [None]);
+    }
+
+    #[test]
+    fn parts_validate_where_written_and_leave_no_executable_metadata() {
+        let plain = "id: test\ninitial: run\nstates:\n  run: {type: final}";
+        for part in ["''", "true", &"x".repeat(61), "Ship"] {
+            let with = plain.replace(
+                "type: final",
+                &format!("type: final, meta: {{bruk: {{part: {part}}}}}"),
+            );
+            if part == "Ship" {
+                assert_eq!(
+                    Document::parse(&with).unwrap().digest(),
+                    Document::parse(plain).unwrap().digest()
+                );
+            } else {
+                let err = Document::parse(&with).unwrap_err();
+                assert_eq!(err.line, 4);
+                assert_eq!(err.pointer, "/states/run/meta/bruk/part");
+            }
         }
     }
 
