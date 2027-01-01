@@ -19,9 +19,13 @@ progress text or other messages.
 
 ## Audit the evidence
 
-- Use revision.json for both SHAs. The startup snapshot.json supplies PR
-  context and discussion. Its SHAs may be older. Assess only the reviews
-  for this attempt. Never transfer findings from an earlier revision.
+- Use revision.json for both SHAs. For a PR, snapshot.json supplies starting
+  context and discussion. Its SHAs may be older. For `kind: worktree`,
+  base is a commit and head a local Git tree SHA. Use the issue requirements
+  in snapshot.json. No PR, URL or discussion exists yet. Identify the issue
+  in place of the PR URL and assess dependencies from the supplied evidence.
+  Assess only the reviews for this attempt. Never transfer findings from
+  an earlier revision.
 - Leave CI, draft status, Git mergeability, approvals and thread resolution
   to the repository. Exclude these statuses from ratings and reports, even
   when a reviewer mentions them. Evaluate substantive concerns in discussion
@@ -79,8 +83,8 @@ findings is an array of distinct issues with check, rating, evidence IDs,
 dissent, human owner role, action and clear_when. Include every hold and
 blocker. Bruk attaches the four original replies separately.
 
-Bruk submits the merge decision, SHAs, aggregate ratings and the following
-seven strings to GitHub for the reviewed commit. Write them for the PR audience.
+Only the PR workflow submits the decision, SHAs, aggregate ratings and the
+following seven strings to GitHub. Write them for the PR audience in both modes.
 
 - summary gives the decisive reason for the merge recommendation.
 - checks.<id>.conclusion gives one concise conclusion for that row. Explain
@@ -99,7 +103,7 @@ with this line, substituting the exact verdict and decisive reason.
 
     **Merge — READY** Reason and evidence IDs.
 
-Give the reviewed SHAs, PR URL and release path.
+Give the reviewed SHAs, PR URL or local issue key, and release path.
 Render the table below with ratings and evidence IDs in all 30 result cells.
 Use C, I, S, O plus row number for lane evidence and P numbers for
 prerequisites.

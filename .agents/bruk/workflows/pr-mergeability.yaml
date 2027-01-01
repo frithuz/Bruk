@@ -22,13 +22,10 @@ meta:
       review_status: {type: string}
       review_url: {type: string}
 context:
-  report: ""
-  results_file: ""
   review_status: pending
   review_url: ""
   review_attempt: 0
   previous_head: ""
-  report_retries: 0
   # Read once at startup. Repository status is metadata for the reviewed revision.
   query: |
     query Review($owner:String!, $repo:String!, $number:Int!) {
@@ -117,9 +114,7 @@ states:
       onError: {target: unpinned}
   prepare:
     meta: {bruk: {name: Prepare the PR revision and merge-base diff}}
-    entry:
-      - {type: bruk.increment, params: {field: review_attempt}}
-      - {type: bruk.reset, params: {field: report_retries}}
+    entry: {type: bruk.increment, params: {field: review_attempt}}
     invoke:
       id: prepare
       src: bruk.shell
@@ -193,288 +188,18 @@ states:
           is open, GitHub is reachable, origin and both tips match, the checkout
           is clean and the Codex configuration is trusted.
   reviews:
-    type: parallel
-    # An unavailable review is a completed lane with no file. Marking the lane
-    # failed would discard the other three files, including any lone blocker.
-    states:
-      correctness:
-        initial: review
-        states:
-          review:
-            invoke:
-              id: correctness
-              src: bruk.agent
-              input:
-                agent: mergeability-reviewer
-                prompt: |
-                  Your reviewer ID is correctness. Check requirements, invariants, edge cases, concurrency, ordering, partial failure and retries.
-                  Use the base and head in revision.json for this attempt.
-                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.prepare.stdout }}.
-                artifacts:
-                  inputs:
-                    snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-                    revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
-                    diff: {from: steps.prepare.artifacts.diff, path: diff.txt, media_type: text/plain}
-                  outputs:
-                    correctness: {from: reply, media_type: application/json, max_bytes: 65536}
-              timeout: 30m
-              onDone: {target: received}
-              onError: {target: unavailable}
-              onTimeout: {target: unavailable}
-          received: {type: final, entry: {type: bruk.lane, params: {status: ok, value: "{{ event.output.artifacts.correctness ?? 'missing' }}"}}}
-          unavailable: {type: final, entry: {type: bruk.lane, params: {status: ok, value: missing}}}
-      integration:
-        initial: review
-        states:
-          review:
-            invoke:
-              id: integration
-              src: bruk.agent
-              input:
-                agent: mergeability-reviewer
-                prompt: |
-                  Your reviewer ID is integration. Trace downstream callers, configuration defaults, compatibility, related PRs, dependencies and release order.
-                  Use the base and head in revision.json for this attempt.
-                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.prepare.stdout }}.
-                artifacts:
-                  inputs:
-                    snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-                    revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
-                    diff: {from: steps.prepare.artifacts.diff, path: diff.txt, media_type: text/plain}
-                  outputs:
-                    integration: {from: reply, media_type: application/json, max_bytes: 65536}
-              timeout: 30m
-              onDone: {target: received}
-              onError: {target: unavailable}
-              onTimeout: {target: unavailable}
-          received: {type: final, entry: {type: bruk.lane, params: {status: ok, value: "{{ event.output.artifacts.integration ?? 'missing' }}"}}}
-          unavailable: {type: final, entry: {type: bruk.lane, params: {status: ok, value: missing}}}
-      security_data:
-        initial: review
-        states:
-          review:
-            invoke:
-              id: security_data
-              src: bruk.agent
-              input:
-                agent: mergeability-reviewer
-                prompt: |
-                  Your reviewer ID is security_data. Examine permissions, trust boundaries, sensitive information, schema migrations, and data integrity.
-                  Use the base and head in revision.json for this attempt.
-                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.prepare.stdout }}.
-                artifacts:
-                  inputs:
-                    snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-                    revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
-                    diff: {from: steps.prepare.artifacts.diff, path: diff.txt, media_type: text/plain}
-                  outputs:
-                    security_data: {from: reply, media_type: application/json, max_bytes: 65536}
-              timeout: 30m
-              onDone: {target: received}
-              onError: {target: unavailable}
-              onTimeout: {target: unavailable}
-          received: {type: final, entry: {type: bruk.lane, params: {status: ok, value: "{{ event.output.artifacts.security_data ?? 'missing' }}"}}}
-          unavailable: {type: final, entry: {type: bruk.lane, params: {status: ok, value: missing}}}
-      operations:
-        initial: review
-        states:
-          review:
-            invoke:
-              id: operations
-              src: bruk.agent
-              input:
-                agent: mergeability-reviewer
-                prompt: |
-                  Your reviewer ID is operations. Trace failure signals, silent failures, staged exposure, halt conditions and state recovery.
-                  Use the base and head in revision.json for this attempt.
-                  Rate each check once. Merge requires deployment readiness. Diff starts at {{ steps.prepare.stdout }}.
-                artifacts:
-                  inputs:
-                    snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-                    revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
-                    diff: {from: steps.prepare.artifacts.diff, path: diff.txt, media_type: text/plain}
-                  outputs:
-                    operations: {from: reply, media_type: application/json, max_bytes: 65536}
-              timeout: 30m
-              onDone: {target: received}
-              onError: {target: unavailable}
-              onTimeout: {target: unavailable}
-          received: {type: final, entry: {type: bruk.lane, params: {status: ok, value: "{{ event.output.artifacts.operations ?? 'missing' }}"}}}
-          unavailable: {type: final, entry: {type: bruk.lane, params: {status: ok, value: missing}}}
-    onDone:
-      actions: [{type: bruk.join, params: {field: reviews, policy: all}}]
-      target: collect
-  collect:
-    meta: {bruk: {name: Combine the four independent reviews}}
-    invoke:
-      id: collect
-      src: bruk.shell
-      input:
-        writes: false
-        command: |
-          set -eu
-          # All four files are optional. An empty input still produces four null slots.
-          set -- "$BRUK_INPUT_DIR"/*.json
-          test -f "$1" || set -- /dev/null
-          # The keys come from the chart's file names, never the replies.
-          jq -n 'reduce inputs as $review
-            ({correctness:null,integration:null,security_data:null,operations:null};
-             (input_filename | split("/")[-1] | split(".")[0]) as $id
-             | if has($id) then .[$id] = $review else . end)' \
-             "$@" > "$BRUK_OUTPUT_DIR/reviews.json"
-        artifacts:
-          inputs:
-            correctness: {from: steps.correctness.artifacts.correctness, path: correctness.json, media_type: application/json, required: false}
-            integration: {from: steps.integration.artifacts.integration, path: integration.json, media_type: application/json, required: false}
-            security_data: {from: steps.security_data.artifacts.security_data, path: security_data.json, media_type: application/json, required: false}
-            operations: {from: steps.operations.artifacts.operations, path: operations.json, media_type: application/json, required: false}
-          outputs:
-            reviews: {path: reviews.json, media_type: application/json}
-      onDone:
-        - guard: {type: bruk.when, params: {expr: "event.output.exit_code == 0 && exists(event.output.artifacts.reviews)"}}
-          target: assess
-        - target: unavailable
-      onError: {target: unavailable}
-  assess:
-    meta: {bruk: {name: Decide whether the revision is ready to merge}}
-    invoke:
-      id: assess
-      src: bruk.agent
-      input:
-        agent: mergeability-assessor
-        prompt: |
-          Synthesize the four reviews of the revision in revision.json.
-          The merge base is {{ steps.prepare.stdout }}.
-          Read revision.json, snapshot.json and reviews.json in BRUK_INPUT_DIR.
-          Return the complete assessment in one JSON reply.
-        artifacts:
-          inputs:
-            snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-            revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
-            reviews: {from: steps.collect.artifacts.reviews, path: reviews.json, media_type: application/json}
-          outputs:
-            assessment:
-              from: reply
-              media_type: application/json
-              schema:
-                version: 1
-                properties:
-                  base: {type: string}
-                  head: {type: string}
-                  merge: {type: string}
-                  summary: {type: string}
-                  checks: {type: object}
-                  findings: {type: array}
-                  report: {type: string}
-                required: [base, head, merge, summary, checks, findings, report]
-      onDone: {target: report}
-      onError: {target: unavailable}
-  report:
-    meta: {bruk: {name: Return the Markdown report and original JSON reviews}}
+    meta: {bruk: {name: Assess the pinned PR revision}}
     invoke:
       id: advice
-      src: bruk.shell
+      src: composite/mergeability
       input:
-        writes: false
-        command: |
-          set -eu
-          cd "$BRUK_INPUT_DIR"
-          # Check the review against the supplied evidence and retain all four replies.
-          jq -e --slurpfile pr revision.json --slurpfile start snapshot.json --slurpfile lanes reviews.json '
-            def present: type == "string" and test("\\S");
-            def verdict:
-              [.checks[].rating] as $ratings |
-              if ($ratings | index("BLOCK")) then "BLOCK"
-              elif ($ratings | index("HOLD")) then "HOLD"
-              else "READY" end;
-            # Every applicable check must cover deployment, even with manual promotion.
-            def supported:
-              all(.checks | to_entries[];
-                .key as $id | .value |
-                (.evidence | present) and (.rationale | present) and
-                (.rating == "N/A" or (.rating == "CLEAR" and
-                  (if $id == "potential_damage" then .limited_and_reversible == true
-                   elif $id == "verification_evidence" then .failure_paths_verified == true
-                   elif $id == "detectability" then .monitoring_ready == true
-                   elif $id == "containment_recovery" then .containment_ready == true and .repair_ready == true
-                   else true end))));
-            # A dissenting blocker survives even when another reviewer is missing.
-            def preserves:
-              .checks as $final |
-              all(.reviewers | to_entries[] | select(.value | type == "object")
-                  | select(.key == .value.reviewer and .value.base == $pr[0].base and .value.head == $pr[0].head)
-                  | .value.checks | objects | to_entries[] | select(.value | type == "object");
-                $final[.key].rating as $result |
-                if .value.rating == "BLOCK" then $result == "BLOCK"
-                elif .value.rating == "HOLD" then $result == "HOLD" or $result == "BLOCK"
-                else true end);
-            ["behavioral_complexity","blast_radius","containment_recovery",
-             "detectability","potential_damage","verification_evidence"] as $keys |
-            . + {url:$pr[0].url, reviewers:$lanes[0]}
-            | select(.base == $pr[0].base and .head == $pr[0].head)
-            | select((.checks | keys) == $keys)
-            | select(.merge == verdict and preserves)
-            | .merge as $merge
-            | select(.report | startswith("**Merge — " + $merge + "**"))
-            | select(.merge != "READY" or
-                (($start[0] | all(.. | objects; .hasNextPage != true)) and (.reviewers | to_entries | all(
-                  .key == .value.reviewer and .value.base == $pr[0].base and
-                  .value.head == $pr[0].head and (.value.checks | keys) == $keys and
-                  (.value.release.mode == "gated" or .value.release.mode == "immediate") and
-                  (.value.release.evidence | present) and (.value | supported))) and
-                  ([.reviewers[].release.mode] | unique | length) == 1))
-            | del(.report)' assessment.json > "$BRUK_OUTPUT_DIR/results.json"
-          jq -er .report assessment.json > "$BRUK_OUTPUT_DIR/report.md"
-          # Only final ratings and short public text go into the GitHub body.
-          jq -er '
-            def public:
-              if type == "string" and test("\\S") and length <= 320 and
-                 (test("[[:cntrl:]<>|`@\\[\\]\\\\*_~]|://") | not)
-              then . else error("Expected one short plain-text conclusion") end;
-            def rating:
-              if . == "CLEAR" or . == "N/A" or . == "BLOCK" or . == "HOLD"
-              then . else error("Invalid aggregate rating") end;
-            def row($key; $label):
-              .checks[$key] |
-              "| \($label) | \(.rating | rating) | \(.conclusion | public) |";
-            "**Merge — \(.merge)** \(.summary | public)",
-            "",
-            "Base `\(.base)` · Head `\(.head)`",
-            "",
-            "| Check | Result | Conclusion |",
-            "|---|---|---|",
-            row("blast_radius"; "Blast radius"),
-            row("behavioral_complexity"; "Behavioral complexity"),
-            row("potential_damage"; "Potential damage"),
-            row("verification_evidence"; "Verification evidence"),
-            row("detectability"; "Detectability"),
-            row("containment_recovery"; "Containment and recovery")
-          ' "$BRUK_OUTPUT_DIR/results.json" > "$BRUK_OUTPUT_DIR/review.md"
-          cat "$BRUK_OUTPUT_DIR/report.md"
+        merge_base: "{{ steps.prepare.stdout }}"
         artifacts:
           inputs:
-            snapshot: {from: steps.snapshot.artifacts.snapshot, path: snapshot.json, media_type: application/json}
-            revision: {from: steps.prepare.artifacts.revision, path: revision.json, media_type: application/json}
-            reviews: {from: steps.collect.artifacts.reviews, path: reviews.json, media_type: application/json}
-            assessment: {from: steps.assess.artifacts.assessment, path: assessment.json, media_type: application/json}
-          outputs:
-            report: {path: report.md, media_type: text/markdown}
-            results: {path: results.json, media_type: application/json}
-            review: {path: review.md, media_type: text/markdown}
-      onDone:
-        - guard:
-            type: bruk.when
-            params:
-              expr: >-
-                event.output.exit_code == 0 && exists(event.output.artifacts.results) &&
-                exists(event.output.artifacts.report) && exists(event.output.artifacts.review) &&
-                len(trim(event.output.stdout ?? '')) > 0
-          actions:
-            - {type: bruk.assign, params: {field: report, value: "{{ event.output.stdout }}"}}
-            - {type: bruk.assign, params: {field: results_file, value: "{{ event.output.artifacts.results }}"}}
-          target: publish
-        - target: retry
-      onError: {target: retry}
+            snapshot: {from: steps.snapshot.artifacts.snapshot, media_type: application/json}
+            revision: {from: steps.prepare.artifacts.revision, media_type: application/json}
+            diff: {from: steps.prepare.artifacts.diff, media_type: text/plain}
+      onDone: {target: publish}
   publish:
     meta: {bruk: {name: Check the PR head and submit the GitHub comment review}}
     invoke:
@@ -564,25 +289,9 @@ states:
           GitHub review submission unconfirmed. Check the PR review history and
           gh permissions before rerunning to avoid a duplicate. The local report,
           results and review body are in the advice step.
-  retry:
-    # Give the assessor one chance to correct an invalid report using the same inputs.
-    always:
-      - guard: {type: bruk.attempts_left, params: {field: report_retries, limit: 1}}
-        actions: [{type: bruk.increment, params: {field: report_retries}}]
-        target: assess
-      - target: unavailable
-  unavailable:
-    invoke:
-      id: no_report
-      src: bruk.fail
-      input:
-        message: >-
-          Merge HOLD. No GitHub review submitted. Check the evidence and
-          assessment artifacts, resolve missing or contradictory results and
-          rerun the review.
   done: {type: final}
 output:
-  report: "{{ context.report }}"
-  results_file: "{{ context.results_file }}"
+  report: "{{ steps.advice.report }}"
+  results_file: "{{ steps.advice.artifacts.results }}"
   review_status: "{{ context.review_status }}"
   review_url: "{{ context.review_url }}"

@@ -36,6 +36,11 @@ if [[ -z $(git status --porcelain) ]]; then
 else
   git --literal-pathspecs add -- "${files[@]}"
 fi
+revision="$BRUK_INPUT_DIR/revision.json"
+parent=$(jq -er .base "$revision")
+tree=$(jq -er .head "$revision")
+[[ $(git rev-parse "$base") == "$parent" && $(git write-tree) == "$tree" ]] ||
+  fail "The checkout differs from the sealed revision."
 
 sorted_paths() { jq -Rsc 'split("\u0000") | sort'; }
 reviewed=$(printf '%s\0' "${files[@]}" | sorted_paths)
@@ -53,6 +58,8 @@ fi
 bash scripts/lint-commit-trailers.sh HEAD >&2
 
 head=$(git rev-parse HEAD)
+[[ $(git rev-parse "$head^") == "$parent" && $(git rev-parse "$head^{tree}") == "$tree" ]] ||
+  fail "The commit differs from the sealed revision."
 url=$(gh pr list --repo "$repo" --head "$branch" --base main --state open --json url,isCrossRepository |
   jq -r 'map(select(.isCrossRepository == false)) | .[0].url // empty')
 if [[ -z $url ]]; then

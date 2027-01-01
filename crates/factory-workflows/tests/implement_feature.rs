@@ -93,10 +93,59 @@ fn refactored(report: &str) -> Run {
     run
 }
 
+fn tested() -> Run {
+    let mut run = refactored(REFACTORED);
+    suite(&mut run, "test_refactor", 0);
+    run
+}
+
+fn snapshot(run: &mut Run, revision: &str) {
+    let input = &run.pending()[0].input;
+    assert_eq!(
+        input["command"],
+        "bash .agents/bruk/scripts/snapshot-feature.sh"
+    );
+    assert_eq!(input["env"]["ISSUE"], "BRUK-42");
+    assert_eq!(input["env"]["REQUIREMENTS"], "confirmed\nREADY");
+    finish(
+        run,
+        "snapshot",
+        json!({"exit_code":0,"stdout":"base\n","artifacts":{
+            "snapshot":"issue", "revision":revision, "diff":format!("diff-{revision}")
+        }}),
+    );
+}
+
+fn review(run: &mut Run, revision: &str, verdict: &str) {
+    snapshot(run, revision);
+    let call = &run.pending()[0];
+    assert_eq!(call.src, "composite/mergeability");
+    assert_eq!(call.input["merge_base"], "base");
+    assert_eq!(
+        call.input["artifact_versions"],
+        json!({
+            "snapshot":"issue", "revision":revision, "diff":format!("diff-{revision}")
+        })
+    );
+    finish(
+        run,
+        "mergeability",
+        json!({
+            "report":format!("**Merge — {verdict}** Assessed {revision}"),
+            "artifacts":{"results":format!("results-{revision}"),"review":"review","report":"report"}
+        }),
+    );
+}
+
+fn fix(run: &mut Run, report: &str) {
+    assert_eq!(run.pending()[0].input["agent"], "mergeability-fixer");
+    finish(run, "fix_mergeability", json!({"final_message":report}));
+}
+
 #[test]
 fn coding_agents_can_run_pnpm_but_leave_publication_to_bruk() {
     let catalog = project();
-    for name in ["red", "green", "refactor"] {
+    for name in ["red", "green", "refactor", "mergeability-fixer"] {
         let agent = catalog.resolve_agent(name).unwrap();
         assert_eq!(agent.sandbox, Some(ProjectSandboxMode::WorkspaceWrite));
         let policy = ToolPolicy::new(&agent.tools.allow, &agent.tools.deny);
@@ -222,6 +271,8 @@ fn red_corrects_tests_in_place_and_green_still_has_to_verify_them() {
         reply(&mut run, agent, report);
         suite(&mut run, &format!("test_{agent}"), 0);
     }
+    assert_eq!(run.pending()[0].input["env"]["TESTS"], CORRECTED);
+    review(&mut run, "original", "READY");
     assert_eq!(run.pending()[0].invoke_id, "pull_request");
     assert!(prompt(&run).contains(CORRECTED) && !prompt(&run).contains(RED));
 }
@@ -311,6 +362,7 @@ fn lint_in_passing_tests_can_go_back_to_red_before_a_fresh_check() {
     assert!(!prompt(&run).contains(diagnostic));
     reply(&mut run, "refactor", REFACTORED);
     suite(&mut run, "test_refactor", 0);
+    review(&mut run, "original", "READY");
     assert_eq!(run.pending()[0].invoke_id, "pull_request");
     assert!(prompt(&run).contains("Clippy"));
 }
@@ -359,7 +411,7 @@ fn both_phases_get_one_repair_with_diagnostics_and_a_fresh_suite() {
             reply(&mut run, "refactor", REFACTORED);
         }
     }
-    assert_eq!(run.pending()[0].invoke_id, "pull_request");
+    assert_eq!(run.pending()[0].invoke_id, "snapshot");
 }
 
 #[test]
@@ -397,9 +449,102 @@ fn repeated_failure_or_incomplete_verification_stops_before_publication() {
 }
 
 #[test]
+fn three_review_fix_rounds_keep_history_across_resume_and_seal_the_last_tested_tree() {
+    let mut run = tested();
+    for (round, verdict) in [(1, "BLOCK"), (2, "HOLD"), (3, "BLOCK")] {
+        review(&mut run, &format!("tree-{round}"), verdict);
+        assert_eq!(
+            run.pending()[0].input["artifact_versions"]["results"],
+            format!("results-tree-{round}")
+        );
+        assert!(prompt(&run).contains(&format!("round {round} of at most 3")));
+        for prior in 1..round {
+            assert!(prompt(&run).contains(&format!("Assessed tree-{prior}")));
+            assert!(prompt(&run).contains(&format!("retry ordering attempt {prior}")));
+        }
+        fix(
+            &mut run,
+            &format!("retry ordering attempt {round}\r\nFOCUSED PASS\r\nFIXED"),
+        );
+        suite(&mut run, "test_fixes", 0);
+        run = MACHINE.restore(&run.checkpoint()).unwrap();
+    }
+    snapshot(&mut run, "final");
+    assert_eq!(run.pending()[0].invoke_id, "pull_request");
+    for round in 1..=3 {
+        assert!(prompt(&run).contains(&format!("retry ordering attempt {round}")));
+    }
+    assert!(prompt(&run).contains("**Merge — BLOCK** Assessed tree-3"));
+    finish(
+        &mut run,
+        "pull_request",
+        json!({
+            "final_message":"OPEN_PR\nlib.rs\n\napi: change\n\nFixes: BRUK-42"
+        }),
+    );
+    assert_eq!(run.pending()[0].invoke_id, "publish");
+    assert_eq!(
+        run.pending()[0].input["artifact_versions"]["revision"],
+        "final"
+    );
+}
+
+#[test]
+fn a_clean_rereview_or_exhausted_safe_fixes_end_the_loop_early() {
+    let mut run = tested();
+    review(&mut run, "original", "BLOCK");
+    fix(&mut run, "fixed retry ordering\nFOCUSED PASS\nFIXED");
+    suite(&mut run, "test_fixes", 0);
+    let mut stalled = MACHINE.restore(&run.checkpoint()).unwrap();
+    review(&mut run, "fixed", "READY");
+    assert_eq!(run.pending()[0].invoke_id, "pull_request");
+    assert!(prompt(&run).contains("**Merge — READY** Assessed fixed"));
+    review(&mut stalled, "fixed", "HOLD");
+    fix(&mut stalled, "release owner must verify alert\nNO_SAFE_FIX");
+    assert_eq!(stalled.pending()[0].invoke_id, "pull_request");
+    assert!(prompt(&stalled).contains("release owner must verify alert"));
+    assert!(prompt(&stalled).contains("fixed retry ordering"));
+}
+
+#[test]
+fn missing_review_evidence_incomplete_fixes_and_failed_checks_stop_publication() {
+    let mut run = tested();
+    let mut incomplete = MACHINE.restore(&run.checkpoint()).unwrap();
+    finish(
+        &mut incomplete,
+        "snapshot",
+        json!({"exit_code":0,"stdout":"base"}),
+    );
+    assert_eq!(incomplete.pending()[0].src, "bruk.fail");
+    let mut invalid = MACHINE.restore(&run.checkpoint()).unwrap();
+    review(&mut invalid, "original", "UNKNOWN");
+    assert_eq!(invalid.pending()[0].src, "bruk.fail");
+    review(&mut run, "original", "HOLD");
+    for report in [
+        "no tests\nFIXED",
+        "changed ticket\nBLOCKED",
+        "NO_SAFE_FIX",
+        "",
+    ] {
+        let mut stopped = MACHINE.restore(&run.checkpoint()).unwrap();
+        finish(
+            &mut stopped,
+            "fix_mergeability",
+            json!({
+                "output":"progress\nFOCUSED PASS\nFIXED", "final_message":report
+            }),
+        );
+        assert_eq!(stopped.pending()[0].src, "bruk.fail");
+    }
+    fix(&mut run, "added coverage\nFOCUSED PASS\nFIXED");
+    suite(&mut run, "test_fixes", 100);
+    assert_eq!(run.pending()[0].invoke_id, "suite_failed");
+}
+
+#[test]
 fn pull_request_agent_uses_claude_with_repository_instructions() {
-    let mut run = refactored(REFACTORED);
-    suite(&mut run, "test_refactor", 0);
+    let mut run = tested();
+    review(&mut run, "original", "READY");
     let work = &run.pending()[0];
     assert_eq!(work.invoke_id, "pull_request");
     assert_eq!(work.src, "bruk.agent");
@@ -413,8 +558,8 @@ fn pull_request_agent_uses_claude_with_repository_instructions() {
 
 #[test]
 fn only_the_final_message_can_request_publication() {
-    let mut run = refactored(REFACTORED);
-    suite(&mut run, "test_refactor", 0);
+    let mut run = tested();
+    review(&mut run, "original", "READY");
     let request = "OPEN_PR\nlib.rs\n\napi: change\n\nVersion-Bump: Minor\nFixes: BRUK-42";
     let progress = "Ticket matches (id 1026, updatedAt matches). Now the diffs.";
     let checkpoint = run.checkpoint();
@@ -451,6 +596,7 @@ fn only_the_final_message_can_request_publication() {
 fn even_unchanged_code_needs_a_second_suite_and_major_approval() {
     let mut run = refactored("already simple\nREVIEW COMPLETE\nUNCHANGED");
     suite(&mut run, "test_refactor", 0);
+    review(&mut run, "original", "READY");
     let request = "OPEN_PR\nlib.rs\n\napi: change\n\nVersion-Bump: Major\nFixes: BRUK-42";
     finish(
         &mut run,

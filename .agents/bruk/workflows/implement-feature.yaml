@@ -1,5 +1,5 @@
 id: implement-feature
-description: Prepare a trusted Bruk worktree, challenge the issue, then implement, verify, refactor and open a pull request. Shell steps execute worktree code outside the agent sandbox.
+description: Challenge the issue, implement, verify and refactor, then review and fix mergeability up to three times before opening a pull request. Shell steps execute trusted worktree code outside the agent sandbox.
 meta:
   bruk:
     name: Implement Feature
@@ -15,6 +15,8 @@ context:
   test_corrections: 0
   test_report: ""
   repair: ""
+  review_round: 0
+  review_history: ""
   major_approval: ""
   pr_url: ""
 initial: prepare
@@ -431,7 +433,7 @@ states:
         command: bash .agents/bruk/scripts/verify-workspace.sh
       onDone:
         - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
-          target: pull_request
+          target: snapshot
         - guard:
             type: bruk.when
             params:
@@ -460,8 +462,156 @@ states:
         message: |
           Workspace lint or tests failed (exit {{ event.output.exit_code ?? 'unavailable' }}).
           {{ event.error.message ?? event.output.output ?? ((event.output.stdout ?? '') + '\n' + (event.output.stderr ?? '')) }}
+  # Pin every tested tree, including the final fix when no reviews remain.
+  snapshot:
+    meta: {bruk: {name: Capture the tested worktree without staging it}}
+    invoke:
+      id: snapshot
+      src: bruk.shell
+      input:
+        env:
+          ISSUE: "{{ inputs.issue.key }}"
+          REQUIREMENTS: "{{ steps.challenge.output }}"
+          TESTS: "{{ context.test_report }}"
+        command: bash .agents/bruk/scripts/snapshot-feature.sh
+        artifacts:
+          outputs:
+            snapshot: {path: snapshot.json, media_type: application/json}
+            revision: {path: revision.json, media_type: application/json}
+            diff: {path: diff.txt, media_type: text/plain}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                (event.output.exit_code ?? -1) == 0 && exists(event.output.artifacts.snapshot) &&
+                exists(event.output.artifacts.revision) && exists(event.output.artifacts.diff) &&
+                len(trim(event.output.stdout ?? '')) > 0
+          target: review_limit
+        - target: review_failed
+      onError: {target: review_failed}
+  review_limit:
+    always:
+      - guard: {type: bruk.attempts_left, params: {field: review_round, limit: 3}}
+        target: mergeability
+      - target: pull_request
+  mergeability:
+    meta: {bruk: {name: Review mergeability before publication}}
+    entry: {type: bruk.increment, params: {field: review_round}}
+    invoke:
+      id: mergeability
+      src: composite/mergeability
+      input:
+        merge_base: "{{ trim(steps.snapshot.stdout) }}"
+        artifacts:
+          inputs:
+            snapshot: {from: steps.snapshot.artifacts.snapshot, media_type: application/json}
+            revision: {from: steps.snapshot.artifacts.revision, media_type: application/json}
+            diff: {from: steps.snapshot.artifacts.diff, media_type: text/plain}
+      onDone:
+        # The composite validates the report heading against the aggregate and all four reviews.
+        - guard: {type: bruk.when, params: {expr: "starts_with(event.output.report ?? '', '**Merge — READY**')"}}
+          actions:
+            - type: bruk.assign
+              params:
+                field: review_history
+                value: |
+                  {{ context.review_history }}
+                  Round {{ context.review_round }}
+                  {{ event.output.report }}
+          target: pull_request
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                starts_with(event.output.report ?? '', '**Merge — HOLD**') ||
+                starts_with(event.output.report ?? '', '**Merge — BLOCK**')
+          target: fix_mergeability
+        - target: review_failed
+      onError: {target: review_failed}
+  fix_mergeability:
+    meta: {bruk: {name: Compare findings with prior attempts and fix what remains}}
+    invoke:
+      id: fix_mergeability
+      src: bruk.agent
+      input:
+        agent: mergeability-fixer
+        artifacts:
+          inputs:
+            results: {from: steps.mergeability.artifacts.results, path: results.json, media_type: application/json}
+        prompt: |
+          Resolve the current mergeability findings for {{ inputs.issue.key }}.
+          This is round {{ context.review_round }} of at most 3. Compare results.json
+          in BRUK_INPUT_DIR with the history below. Record each finding's cause,
+          attempted fix, result and remaining action for the next round or reviewer.
+
+          If nothing can safely be improved, explain why, make no edits and end
+          with NO_SAFE_FIX on its own line. After edits, only when all focused
+          checks pass, end with these two lines exactly.
+          FOCUSED PASS
+          FIXED
+          For an execution or verification problem, explain and end with BLOCKED.
+
+          Latest challenge report
+          {{ steps.challenge.output }}
+
+          Red's test results
+          {{ context.test_report }}
+
+          Earlier rounds of this run
+          {{ context.review_history }}
+      onDone:
+        - guard:
+            type: bruk.when
+            params:
+              expr: >-
+                ends_with(trim(event.output.final_message ?? ''), '\nNO_SAFE_FIX') ||
+                ends_with(trim(event.output.final_message ?? ''), '\nFOCUSED PASS\nFIXED') ||
+                ends_with(trim(event.output.final_message ?? ''), '\nFOCUSED PASS\r\nFIXED')
+          actions:
+            - type: bruk.assign
+              params:
+                field: review_history
+                value: |
+                  {{ context.review_history }}
+                  Round {{ context.review_round }}
+                  {{ steps.mergeability.report }}
+                  Fixer's assessment
+                  {{ event.output.final_message }}
+          target: check_fixes
+        - target: review_failed
+      onError: {target: review_failed}
+  check_fixes:
+    always:
+      - guard:
+          type: bruk.when
+          params:
+            expr: ends_with(trim(steps.fix_mergeability.final_message), '\nNO_SAFE_FIX')
+        target: pull_request
+      - target: test_fixes
+  test_fixes:
+    meta: {bruk: {name: Lint and test the workspace after mergeability fixes}}
+    invoke:
+      id: test_fixes
+      src: bruk.shell
+      input:
+        env: {CARGO_BUILD_JOBS: "3", NEXTEST_TEST_THREADS: "3"}
+        command: bash .agents/bruk/scripts/verify-workspace.sh
+      onDone:
+        - guard: {type: bruk.when, params: {expr: "(event.output.exit_code ?? -1) == 0"}}
+          target: snapshot
+        - target: suite_failed
+      onError: {target: suite_failed}
+  review_failed:
+    invoke:
+      id: review_failed
+      src: bruk.fail
+      input:
+        message: |
+          Could not complete pre-push review for {{ inputs.issue.key }}.
+          {{ event.error.message ?? event.output.final_message ?? event.output.stderr ?? '' }}
   pull_request:
-    meta: {bruk: {name: Review the diff and submit the pull request}}
+    meta: {bruk: {name: Prepare the pull request for the sealed changes}}
     invoke:
       id: pull_request
       src: bruk.agent
@@ -486,8 +636,16 @@ states:
           Green's implementation and test results
           {{ steps.green.output }}
 
-          Refactor's final assessment
+          Refactor's assessment before mergeability review
           {{ steps.refactor.output }}
+
+          Local mergeability history. Each assessment precedes that round's
+          fixes. Bruk repeated workspace checks after every FIXED result.
+          {{ context.review_history }}
+
+          The changes are sealed. Summarize unresolved risks and any outstanding
+          human decisions for the reviewer. Do not claim fixes made after the
+          last assessment have been independently reviewed.
 
           Bruk checked formatting, repository rules, Clippy, GitHub Actions,
           whitespace and workspace tests after implementation (exit {{ steps.test_green.exit_code }})
@@ -547,6 +705,9 @@ states:
         env:
           PR_REQUEST: "{{ steps.pull_request.final_message }}"
           MAJOR_APPROVAL: "{{ context.major_approval }}"
+        artifacts:
+          inputs:
+            revision: {from: steps.snapshot.artifacts.revision, path: revision.json, media_type: application/json}
         command: bash .agents/bruk/scripts/open-pull-request.sh
       onDone:
         - guard:

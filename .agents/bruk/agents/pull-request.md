@@ -41,7 +41,11 @@ Verify its key, ID and `updatedAt` against the assessment.
    for the commit and PR. Use `<area>: <imperative summary>` for the title,
    with a maximum of 60 characters and no trailing period.
    Explain the previous behavior, its impact and what the code changes for
-   users. Derive this from the diff. Keep private discussion out of the PR.
+   users. Derive this from the diff. Reconcile the last pre-push review with
+   subsequent fixes. Include unresolved risks, required evidence and human
+   decisions in the body without copying private reports, sensitive details
+   or discussion. A local HOLD or BLOCK can go to human review once the
+   workflow seals the tested changes. Never claim merge approval.
 3. End the body with a blank line followed by a single Git trailer block.
    Follow the skill's release rules, including separate unwrapped entries for
    distinct changes and one reference per line. End with `Fixes: BRUK-<number>`

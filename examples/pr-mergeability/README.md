@@ -84,6 +84,26 @@ reason. It includes `base`, `head`, `checks`, `findings` and
 independent assessment at `reviewers.<lane>.checks.<check>`. A null lane
 means its review was unavailable.
 
+## Before Implement Feature pushes
+
+[Implement Feature](../../.agents/bruk/workflows/implement-feature.yaml) uses
+the [same four reviewers and assessor](../../.agents/bruk/composites/mergeability.yaml)
+after refactoring and workspace verification. Each round compares the base
+commit with a Git tree of the local changes, including new files. Reviewers
+get the issue requirements and test evidence. No GitHub review is posted.
+
+READY ends the loop. On HOLD or BLOCK, the [fixer](../../.agents/bruk/agents/mergeability-fixer.md)
+gets the findings and the earlier assessments and fixes from this run.
+It looks for recurring issues, tries safe fixes and records what still needs
+human judgment. Reviewers start fresh each round. If no safe fix remains,
+the fixer leaves the tested tree unchanged and the loop ends early.
+
+Bruk runs at most **three review and fix rounds**. Every edit needs focused
+tests and another successful workspace check, including fixes in round three.
+The PR author summarizes outstanding risks and any fixes made since the last
+review. The publisher checks the sealed tree and its parent before pushing.
+The separate three-attempt limit below applies only to a moving PR source.
+
 ## GitHub submission
 
 Only the final shell step can submit the review. It uses the selected PR,

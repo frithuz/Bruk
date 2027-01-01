@@ -8,7 +8,13 @@ test -x "$bruk" || { echo "Set BRUK_MCP_EXE to the Bruk executable." >&2; exit 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkfifo "$tmp/request" "$tmp/response"
-"$bruk" mcp --checkout "$PWD" <"$tmp/request" >"$tmp/response" &
+# Help exports workflows only. Expose a copy of the composite as a workflow
+# in the fixture checkout so we can exercise its real shell commands too.
+defs="$tmp/.agents/bruk"
+mkdir -p "$defs/workflows" "$defs/composites"
+cp .agents/bruk/workflows/pr-mergeability.yaml .agents/bruk/composites/mergeability.yaml "$defs/workflows/"
+cp .agents/bruk/composites/mergeability.yaml "$defs/composites/"
+"$bruk" mcp --checkout "$tmp" <"$tmp/request" >"$tmp/response" &
 pid=$!
 exec 3>"$tmp/request" 4<"$tmp/response"
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"review-test","version":"1"}}}' >&3
@@ -22,7 +28,23 @@ call() {
   jq -e '.result.content[0].text | fromjson' <<<"$reply"
 }
 
-draft=$(jq -nc --rawfile yaml .agents/bruk/workflows/pr-mergeability.yaml '{ $yaml }')
+call list_workflows '{}' | jq -e 'any(.workflows[]; .canonical_id=="project/pr-mergeability" and .status=="valid")' >/dev/null
+call export_workflow_json '{"id":"project/pr-mergeability","full":true}' > "$tmp/parent"
+call export_workflow_json '{"id":"project/mergeability","full":true}' > "$tmp/matrix"
+# The offline simulator has no project bindings. Inline the one composite
+# for simulation, using the actual call's input bindings and continuation.
+jq -e --slurpfile matrix "$tmp/matrix" '
+  .states.reviews.invoke as $call | $matrix[0] as $child |
+  select($call.src=="composite/mergeability" and $child.initial=="reviews") |
+  .context += $child.context |
+  .states += ($child.states | del(.done) | walk(
+    if type=="object" and (.from? // "" | startswith("inputs.artifacts."))
+    then .from = $call.input.artifacts.inputs[.from | split(".")[-1]].from
+    elif type=="string" then gsub("[{][{] inputs.merge_base [}][}]"; $call.input.merge_base)
+    else . end)) |
+  .states.report.invoke.onDone[0].target = $call.onDone.target |
+  .output.report = $child.output.report' "$tmp/parent" > "$tmp/chart"
+draft=$(jq -nc --rawfile yaml "$tmp/chart" '{ $yaml }')
 call validate_workflow "$draft" | jq -e '.valid and
   [.event_previews[].name] == ["review.snapshot_captured"] and
   (.event_previews[0].fields.snapshot.artifact_version | type == "string")' >/dev/null
@@ -33,7 +55,6 @@ for agent in mergeability-reviewer mergeability-assessor; do
   grep -qx 'sandbox: read_only' "$file"
   call validate_agent "$(jq -nc --rawfile markdown "$file" '{ $markdown }')" | jq -e '.valid' >/dev/null
 done
-call export_workflow_json '{"id":"project/pr-mergeability","full":true}' > "$tmp/chart"
 for step in pin collect report; do
   jq -er ".states.$step.invoke.input | select(.writes == false) | .command" "$tmp/chart" > "$tmp/$step.sh"
 done

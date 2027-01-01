@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Both verification steps run in the prepared worktree. Keep the checks
+# All verification steps run in the prepared worktree. Keep the checks
 # sequential and report all findings in the same repair request.
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE

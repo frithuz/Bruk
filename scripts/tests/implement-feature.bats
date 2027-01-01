@@ -5,6 +5,7 @@ load repo
 setup() {
   setup_test_repo
   publisher="$scripts/../.agents/bruk/scripts/open-pull-request.sh"
+  snapshot="$scripts/../.agents/bruk/scripts/snapshot-feature.sh"
   mkdir scripts
   cp "$scripts/lint-commit-trailers.sh" scripts/
   git add scripts
@@ -15,6 +16,10 @@ setup() {
   export BRUK_RUN_BRANCH=agent/issue-42-run-1 MAJOR_APPROVAL=
   git switch -qc "$BRUK_RUN_BRANCH"
   echo changed > 'my file'
+  export BRUK_OUTPUT_DIR="$BATS_TEST_TMPDIR/snapshot" BRUK_INPUT_DIR="$BATS_TEST_TMPDIR/snapshot"
+  mkdir "$BRUK_OUTPUT_DIR"
+  export ISSUE=BRUK-42 REQUIREMENTS='Show $(touch unexpected)' TESTS='paused_jobs'
+  bash "$snapshot"
   export PR_REQUEST=$'OPEN_PR\nmy file\n\njobs: show paused jobs\n\nThe list hides paused jobs. Include them.\n\nVersion-Bump: Minor\nChangelog: Show paused jobs\nFixes: BRUK-42'
 
   # Route all Git transport to the local bare repo, and keep gh offline.
@@ -51,6 +56,55 @@ SH
 publish() {
   run --separate-stderr bash "$publisher"
   echo "$stderr"
+}
+
+@test "the local review sees the whole worktree without changing the branch or index" {
+  base=$(git rev-parse HEAD)
+  echo staged >> scripts/lint-commit-trailers.sh
+  git add scripts
+  echo unstaged >> scripts/lint-commit-trailers.sh
+  index=$(git write-tree)
+  [ "$(bash "$snapshot")" = "$base" ]
+  [ "$(git write-tree)" = "$index" ]
+  [ "$(git rev-parse HEAD)" = "$base" ]
+  [ ! -e unexpected ]
+  jq -e '.issue==env.ISSUE and .requirements==env.REQUIREMENTS and .tests==env.TESTS' "$BRUK_OUTPUT_DIR/snapshot.json"
+  tree=$(jq -er --arg base "$base" 'select(.base==$base and .kind=="worktree") | .head' "$BRUK_OUTPUT_DIR/revision.json")
+  [ "$(git show "$tree:my file")" = changed ]
+  for line in changed staged unstaged; do grep -qx "+$line" "$BRUK_OUTPUT_DIR/diff.txt"; done
+  rm scripts/lint-commit-trailers.sh
+  bash "$snapshot"
+  grep -q '^deleted file mode' "$BRUK_OUTPUT_DIR/diff.txt"
+  [ "$(git write-tree)" = "$index" ]
+}
+
+@test "the local review refuses another branch and changes to Codex settings" {
+  run env BRUK_RUN_BRANCH=other bash "$snapshot"
+  [ "$status" -ne 0 ]
+  mkdir .codex
+  touch .codex/config.toml
+  run bash "$snapshot"
+  [ "$status" -ne 0 ]
+}
+
+@test "a same-path edit after the last check cannot be committed or pushed" {
+  base=$(git rev-parse HEAD)
+  echo unverified > 'my file'
+  publish
+  [ "$status" -ne 0 ]
+  [[ "$stderr" == *'sealed revision'* ]]
+  [ "$(git rev-parse HEAD)" = "$base" ]
+  [ ! -f "$RESULT" ]
+}
+
+@test "a commit hook cannot push a different tree" {
+  printf '#!/bin/sh\necho unverified > "my file"\ngit add "my file"\n' > .git/hooks/pre-commit
+  chmod +x .git/hooks/pre-commit
+  publish
+  [ "$status" -ne 0 ]
+  [[ "$stderr" == *'sealed revision'* ]]
+  [ -z "$(git --git-dir="$REMOTE" branch --list "$BRUK_RUN_BRANCH")" ]
+  [ ! -f "$RESULT" ]
 }
 
 @test "publish uses the reviewed commit as the PR and verifies it on retry" {
