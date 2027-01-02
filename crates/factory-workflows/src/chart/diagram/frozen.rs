@@ -87,6 +87,9 @@ impl Diagram {
     }
 
     pub fn redact(&mut self, redact: &impl Fn(&str) -> String) {
+        for change in &mut self.counters {
+            change.field = redact(&change.field);
+        }
         for card in &mut self.cards {
             card.title = redact(&card.title);
             for id in card

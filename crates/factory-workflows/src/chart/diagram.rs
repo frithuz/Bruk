@@ -18,6 +18,10 @@ pub use frozen::qualify;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Diagram {
     pub cards: Vec<Card>,
+    /// Display only the kind and field of a counter operation. Never
+    /// retain an expression, input, or assigned value for the map.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counters: Vec<CounterChange>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub calls: BTreeMap<NodePath, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -88,6 +92,20 @@ pub struct Edge {
     pub invoke_id: Option<String>,
     pub guard: Option<String>,
     pub targets: Vec<NodePath>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterChange {
+    pub state: NodePath,
+    pub on: CounterEvent,
+    pub field: String,
+    pub reset: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CounterEvent {
+    Entry,
+    Exit,
+    Transition(usize),
 }
 
 impl Diagram {
@@ -190,8 +208,36 @@ impl Diagram {
                 }
             })
             .collect();
+        let counters = declarations
+            .iter()
+            .filter(|site| site.kind == Kind::Action)
+            .filter_map(|site| {
+                let reset = match site.value["type"].as_str()? {
+                    "bruk.increment" => false,
+                    "bruk.reset" => true,
+                    _ => return None,
+                };
+                let pointer = &projection.state(&site.state)?.pointer;
+                let on = match site.pointer.strip_prefix(pointer)?.split('/').nth(1)? {
+                    "entry" => CounterEvent::Entry,
+                    "exit" => CounterEvent::Exit,
+                    _ => CounterEvent::Transition(projection.transitions.iter().position(|e| {
+                        site.pointer
+                            .strip_prefix(&e.pointer)
+                            .is_some_and(|rest| rest.starts_with("/actions"))
+                    })?),
+                };
+                Some(CounterChange {
+                    state: site.state.clone(),
+                    on,
+                    field: site.value["params"]["field"].as_str()?.to_owned(),
+                    reset,
+                })
+            })
+            .collect();
         Self {
             cards,
+            counters,
             ..Default::default()
         }
     }

@@ -324,7 +324,7 @@ fn words(edge: &Edge, exits: &[i64]) -> String {
     edge.route_words().unwrap_or("Otherwise").to_owned()
 }
 
-fn repeat(
+pub(super) fn repeat(
     graph: &Graph<'_>,
     route: &Route,
     returns: &BTreeSet<(Index, Index)>,
