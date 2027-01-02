@@ -194,6 +194,10 @@ fn source(page: Page) -> impl IntoElement {
 }
 
 fn section(board: Board, part: Option<String>) -> impl IntoElement {
+    let label = part
+        .as_ref()
+        .map(|name| format!("Route stops in {name}"))
+        .unwrap_or_else(|| "Route stops".into());
     let layout = computed(move || {
         board.page.route.with(|p| {
             board
@@ -203,6 +207,8 @@ fn section(board: Board, part: Option<String>) -> impl IntoElement {
     });
     view()
         .test_id("rp-map")
+        .role(AccessibilityRole::List)
+        .label(label)
         .rounded(px(14.))
         .bg(palette::subtle_surface_bg())
         .min_w(px(0.))

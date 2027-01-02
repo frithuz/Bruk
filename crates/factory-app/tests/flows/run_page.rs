@@ -23,6 +23,7 @@ mod change;
 pub(super) mod inbox;
 pub(super) mod review;
 pub(super) mod route;
+mod speech;
 pub(super) mod timeline;
 
 #[component]

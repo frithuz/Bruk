@@ -422,7 +422,17 @@ fn stop(board: Board, id: usize, item: ReadSignal<Item>, rect: Memo<Rect>) -> im
         .rounded(px(8.))
         .selected(move || selected.get())
         .accessibility_label(move || {
-            words.with(|w| w.as_ref().map(|w| SharedString::from(w.spoken.clone())))
+            words.with(|w| {
+                let words = w.as_ref()?;
+                page.route.with(|plan| {
+                    let total = plan.stops.len();
+                    Some(SharedString::from(format!(
+                        "Stop {} of {total}. {}",
+                        id + 1,
+                        words.spoken
+                    )))
+                })
+            })
         })
         .on_press(move || nav::inspect(board.target(id)))
         .hover(|s| s.bg(palette::sidebar_hover_bg()))

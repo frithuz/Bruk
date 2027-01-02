@@ -209,13 +209,15 @@ pub(super) fn band(board: Board) -> impl IntoElement {
                         .flex_row()
                         .gap(px(7.))
                         .items_center()
-                        .child(dynamic(move || {
-                            if required.get() {
-                                icons::shield_approval(palette::warning_text()).into_element()
-                            } else {
-                                icons::info_circle(palette::text_secondary()).into_element()
-                            }
-                        }))
+                        .child(view().accessibility_elements_hidden(true).child(dynamic(
+                            move || {
+                                if required.get() {
+                                    icons::shield_approval(palette::warning_text()).into_element()
+                                } else {
+                                    icons::info_circle(palette::text_secondary()).into_element()
+                                }
+                            },
+                        )))
                         .child(
                             text(move || {
                                 if required.get() {

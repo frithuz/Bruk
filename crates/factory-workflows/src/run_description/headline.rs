@@ -62,6 +62,12 @@ impl Description {
         }
     }
 
+    /// The run's own state when the caller will describe pending
+    /// questions and reviews individually, including during a hold.
+    pub fn state_headline(&self, view: &View) -> String {
+        self.summary(view, &[]).1
+    }
+
     fn requests(&self, view: &View) -> Vec<Request> {
         let mut result = vec![];
         if view.execution_state.is_terminal() {

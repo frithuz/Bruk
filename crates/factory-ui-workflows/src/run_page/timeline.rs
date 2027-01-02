@@ -157,7 +157,19 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
                     }
                 })
                 .child(attention::band(board))
-                .child(when(move || has_time.get(), move || table(board)))
+                .child(when(
+                    move || has_time.get(),
+                    move || {
+                        view()
+                            .min_w(px(0.))
+                            .child(
+                                inspector::label("Recorded work")
+                                    .role(AccessibilityRole::Header)
+                                    .test_id("rp-time-heading"),
+                            )
+                            .child(table(board))
+                    },
+                ))
                 .child(when(
                     move || !has_time.get(),
                     move || {

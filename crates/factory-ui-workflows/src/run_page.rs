@@ -17,6 +17,7 @@ mod inspector;
 mod latest;
 mod review;
 mod route;
+mod speech;
 mod story;
 mod timeline;
 mod work;
@@ -92,6 +93,7 @@ pub fn run_page_view() -> impl IntoElement {
                     .flex_1()
                     .min_h(px(0.))
                     .min_w(px(0.))
+                    .child(speech::speaker(page))
                     .child(header::heading(page))
                     .child(panes(page))
                     .child(dynamic(move || {

@@ -147,6 +147,12 @@ pub(super) fn panel(board: Board) -> View {
                 .flex_row()
                 .flex_wrap()
                 .gap(px(12.))
+                .items_center()
+                .child(
+                    inspector::label("Route map")
+                        .role(AccessibilityRole::Header)
+                        .test_id("rp-route-heading"),
+                )
                 .child(
                     inspector::link("Follow current work", move || board.follow(false))
                         .test_id("rp-route-follow")
