@@ -1,6 +1,6 @@
 use super::*;
 use factory_workflows::{
-    StepTranscriptEntry as Entry,
+    StepTranscriptEntry as Entry, TerminalBadgeTone, TerminalLine,
     output::{State, Stream},
     transcript::EntryId,
 };
@@ -170,7 +170,57 @@ pub(super) fn details(log: Log, i: Address, key: Memo<Option<EntryKey>>) -> AnyE
         .into_element()
 }
 
-fn preview(page: Page, i: Address) -> impl IntoElement {
+fn terminal_output_row(line: &TerminalLine, shell: bool) -> impl IntoElement {
+    let mut row = view().flex_row().items_start().gap(px(10.0));
+
+    if let Some(badge) = &line.badge {
+        // Older shells marked all stderr as ERR. Other steps
+        // use the same badge for real errors.
+        let (badge, tone) = if shell && badge == "ERR" {
+            ("stderr", TerminalBadgeTone::Info)
+        } else {
+            (badge.as_str(), line.badge_tone)
+        };
+        let color = match tone {
+            TerminalBadgeTone::Pass => palette::success_text(),
+            TerminalBadgeTone::Runs => palette::text_secondary(),
+            TerminalBadgeTone::Fail => palette::destructive_text(),
+            TerminalBadgeTone::Info => palette::link_blue(),
+        };
+        row = row.child(
+            text(reader::plain_text(badge))
+                .min_w(px(36.0))
+                .flex_shrink_0()
+                .app_class("font-mono")
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color),
+        );
+    }
+
+    row = row.child(
+        text(reader::plain_text(&line.text))
+            .shrink_and_wrap()
+            .selectable(true)
+            .app_class("font-mono")
+            .text_size(px(12.0))
+            .text_color(palette::text_primary()),
+    );
+
+    if let Some(suffix) = &line.muted_suffix {
+        row = row.child(
+            text(reader::plain_text(suffix))
+                .flex_shrink_0()
+                .app_class("font-mono")
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        );
+    }
+
+    row
+}
+
+fn preview(page: Page, i: Address, shell: bool) -> impl IntoElement {
     dynamic(move || {
         page.description.with(|d| {
             page.run.with(|r| {
@@ -182,30 +232,28 @@ fn preview(page: Page, i: Address) -> impl IntoElement {
                 else {
                     return None;
                 };
-                let mut lines = vec![reader::plain_text(target)];
-                for line in output_lines {
-                    lines.push(reader::plain_text(
-                        &[
-                            line.badge.as_deref().unwrap_or_default(),
-                            &line.text,
-                            line.muted_suffix.as_deref().unwrap_or_default(),
-                        ]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    ));
-                }
                 Some(
                     view()
                         .min_w(px(0.))
                         .test_id("rp-preview")
                         .gap(px(4.))
                         .child(inspector::label("Saved preview"))
-                        .child(factory_ui_kit::long_text::wrapping_mono_block(
-                            0.,
-                            [inspector::body(lines.join("\n")).selectable(true)],
-                        )),
+                        .child(
+                            factory_ui_kit::long_text::wrapping_mono_block(
+                                4.5,
+                                std::iter::once(
+                                    inspector::body(reader::plain_text(target))
+                                        .selectable(true)
+                                        .into_element(),
+                                )
+                                .chain(
+                                    output_lines.iter().map(|line| {
+                                        terminal_output_row(line, shell).into_element()
+                                    }),
+                                ),
+                            )
+                            .test_id("rp-preview-lines"),
+                        ),
                 )
             })
         })
@@ -247,7 +295,7 @@ fn tool(log: Log, i: Address, run: &str, id: Option<EntryId>, command: bool) -> 
     let Some(id) = id else {
         return col
             .child(inspector::body(explanation(State::Unavailable)))
-            .child(preview(page, i))
+            .child(preview(page, i, command))
             .into_element();
     };
     let result = pages::ResultView::new(log, id);
@@ -339,7 +387,7 @@ fn tool(log: Log, i: Address, run: &str, id: Option<EntryId>, command: bool) -> 
     .child(result.content(command))
     .child(when(
         move || !matches!(result.state.get(), Some(State::Complete | State::Empty)),
-        move || preview(page, i),
+        move || preview(page, i, command),
     ))
     .into_element()
 }

@@ -142,7 +142,7 @@ impl Desktop {
         let runner = barrier.clone();
         let active = Arc::new(Mutex::new(None));
         let state = active.clone();
-        let mut app = start_window(Root::new::<crate::run_page::RunWindow>(|| ()), move || {
+        let mut app = start_window(Root::new::<factory_app::AppWithStore>(|| ()), move || {
             nav::set_clock(Some(now()));
             store::init_with_database_path_and_path_lookup(
                 &db,

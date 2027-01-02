@@ -1,59 +1,15 @@
-//! Run with the release command in the parent module. The page is
-//! mounted directly until the final cutover, on the same desktop
-//! harness with exactly the baseline's large saved-run data.
+//! Run in the full application window, with the same history screen,
+//! layout, menus and saved data as the baseline.
 use super::{fixture, save};
 use crate::common::{App, Layout, start_window};
-use factory_store::{self as store, run_page as nav};
-use factory_ui_workflows::run_page::run_page_view;
+use factory_store::run_page as nav;
 use factory_workflows::{StepTranscriptEntry as Entry, WorkflowRunViewData};
-use nsh_core::{
-    element::{Root, desktop::window},
-    prelude::*,
-};
+use nsh_core::prelude::px;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn large() -> WorkflowRunViewData {
     fixture("Large run", None, &[("review/inspect", 125); 40])
-}
-
-#[component]
-fn Measured() -> impl IntoElement {
-    let tick = signal(0u64);
-    store::watch_window_for_module_views();
-    nsh_core::element::on_key("mod+f", |_| nav::find());
-    window().id("bench").content(move || {
-        view()
-            .flex_1()
-            .child(when(
-                || store::active_view() == store::ActiveView::WorkflowRun,
-                run_page_view,
-            ))
-            .child(when(
-                || store::active_view() == store::ActiveView::RunHistory,
-                factory_ui_workflows::runs::run_history_view,
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .child(
-                        nsh_base::button()
-                            .test_id("history")
-                            .on_press(|| store::open_run_history_for_project(1))
-                            .child(text("History")),
-                    )
-                    .child(
-                        nsh_base::button()
-                            .test_id("replace")
-                            .on_press(move || {
-                                let i = tick.get_untracked() + 1;
-                                tick.set(i);
-                                replace(i);
-                            })
-                            .child(text("Update")),
-                    ),
-            )
-    })
 }
 
 fn elapsed(f: impl FnOnce()) -> u128 {
@@ -83,13 +39,11 @@ fn assert_drawn(app: &App) {
 fn large_saved_run() {
     let dir = TempDir::new().unwrap();
     let path = save(&dir, large());
-    let mut app = start_window(Root::new::<Measured>(|| ()), move || {
-        store::init_with_database_path(&path, factory_runner::LocalRunner)
-    });
+    let mut app = crate::common::start_with_db(path);
     // The baseline first opens history and waits for its row.
     // Do not charge application startup to the first press here.
     let startup = elapsed(|| {
-        app.press("id:history").unwrap();
+        app.press("id:sidebar-run-history-1").unwrap();
         app.wait_for("id:runs-row-1").unwrap();
         app.wait_until_idle().unwrap();
     });
@@ -148,7 +102,7 @@ fn large_saved_run() {
                 app.wait_for("id:rp-story-scroll").unwrap();
             }));
         }
-        app.press("id:history").unwrap();
+        app.press("id:sidebar-run-history-1").unwrap();
         app.wait_for("id:runs-row-1").unwrap();
     }
     println!(
@@ -203,10 +157,14 @@ fn replacement_burst() {
     initial.updated = initial.initial;
     *run.steps[39].transcript[118].metadata() = Some(Box::new(initial));
     let path = save(&dir, run);
-    let mut app = start_window(Root::new::<Measured>(|| ()), move || {
-        store::init_with_database_path(&path, factory_runner::LocalRunner)
+    // Send a replacement through the host while Find keeps its focus.
+    let root = factory_app::root_with_db_path_and_path_env(path, Default::default());
+    let mut app = start_window(root, || {
+        nsh_core::prelude::effect(|| {
+            nsh_core::element::on_host_event("replace", |value| replace(value.as_u64().unwrap()));
+        });
     });
-    app.press("id:history").unwrap();
+    app.press("id:sidebar-run-history-1").unwrap();
     app.wait_for("id:runs-row-1").unwrap();
     app.press("id:runs-row-1").unwrap();
     app.press("id:rp-activity").unwrap();
@@ -224,7 +182,7 @@ fn replacement_burst() {
         )]
         std::thread::sleep(at.saturating_sub(start.elapsed()));
         times.push(elapsed(|| {
-            app.press("id:replace").unwrap();
+            app.send_host_event("replace", i.into()).unwrap();
             app.wait_for(&format!("id:rp-log-entry >> text:Zebra preview {i}"))
                 .unwrap();
         }));
@@ -296,10 +254,10 @@ states:
     saved.view.facts = Default::default();
     db.save_workflow_run(&saved).unwrap();
     drop(db);
-    let mut app = start_window(Root::new::<crate::run_page::RunWindow>(|| ()), move || {
-        store::init_with_database_path(&path, factory_runner::LocalRunner);
-        store::open_workflow_run_by_id(&id);
-    });
+    let mut app = crate::common::start_with_db(path);
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.wait_for("id:runs-row-1").unwrap();
+    app.press("id:runs-row-1").unwrap();
     app.tab_to("id:rp-current-call");
     let jump = elapsed(|| {
         app.press_key("space").unwrap();

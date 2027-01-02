@@ -193,7 +193,7 @@ pub(super) fn bar(
                                 input("Find in Activity")
                                     .element_ref(&find)
                                     .test_id("rp-find")
-                                    .placeholder("File, command or text")
+                                    .placeholder("Preview text")
                                     .value(move || log.filters.with(|f| f.query.clone()))
                                     .on_change(|s: &str| nav::filter(|f| f.query = s.to_owned()))
                                     .h(px(28.))

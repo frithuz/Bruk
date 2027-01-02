@@ -353,6 +353,7 @@ fn a_confirmed_account_change_survives_restart_and_retries_only_the_held_step() 
         accounts.dispatches[1].attempt
     );
     let history = "Configured · Claude · Personal\nAfter dispatch 1 (step 2) · Claude · Personal → Claude · Work\nUsed · Claude · Personal, Claude · Work";
+    app.press("id:rp-technical").unwrap();
     assert!(app.screen().shows(history), "{:?}", app.screen().texts());
     let journal = db.workflow_journal(project, &id).unwrap().unwrap();
     assert!(!serde_json::to_string(&journal).unwrap().contains(SENTINEL));
@@ -444,6 +445,7 @@ states:
         app.press("id:wfo-run-start").unwrap();
         wait_for_run_saved(&mut app, n, RunExecutionState::Succeeded);
         let history = format!("Configured · Claude · Work, Codex · Work\nUsed · {used}");
+        app.press("id:rp-technical").unwrap();
         assert!(app.screen().shows(&history), "{:?}", app.screen().texts());
         let accounts = saved_run(&path, n).view.accounts.unwrap();
         assert_eq!(accounts.original.len(), 2);

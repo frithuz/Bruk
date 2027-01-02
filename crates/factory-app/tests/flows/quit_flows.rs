@@ -86,7 +86,7 @@ states:
     assert!(running(pid));
     // The run's view shows the step running, as the quit saves it: the step's start comes to the
     // UI thread on its own, and can still be on its way.
-    app.wait_for("id:wf-step-card-1 >> text:Running").unwrap();
+    app.wait_for("id:rp-step-details >> text:Running").unwrap();
     app.wait_until_idle().unwrap();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let runs = db.list_all_workflow_runs().unwrap();
@@ -148,7 +148,7 @@ states:
             assert!(checked.issued()[0].uncertain());
             reopened.press("id:wf-recovery-stop").unwrap();
             reopened
-                .wait_for("id:wf-run-state-pill >> text:Stopped")
+                .wait_for("id:run-footer-summary >> text:Stopped")
                 .unwrap();
         }
         drop(reopened);

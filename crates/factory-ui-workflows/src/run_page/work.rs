@@ -1,7 +1,6 @@
 //! Persistent run controls. The live job is never chosen from the
 //! inspector, and a nonempty draft stays with its original recipient.
 use super::*;
-use crate::workflow_run as legacy;
 use factory_ui_common::controls::choice_select;
 use factory_workflows::{RunStepStatus as Status, run_description::VisitId};
 use nsh_base::SelectItem;
@@ -17,7 +16,7 @@ pub(super) fn heading(page: Page) -> impl IntoElement {
             view()
                 .min_w(px(0.))
                 .gap(px(6.))
-                .child(view().px(px(20.)).child(legacy::banners(collapsed)))
+                .child(view().px(px(20.)).child(banners::banners(collapsed)))
                 .child(inspector::requests(page)),
         )
 }
@@ -31,7 +30,7 @@ pub(super) fn questions() -> impl IntoElement {
                 .test_id("rp-questions")
                 .max_h(relative(0.26))
                 .min_w(px(0.))
-                .child(legacy::question_rounds_bar())
+                .child(controls::question_rounds_bar())
         },
     )
 }
@@ -59,6 +58,7 @@ fn jobs(page: Page) -> Vec<Job> {
                 .iter()
                 .filter(|v| {
                     v.status == Status::Running
+                        && v.kind != "approval_gate"
                         && d.at_row(v.row).is_some_and(|latest| latest.id == v.id)
                 })
                 .map(|v| {
@@ -205,7 +205,7 @@ pub(super) fn steering(page: Page) -> impl IntoElement {
                         ),
                     )
                 }));
-            legacy::composer(
+            controls::composer(
                 draft,
                 picker,
                 label,
@@ -310,6 +310,14 @@ pub(super) fn tabs(page: Page, width: Signal<f32>) -> impl IntoElement {
 }
 
 pub(super) fn module(page: Page, reference: String) -> impl IntoElement {
+    nsh_core::element::on_key_with(
+        "escape",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::NotEditing,
+            ..Default::default()
+        },
+        |_| nav::back(),
+    );
     let selected =
         computed(move || store::module_run_tab_available(&reference).then(|| reference.clone()));
     effect(move || {
@@ -317,6 +325,39 @@ pub(super) fn module(page: Page, reference: String) -> impl IntoElement {
             nav::back()
         }
     });
+    // Modules read one workflow row at a time. Keep the selection
+    // available while the tab is open, including queued rows.
+    let rows = computed(move || {
+        page.run.with(|r| {
+            r.steps
+                .iter()
+                .enumerate()
+                .map(|(i, step)| (i, format!("{}. {}", i + 1, step.title)))
+                .collect::<Vec<_>>()
+        })
+    });
     remembered_scroll(&page.id.get_untracked(), "module")
-        .child(legacy::module_tab_content(selected))
+        .test_id("rp-module")
+        .child(dynamic(move || {
+            let rows = rows.get();
+            (rows.len() > 1).then(|| {
+                view().px(px(22.)).py(px(8.)).min_w(px(0.)).child(
+                    choice_select(
+                        "Step for module view",
+                        "Choose a step",
+                        rows.iter()
+                            .map(|(i, label)| SelectItem::new(i.to_string(), label.clone()))
+                            .collect(),
+                        || nav::selected_module_row().map(|i| i.to_string().into()),
+                    )
+                    .test_id("rp-module-step")
+                    .on_change(move |val: &Option<SharedString>| {
+                        if let Some(i) = val.as_deref().and_then(|s| s.parse::<usize>().ok()) {
+                            store::select_workflow_run_step(i);
+                        }
+                    }),
+                )
+            })
+        }))
+        .child(controls::module_tab_content(selected))
 }

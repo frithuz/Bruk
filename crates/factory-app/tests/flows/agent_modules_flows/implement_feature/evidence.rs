@@ -20,6 +20,18 @@ impl Desktop {
             .collect::<Vec<_>>();
         let journal = db.workflow_journal(1, &saved.id).unwrap().unwrap();
         let p = journal.checkpoint();
+        if phase == "restart" {
+            let seconds = p.host().elapsed_ms / 1000;
+            let elapsed = format!("{}:{:02}", seconds / 60, seconds % 60);
+            assert_eq!(saved.duration_ms, p.host().elapsed_ms);
+            assert_eq!(view.total_elapsed, elapsed);
+            assert!(
+                self.app
+                    .screen()
+                    .matches(&format!("id:run-footer-summary >> text:Elapsed {elapsed}"))
+                    .unwrap()
+            );
+        }
         let frozen = p.frozen();
         assert_eq!(frozen.workflow.canonical_id, "project/implement-feature");
         assert_eq!(frozen.workflow.source, checkout::WORKFLOW);

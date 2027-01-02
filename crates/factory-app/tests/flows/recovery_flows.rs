@@ -516,17 +516,17 @@ fn cut_between_approvals(root: &Path, many: bool) -> ! {
     let mut app = start_with_db(path);
     start_approvals(&mut app);
     if many {
-        app.wait_for("id:wf-step-card-1 >> text:Needs approval")
+        app.wait_for("id:rp-request >> nth=17 >> text:/Your review is needed/")
             .unwrap();
         std::process::exit(CUT)
     }
-    for row in [1, 2] {
-        app.wait_for(&format!("id:wf-step-card-{row} >> text:Needs approval"))
-            .unwrap();
-    }
-    app.press("id:wf-step-card-1").unwrap();
+    app.wait_for("id:rp-request >> nth=1 >> text:/Your review is needed/")
+        .unwrap();
+    app.press("id:rp-request >> nth=0").unwrap();
+    app.wait_for("First approval").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
-    app.wait_for("id:wf-step-card-1 >> text:Done").unwrap();
+    app.wait_for_gone("id:rp-request >> nth=1", RUN_WAIT)
+        .unwrap();
     app.poll_until(
         "the first answer committed",
         std::time::Duration::from_secs(5),
@@ -562,7 +562,7 @@ fn recovery_actions_remain_in_reach_with_many_pending_gates() {
     );
     for id in ["wf-recovery-check", "wf-recovery-stop"] {
         let selector = format!("id:{id}");
-        layout.assert_inside(&selector, "id:wf-run-canvas");
+        layout.assert_inside(&selector, "id:rp-content");
         assert!(layout.edges(&selector).top >= viewport.bottom);
     }
     app.press("id:wf-recovery-stop").unwrap();
@@ -574,59 +574,38 @@ fn recovery_actions_remain_in_reach_with_many_pending_gates() {
     );
 }
 
-/// The recovery banner stays fixed above both panels of the run page's split while the divider
-/// between the diagram and the tabs moves (BRUK-915), and the run's audit evidence stays beside
-/// them, in the sidebar (BRUK-918).
+/// The recovery banner stays above each view, with audit evidence beside it.
 #[test]
-fn the_recovery_banner_stays_above_the_run_split_and_the_audit_evidence_beside_it() {
+fn recovery_actions_and_audit_evidence_stay_available_across_views() {
     let temp = TempDir::new().unwrap();
     run_child(temp.path(), "gate");
     let mut app = open_interrupted(&temp.path().join("bruk.db"));
-    let upper = "id:wf-run-diagram-panel";
-    let lower = "id:wf-run-detail-panel";
     let banner = "id:wf-recovery-banner";
     let audit = "id:wf-inspector-panel >> id:audit-panel";
+    app.press("id:rp-technical").unwrap();
     app.wait_for("id:audit-panel >> text:/Local only/").unwrap();
-    app.wait_for(upper).unwrap();
-    app.wait_until_idle().unwrap();
+    for (key, body) in [
+        ("mod+1", "id:rp-story-scroll"),
+        ("mod+2", "id:rp-route-scroll"),
+        ("mod+3", "id:rp-timeline-scroll"),
+        ("mod+4", "id:rp-activity-list"),
+    ] {
+        app.press_key(key).unwrap();
+        app.wait_for(body).unwrap();
+        app.wait_until_idle().unwrap();
+        let layout = Layout::of(app.screen());
+        let panel = layout.edges(body);
+        let above = layout.edges("id:rp-summary-scroll");
+        assert!(above.bottom <= panel.top, "{above:?} above {panel:?}");
+        layout.assert_within_sides(banner, "id:rp-content");
+        assert!(layout.edges(audit).left >= panel.right);
+    }
     let layout = Layout::of(app.screen());
-    let start = layout.edges(upper);
-    let fixed = [banner, audit].map(|view| layout.edges(view));
-    let [above, beside] = &fixed;
-    assert!(
-        above.bottom <= start.top,
-        "{banner} {above:?} should sit above the diagram's panel {start:?}"
-    );
-    assert!(
-        beside.left >= start.right,
-        "{audit} {beside:?} should sit beside the diagram's panel {start:?}"
-    );
-    assert!(start.bottom <= layout.edges(lower).top);
     // Its record count, settings and delivery status, and its actions, fit the sidebar.
     layout.assert_within_sides(audit, "id:wf-inspector-panel");
     for part in ["run", "local", "delivery", "refresh", "export"] {
         layout.assert_within_sides(&format!("id:audit-{part}"), audit);
     }
-
-    let stays_fixed = |app: &App, moved_by: f32| {
-        let layout = Layout::of(app.screen());
-        let panel = layout.edges(upper);
-        assert!(
-            (panel.height() - (start.height() + moved_by)).abs() < 0.5,
-            "the diagram's panel {panel:?} should be {moved_by} points taller than {start:?}"
-        );
-        for (view, at) in [banner, audit].iter().zip(&fixed) {
-            assert_eq!(&layout.edges(view), at, "{view} moved with the divider");
-        }
-        assert!(layout.edges(banner).bottom <= panel.top);
-    };
-    app.tab_to("id:split-Run diagram divider");
-    app.press_keys(&["down", "down"]).unwrap();
-    app.wait_until_idle().unwrap();
-    stays_fixed(&app, 20.0);
-    app.press_keys(&["up", "up", "up", "up"]).unwrap();
-    app.wait_until_idle().unwrap();
-    stays_fixed(&app, -20.0);
 }
 
 #[test]
@@ -640,10 +619,8 @@ fn reloading_an_active_workflow_and_composite_only_changes_the_next_run() {
         .unwrap();
     let mut app = start_with_db(path);
     start_approvals(&mut app);
-    for row in [1, 2] {
-        app.wait_for(&format!("id:wf-step-card-{row} >> text:Needs approval"))
-            .unwrap();
-    }
+    app.wait_for("id:rp-request >> nth=1 >> text:/Your review is needed/")
+        .unwrap();
     app.press("id:sidebar-workflows-1").unwrap();
     write_approval_flow(root, "new");
     let file = root.join("checkout/.agents/bruk/workflows/approve.yaml");
@@ -659,6 +636,8 @@ fn reloading_an_active_workflow_and_composite_only_changes_the_next_run() {
     for _ in 0..2 {
         app.wait_for("id:inbox-approve-review").unwrap();
         app.press("id:inbox-approve-review").unwrap();
+        app.wait_for("id:rp-page").unwrap();
+        app.press_key("mod+i").unwrap();
     }
     wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
     let outcome = root.join("checkout/outcome");
@@ -715,12 +694,15 @@ fn recovery_restores_only_the_unanswered_gate_and_uses_the_frozen_closure() {
     app.press("id:wf-recovery-check").unwrap();
     app.wait_for("id:wf-recovery-continue").unwrap();
     app.press("id:wf-recovery-continue").unwrap();
-    // Both cards already show these statuses in the interrupted view. Let the
-    // resumed worker dispatch the outstanding gate before reading its journal.
-    app.wait_until_idle().unwrap();
-    app.wait_for("id:wf-step-card-2 >> text:Needs approval")
+    // Wait for the restored worker. Only the still-open request can be answered.
+    app.wait_for("id:rp-request >> nth=0 >> text:/Your review is needed/")
         .unwrap();
-    app.wait_for("id:wf-step-card-1 >> text:Done").unwrap();
+    app.press("id:rp-request >> nth=0").unwrap();
+    app.wait_for("Second approval").unwrap();
+    app.wait_for("id:wf-approve-gate-btn").unwrap();
+    assert_eq!(app.screen().count("id:rp-request").unwrap(), 1);
+    app.press_key("mod+2").unwrap();
+    app.wait_for("id:rp-route-stop-0 >> text:Done").unwrap();
     let saved = db
         .workflow_journal(before.project_id, &before.id)
         .unwrap()
@@ -813,7 +795,8 @@ states:
     db.register_project("checkout", &repo, "main", "").unwrap();
     let mut app = start_with_db(path);
     start_approvals(&mut app);
-    app.wait_for("id:wf-step-card-1 >> text:Done").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.wait_for("id:rp-route-stop-0 >> text:Done").unwrap();
     app.poll_until(
         "timer checkpoint without pending work",
         std::time::Duration::from_secs(5),
@@ -894,6 +877,7 @@ fn audit_export_previews_the_interrupted_run_and_does_not_advance_it() {
     let count = db.audit_status(&run.id).unwrap().count;
     assert!(count > 0);
 
+    app.press("id:rp-technical").unwrap();
     app.wait_for("id:audit-panel >> text:/Local only/").unwrap();
     app.press("id:audit-export").unwrap();
     app.wait_for("id:audit-preview").unwrap();

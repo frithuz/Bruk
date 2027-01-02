@@ -17,7 +17,7 @@ fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
     app.wait_for("api-gateway · Run #42").unwrap();
     assert!(
         app.screen()
-            .matches("id:wf-run-state-pill >> text:Running")
+            .matches("id:run-footer-summary >> text:Running")
             .unwrap()
     );
 
@@ -25,7 +25,7 @@ fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
     app.press("id:wf-header-pause").unwrap();
     app.wait_for("Paused").unwrap();
     app.press("id:wf-header-pause").unwrap();
-    app.wait_for("id:wf-run-state-pill >> text:Running")
+    app.wait_for("id:run-footer-summary >> text:Running")
         .unwrap();
 
     // Run › Pause (⌘.).
@@ -34,9 +34,11 @@ fn run_view_pauses_and_resumes_from_the_header_run_menu_and_command_palette() {
 
     // The command palette's Resume Run.
     app.press("id:wf-header-search").unwrap();
+    app.type_text("label:Search commands", "resume run")
+        .unwrap();
     app.wait_for("Resume Run").unwrap();
-    app.press("id:command-palette >> Resume Run").unwrap();
-    app.wait_for("id:wf-run-state-pill >> text:Running")
+    app.press("id:palette-pause").unwrap();
+    app.wait_for("id:run-footer-summary >> text:Running")
         .unwrap();
 }
 
@@ -207,8 +209,22 @@ states:
     {
         let mut app = start_with_db(path.clone());
         launch(&mut app, 1);
-        app.wait_for("Needs approval").unwrap();
-        app.wait_until("command starts", RUN_WAIT, |_| calls.exists())
+        app.wait_for("id:rp-request >> nth=0 >> text:/Your review is needed/")
+            .unwrap();
+        app.poll_until("command starts", RUN_WAIT, |_| calls.exists())
+            .unwrap();
+        // Neither the command nor its parallel review has finished.
+        // The run clock must move even with no new transcript entries.
+        // The worker uses a real monotonic clock. Tick the manual
+        // display clock once that second has actually elapsed.
+        let start = std::time::Instant::now();
+        let second = std::time::Duration::from_secs(1);
+        app.poll_until("one second of work", RUN_WAIT, |_| {
+            start.elapsed() >= second
+        })
+        .unwrap();
+        app.fast_forward(second).unwrap();
+        app.wait_for("id:run-footer-summary >> text:/^Elapsed .*[1-9]/")
             .unwrap();
         app.press_key_now("mod+.").unwrap();
         app.wait_for("Pausing").unwrap();
@@ -258,6 +274,11 @@ states:
     app.press("id:wfo-recent-run-1").unwrap();
     app.wait_for("id:wf-header-pause").unwrap();
     assert_eq!(remaining(), saved_time);
+    let saved = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    assert!(
+        app.screen()
+            .shows(&format!("Elapsed {}", saved.view.total_elapsed))
+    );
     app.press_key("mod+.").unwrap();
     app.wait_for("Needs approval").unwrap();
     app.press_key("mod+i").unwrap();
@@ -342,8 +363,13 @@ states:
         app.press_key("mod+i").unwrap();
         app.wait_for("id:inbox-artifact-0-preview").unwrap();
         app.press("id:inbox-request-changes").unwrap();
+        // Both reviews use the same label. Wait for the second
+        // draft before looking for its review.
+        app.wait_for("id:rp-activity >> text:2 tool calls").unwrap();
+        app.wait_for("id:rp-request >> nth=0 >> text:/Your review is needed/")
+            .unwrap();
+        app.press("id:rp-request >> nth=0").unwrap();
         app.wait_for("role:button[Preview plan · v2]").unwrap();
-        app.press_key("o").unwrap();
         app.wait_for("id:wf-artifact-0-compare").unwrap();
         app.press_key("mod+.").unwrap();
         run = wait_for_run_saved(&mut app, 1, State::Paused);
@@ -423,11 +449,13 @@ states:
     app.press("id:sidebar-workflows-1").unwrap();
     app.press("id:wfo-row-release").unwrap();
     app.press("id:wfo-recent-run-1").unwrap();
-    app.press("id:wf-step-card-2").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-route-stop-1").unwrap();
+    app.press("id:rp-try-0").unwrap();
     app.wait_for("Changes requested · Required · plan").unwrap();
     app.press("id:wf-artifact-0-preview").unwrap();
     app.wait_for("text:/Private plan 1/").unwrap();
-    app.press("id:wf-step-card-4").unwrap();
+    app.press("id:rp-try-1").unwrap();
     app.wait_for("Approved · Required · plan").unwrap();
     app.press("id:wf-artifact-0-preview").unwrap();
     app.wait_for("text:/Private plan 2/").unwrap();
@@ -626,8 +654,12 @@ states:
     .unwrap();
     app.press_key("mod+.").unwrap();
     assert_eq!(wait_for_run_saved(&mut app, 1, State::Succeeded), run);
-    app.press("id:wf-step-card-2").unwrap();
-    app.wait_for("Required artifact input is missing").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-route-stop-1").unwrap();
+    app.wait_for("File missing").unwrap();
+    app.press_key("mod+4").unwrap();
+    app.wait_for("id:rp-log-entry >> text:/Required artifact input is missing/")
+        .unwrap();
     app.press_key("mod+i").unwrap();
     assert!(!app.screen().matches("id:inbox-approve-review").unwrap());
 }
@@ -649,7 +681,8 @@ fn offline_export_selects_two_runs_and_verifies_after_project_removal() {
     let second = wait_for_run_saved(&mut app, 2, RunExecutionState::Succeeded);
     let destination = TempDir::new().unwrap();
     let folder = destination.path();
-    app.press("id:wf-step-card-1").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-route-stop-0").unwrap();
     app.wait_for("id:wf-artifact-export").unwrap();
     app.press("id:wf-artifact-export").unwrap();
     app.wait_for("Run #1 · report · v1").unwrap();

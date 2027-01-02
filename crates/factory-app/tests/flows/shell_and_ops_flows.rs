@@ -1273,8 +1273,10 @@ fn projects_open_on_their_workspace_and_run_history_from_every_entry_point() {
         app.wait_for("id:runs-row-1").unwrap();
         // The run opens from there.
         app.press("id:runs-row-1").unwrap();
-        app.wait_for("id:wf-run-state-pill").unwrap();
-        assert!(app.screen().shows("Run #1"));
+        app.wait_for("id:rp-state").unwrap();
+        assert!(
+            crate::run_page::activity::name(&app, "id:app-header-subtitle").ends_with(" · Run #1")
+        );
 
         // Settings › General offers the Workspace as the landing view.
         app.press_key("mod+,").unwrap();
@@ -1470,6 +1472,8 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     app.wait_for("role:button[Approve]").unwrap();
     assert!(app.screen().shows("src/auth/retry.ts"));
     app.press("id:inbox-approve-review").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
+    app.press_key("mod+i").unwrap();
     app.wait_for("2 agents waiting · oldest 25 min · 5 still working")
         .unwrap();
 
@@ -1492,7 +1496,7 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     app.wait_for("api-gateway · Run #41").unwrap();
     assert!(
         app.screen()
-            .matches("id:wf-run-state-pill >> text:Succeeded")
+            .matches("id:run-footer-summary >> text:Succeeded")
             .unwrap()
     );
     app.press_key("mod+i").unwrap();

@@ -91,6 +91,8 @@ impl Definition {
                         })
                 })
                 .map_or(who, |e| e.agent.as_str());
+            // Sample overviews use a dash for work done by the app.
+            let who = if who == "—" { "Bruk" } else { who };
             let state = format!("s{i}");
             let id = format!("action{i}");
             let next = if i + 1 == tasks.len() {

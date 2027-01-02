@@ -1314,7 +1314,6 @@ fn start_machine(
                         });
                         initial_view.accounts = access.snapshot();
                         initial_view.work_key = work_key.clone();
-                        let selected_step = initial_view.active_step_index;
                         run_views.give_started_run_its_view(
                             shell,
                             &run_key,
@@ -1323,7 +1322,6 @@ fn start_machine(
                             open_run_view,
                         );
                         if open_run_view {
-                            run_views.workflow_run_selected_step = selected_step;
                             shell.status_message = Some(if resuming {
                                 format!("Resuming run #{run_number} ({wf_name})")
                             } else {

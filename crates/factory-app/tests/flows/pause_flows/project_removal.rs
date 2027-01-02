@@ -255,7 +255,7 @@ states:
     app.press("id:sidebar-project-1").unwrap();
     app.press("id:workspace-run-row-1").unwrap();
     app.press("id:workspace-inspector-open").unwrap();
-    app.wait_for("id:wf-run-state-pill").unwrap();
+    app.wait_for("id:rp-state").unwrap();
     app.press_key("mod+.").unwrap();
     let run = wait_for_run_saved(&mut app, 1, RunExecutionState::Paused);
     app.press("role:button[Register Project]").unwrap();

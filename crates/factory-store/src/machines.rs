@@ -1,7 +1,6 @@
 //! The Machines page: the remote machines agents run on and their cores.
 
 use factory_machines::{MachineRecord, MachinesFleet, NewMachineDraft};
-use factory_workflows::RunDetailTab;
 use nsh_core::prelude::*;
 
 use crate::runs::view::run_views;
@@ -310,10 +309,7 @@ pub fn open_machine_session(project_name: &str, workflow_name: &str, run_number:
                     }
                     let run = run_views.ensure_workflow_run_mut(&project, &workflow);
                     run.run_number = run_number;
-                    let step_index = run.active_step_index;
                     run_views.active_workflow_run_key = (project, workflow);
-                    run_views.workflow_run_selected_step = step_index;
-                    run_views.workflow_run_tab = RunDetailTab::Output;
                     shell.active_view = ActiveView::WorkflowRun;
                     shell.status_message = None;
                 })

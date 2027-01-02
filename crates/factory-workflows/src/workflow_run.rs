@@ -10,8 +10,8 @@ use thiserror::Error;
 use crate::node_path::NodePath;
 use crate::run_status::{RunStatusEvent, RunStatusRefused};
 
-/// Active sub-tab inside the workflow run detail pane: Bruk's own, or one a module adds
-/// (`run.tab`).
+/// Explicit destinations from older clients. Never restore these as the
+/// operator's main view on launch.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunDetailTab {
@@ -20,18 +20,6 @@ pub enum RunDetailTab {
     Diff,
     /// A module's tab, by the reference of the view it shows (`<module id>/<view id>`).
     Module(String),
-}
-
-impl RunDetailTab {
-    /// The tab's name: Bruk's own tabs by name, a module's by its view's reference (the tab bar
-    /// titles it with the view's title).
-    pub fn label(&self) -> &str {
-        match self {
-            Self::Output => "Output",
-            Self::Diff => "Diff",
-            Self::Module(reference) => reference,
-        }
-    }
 }
 
 /// Overall execution state of a detailed workflow run. It changes only through
@@ -121,7 +109,7 @@ impl RunExecutionState {
     }
 }
 
-/// Lifecycle state of an individual step card in the run pipeline strip.
+/// Lifecycle state of one step in the run projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStepStatus {
@@ -474,8 +462,7 @@ impl RunStepDetail {
 
 pub use factory_types::{DiffFileChange, DiffLine, DiffLineKind};
 
-/// What a writing lane of a parallel block changed in its copy of the run's files (BRUK-176), from
-/// where its block started, as the Diff tab shows it beside the run's own changes.
+/// Changes in a writing lane's copy of the files since the parallel block began (BRUK-176).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaneDiff {
@@ -1289,10 +1276,10 @@ impl WorkflowRunViewData {
         }
     }
 
-    /// Pill text shown beside `Run #42`: the run's status, or what its chart waits for while it has
+    /// State shown in the footer: the run's status, or what its chart waits for while it has
     /// no runnable work. It never says how far the run got: a run at its last step can still have
     /// work to do (BRUK-918).
-    pub fn status_pill_label(&self) -> String {
+    pub fn status_text(&self) -> String {
         match (self.execution_state, &self.machine_wait) {
             (RunExecutionState::Running, Some(waiting)) => waiting.clone(),
             (RunExecutionState::Interrupted, _) => "Interrupted · awaiting recovery".to_owned(),
@@ -1302,20 +1289,52 @@ impl WorkflowRunViewData {
 
     /// Footer status summary shown on the bottom-left bar.
     pub fn footer_summary(&self) -> String {
-        let suffix = self
-            .machine_wait
-            .as_deref()
-            .or(self.attempt_summary.as_deref())
-            .map(|s| format!(" · {s}"))
-            .unwrap_or_default();
+        let mut location = String::new();
+        if !self.worktree_name.is_empty() {
+            location.push_str(" in worktree ");
+            location.push_str(&self.worktree_name);
+        }
+        if !self.branch_name.is_empty() {
+            location.push_str(" on ");
+            location.push_str(&self.branch_name);
+        }
         match self.execution_state {
             RunExecutionState::Interrupted => {
                 "Review the last saved work before continuing".to_owned()
             }
-            RunExecutionState::Running => format!(
-                "{} running in worktree {} on {}{}",
-                self.active_provider_name, self.worktree_name, self.branch_name, suffix
-            ),
+            RunExecutionState::Running => {
+                // The last step to start may now be waiting for a
+                // decision while another lane continues working.
+                let mut running = self
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, step)| step.status == RunStepStatus::Running);
+                let (provider, current) = match (running.next(), running.next()) {
+                    (Some((i, step)), None) => (
+                        step.agent.provider.trim(),
+                        (i == self.active_step_index).then_some(step),
+                    ),
+                    // Between attempts the last try is still relevant,
+                    // though no provider is currently working.
+                    (None, _) => ("", self.steps.get(self.active_step_index)),
+                    _ => ("", None),
+                };
+                let attempt = current
+                    .filter(|step| step.loop_badge.is_some())
+                    .and(self.attempt_summary.as_deref());
+                let suffix = self
+                    .machine_wait
+                    .as_deref()
+                    .or(attempt)
+                    .map(|label| format!(" · {label}"))
+                    .unwrap_or_default();
+                if matches!(provider, "" | "—") {
+                    format!("Run #{} running{location}{suffix}", self.run_number)
+                } else {
+                    format!("{provider} running{location}{suffix}")
+                }
+            }
             RunExecutionState::Pausing => {
                 let active = self
                     .steps
@@ -1340,22 +1359,10 @@ impl WorkflowRunViewData {
             RunExecutionState::Paused => {
                 "Progress saved. You can quit Bruk and resume this run later.".into()
             }
-            RunExecutionState::NeedsApproval => format!(
-                "Waiting for your approval in worktree {} on {}",
-                self.worktree_name, self.branch_name
-            ),
-            RunExecutionState::Succeeded => format!(
-                "Run #{} completed in worktree {} on {}",
-                self.run_number, self.worktree_name, self.branch_name
-            ),
-            RunExecutionState::Failed => format!(
-                "Run #{} failed in worktree {} on {}",
-                self.run_number, self.worktree_name, self.branch_name
-            ),
-            RunExecutionState::Stopped => format!(
-                "Run #{} stopped in worktree {} on {}",
-                self.run_number, self.worktree_name, self.branch_name
-            ),
+            RunExecutionState::NeedsApproval => format!("Waiting for your approval{location}"),
+            RunExecutionState::Succeeded => format!("Run #{} completed{location}", self.run_number),
+            RunExecutionState::Failed => format!("Run #{} failed{location}", self.run_number),
+            RunExecutionState::Stopped => format!("Run #{} stopped{location}", self.run_number),
             RunExecutionState::Frozen
             | RunExecutionState::NeedsSignIn
             | RunExecutionState::TimedOut
@@ -1374,10 +1381,7 @@ impl WorkflowRunViewData {
                 if self.branch_name.is_empty() {
                     format!("Run #{} {state} before it started", self.run_number)
                 } else {
-                    format!(
-                        "Run #{} {state} in worktree {} on {}",
-                        self.run_number, self.worktree_name, self.branch_name
-                    )
+                    format!("Run #{} {state}{location}", self.run_number)
                 }
             }
         }
@@ -1572,12 +1576,12 @@ mod tests {
         run.settle_status();
         assert_eq!(run.execution_state, RunExecutionState::Running);
         assert_eq!(run.status_label(), "Running · 2 steps");
-        assert_eq!(run.status_pill_label(), "Running · 2 steps");
+        assert_eq!(run.status_text(), "Running · 2 steps");
 
         run.steps[0].status = RunStepStatus::Done;
         run.settle_status();
         assert_eq!(run.status_label(), "Running");
-        assert_eq!(run.status_pill_label(), "Running");
+        assert_eq!(run.status_text(), "Running");
         run.steps[1].status = RunStepStatus::Done;
         run.settle_status();
         assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
@@ -1587,7 +1591,7 @@ mod tests {
         assert_eq!(run.execution_state, RunExecutionState::NeedsApproval);
         run.steps[2].status = RunStepStatus::Done;
         run.settle_status();
-        assert_eq!(run.status_pill_label(), "Waiting for answers");
+        assert_eq!(run.status_text(), "Waiting for answers");
     }
 
     /// A run at its last step can have work left, so its pill says only that it runs, or what it
@@ -1599,14 +1603,14 @@ mod tests {
         run.steps = vec![RunStepDetail::default(); 38];
         run.active_step_index = 37;
         run.steps[37].status = RunStepStatus::Running;
-        assert_eq!(run.status_pill_label(), "Running");
+        assert_eq!(run.status_text(), "Running");
 
         run.machine_wait = Some("Waiting 30 s".to_owned());
-        assert_eq!(run.status_pill_label(), "Waiting 30 s");
+        assert_eq!(run.status_text(), "Waiting 30 s");
         run.execution_state = RunExecutionState::Failed;
-        assert_eq!(run.status_pill_label(), "Failed");
+        assert_eq!(run.status_text(), "Failed");
         run.execution_state = RunExecutionState::Interrupted;
-        assert_eq!(run.status_pill_label(), "Interrupted · awaiting recovery");
+        assert_eq!(run.status_text(), "Interrupted · awaiting recovery");
     }
 
     /// A step's subagent runs, with their own entries, are saved with its transcript and read back
@@ -1678,7 +1682,7 @@ mod tests {
         let mut run = WorkflowRunViewData::sample_release_prep();
         run.execution_state = RunExecutionState::Frozen;
         run.active_step_index = 2;
-        assert_eq!(run.status_pill_label(), "Frozen");
+        assert_eq!(run.status_text(), "Frozen");
         assert!(run.execution_state.is_held());
         assert!(!run.execution_state.is_terminal());
         assert_eq!(
@@ -1696,7 +1700,7 @@ mod tests {
 
         run.execution_state = RunExecutionState::NeedsSignIn;
         run.branch_name.clear();
-        assert_eq!(run.status_pill_label(), "Needs sign-in");
+        assert_eq!(run.status_text(), "Needs sign-in");
         assert_eq!(
             run.footer_summary(),
             "Run #42 needs sign-in before it started"
@@ -1707,7 +1711,7 @@ mod tests {
         run.execution_state = RunExecutionState::TimedOut;
         run.branch_name = "agent/fix".to_owned();
         assert!(run.execution_state.is_held());
-        assert_eq!(run.status_pill_label(), "Timed out");
+        assert_eq!(run.status_text(), "Timed out");
         assert_eq!(
             run.footer_summary(),
             format!(
@@ -1725,13 +1729,13 @@ mod tests {
         // Frozen at a read-only step that moved its checkout (BRUK-131).
         run.execution_state = RunExecutionState::Frozen;
         run.steps[run.active_step_index].status = RunStepStatus::Failed;
-        assert_eq!(run.status_pill_label(), "Frozen");
+        assert_eq!(run.status_text(), "Frozen");
 
         // Held before its next agent step for a change to the agents' settings (BRUK-154).
         run.execution_state = RunExecutionState::SettingsChanged;
         run.steps[run.active_step_index].status = RunStepStatus::Queued;
         assert!(run.execution_state.is_held());
-        assert_eq!(run.status_pill_label(), "Agent settings changed");
+        assert_eq!(run.status_text(), "Agent settings changed");
         assert_eq!(
             run.footer_summary(),
             format!(
@@ -1747,7 +1751,7 @@ mod tests {
         // Held at a parallel block's join for a merge conflict (BRUK-176).
         run.execution_state = RunExecutionState::MergeConflict;
         assert!(run.execution_state.is_held());
-        assert_eq!(run.status_pill_label(), "Merge conflict");
+        assert_eq!(run.status_text(), "Merge conflict");
         assert_eq!(
             run.footer_summary(),
             format!(
@@ -1791,7 +1795,7 @@ mod tests {
         assert_eq!(run.project_name, "api-gateway");
         assert_eq!(run.workflow_name, "Release prep");
         assert_eq!(run.run_number, 42);
-        assert_eq!(run.status_pill_label(), "Running");
+        assert_eq!(run.status_text(), "Running");
         assert_eq!(run.steps.len(), 5);
         assert_eq!(run.diffs.len(), 3);
         assert_eq!(run.steps[0].title, "Gather changes");
@@ -1819,6 +1823,48 @@ mod tests {
             run.footer_summary(),
             "Codex running in worktree run-42 on release/2.8 · attempt 2 of 5"
         );
+    }
+
+    #[test]
+    fn footer_names_only_the_worker_still_running_in_a_parallel_block() {
+        let mut run = WorkflowRunViewData::sample_release_prep();
+        // The last start was a review. A different job is still working.
+        run.active_step_index = 3;
+        run.active_provider_name = "Operator".into();
+        run.steps[3].status = RunStepStatus::NeedsApproval;
+        assert_eq!(
+            run.footer_summary(),
+            "Codex running in worktree run-42 on release/2.8"
+        );
+
+        // No single provider or loop counter describes both workers.
+        run.steps[1].status = RunStepStatus::Running;
+        assert_eq!(
+            run.footer_summary(),
+            "Run #42 running in worktree run-42 on release/2.8"
+        );
+
+        // Do not carry the previous job's attempt forward.
+        run.steps[2].status = RunStepStatus::Done;
+        run.active_step_index = 1;
+        run.steps[1].agent.provider = "Shell".into();
+        assert_eq!(
+            run.footer_summary(),
+            "Shell running in worktree run-42 on release/2.8"
+        );
+    }
+
+    #[test]
+    fn footer_leaves_missing_provider_checkout_and_branch_out() {
+        let mut run = WorkflowRunViewData::starting("Books", "Review", 7);
+        assert_eq!(run.footer_summary(), "Run #7 running");
+        run.active_provider_name = "—".into();
+        run.branch_name = "main".into();
+        assert_eq!(run.footer_summary(), "Run #7 running on main");
+        run.branch_name.clear();
+        run.worktree_name = "fix".into();
+        run.execution_state = RunExecutionState::Succeeded;
+        assert_eq!(run.footer_summary(), "Run #7 completed in worktree fix");
     }
 
     #[test]
@@ -1991,7 +2037,7 @@ mod tests {
 
         assert!(run.toggle_pause());
         assert_eq!(run.execution_state, RunExecutionState::Pausing);
-        assert_eq!(run.status_pill_label(), "Pausing");
+        assert_eq!(run.status_text(), "Pausing");
         assert!(!run.toggle_pause());
         run.settle_status();
         assert_eq!(run.execution_state, RunExecutionState::Pausing);
@@ -2009,7 +2055,7 @@ mod tests {
 
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
-        assert_eq!(run.status_pill_label(), "Stopped");
+        assert_eq!(run.status_text(), "Stopped");
         assert_eq!(
             run.steer_step(2, "more work"),
             Err(WorkflowRunError::RunAlreadyTerminal)
@@ -2063,7 +2109,7 @@ mod tests {
         let mut run = WorkflowRunViewData::sample_release_prep();
         assert!(run.approve_review_gate());
         assert_eq!(run.execution_state, RunExecutionState::Succeeded);
-        assert_eq!(run.status_pill_label(), "Succeeded");
+        assert_eq!(run.status_text(), "Succeeded");
         assert!(
             run.steps
                 .iter()

@@ -109,7 +109,9 @@ messages. Text found only deeper in a full result won't match. Use
 Scroll continuously inside a result to read the middle or end. **Copy**
 copies the whole available redacted result, including text offscreen.
 **Copy command** copies the command separately. For a shell command,
-check the exit code. The `stderr` stream can contain progress as well as errors.
+check the exit code. When standard output and standard error appear together,
+Bruk shows them in the order it received them. A command can write progress
+to standard error as well as errors.
 
 ### When output is missing
 
@@ -193,19 +195,28 @@ inspector and change share one draft and accept one answer for this request.
 
 A failed submission leaves the draft in place. **Saved for resume** means
 Bruk has recorded your answer for a held run. It checks again when you
-resume. A later request at the same step needs its own decision.
+resume. A later request at the same step needs its own decision. If you
+answer from the Inbox, Bruk opens the run at the request you answered.
+Return to the Inbox with ⌘I to see the remaining requests.
 
 ### If approval is blocked
 
-The checkout can change during review. Bruk checks the original version
-and required local files for approval and every custom choice, even a
-custom rejection. If a file check fails, restore the required version and
-choose **Refresh**. You can still send a standard request for changes.
+Bruk checks the original checkout before accepting approval. It also
+checks required local files for approval and every custom choice, even
+a custom rejection. If a file check fails, restore the required version
+and choose **Refresh**. You can still send a standard request for changes.
+
+Custom choices also require the original checkout, with one exception.
+After **Polish manually** in [Local feature development](local-feature.md),
+leave your edits unstaged. **Resume and recheck** starts a fresh inspection,
+tests and review. It grants no approval for the edited version.
 
 If the checkout has changed, preserve your edits before restoring the
 reviewed version. If Bruk can't verify the original, start a new run for
 a fresh review. For a closed request, check the Inbox for the current one.
-Reading a newer diff never moves your approval to it.
+Reading a newer diff never moves your approval to it. A review saved by
+an older Bruk can lack the original snapshot. In that case, resuming
+preserves the request but cannot make approval available.
 
 ## Step details and files
 

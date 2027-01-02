@@ -371,7 +371,7 @@ pub(crate) struct LaneChanges {
     pub(crate) summary: String,
     /// Its whole diff, as `lanes.<lane>.diff` gives it.
     pub(crate) diff: String,
-    /// Its diff as the Diff tab shows it.
+    /// The lane's file change previews.
     pub(crate) files: Vec<DiffFileChange>,
 }
 

@@ -73,7 +73,7 @@ fn reason(next: &Next) -> String {
         });
     }
     words.extend(next.after_join.clone());
-    if !next.required {
+    if next.conditional() {
         words.push(if next.conditions.is_empty() {
             "Possible step".into()
         } else {

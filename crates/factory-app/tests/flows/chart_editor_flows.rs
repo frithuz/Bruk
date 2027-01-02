@@ -575,11 +575,10 @@ states:
     app.press("id:wfe-run-start").unwrap();
 
     for visit in 1..=2 {
-        app.wait_for("id:wf-run-state-Review/code/ask-badge >> text:/Needs approval/")
+        app.wait_for("id:rp-request >> nth=1 >> text:/Your review is needed/")
             .unwrap();
-        app.wait_for("id:wf-run-state-Review/design/ask-badge >> text:/Needs approval/")
-            .unwrap();
-        app.press("id:wf-run-state-Review/design/ask").unwrap();
+        app.press("id:rp-request >> nth=1").unwrap();
+        app.wait_for("Check the latest mockup").unwrap();
         app.wait_for("id:wf-gate-choice-checked").unwrap();
         assert!(!app.screen().matches("id:wf-gate-choice-tested").unwrap());
         app.press("id:wf-gate-choice-checked").unwrap();
@@ -595,7 +594,10 @@ states:
             app.press("id:sidebar-run-history-1").unwrap();
             app.wait_for("id:runs-row-1").unwrap();
             app.press("id:runs-row-1").unwrap();
-            app.wait_for("Build/build · Visit 2").unwrap();
+            app.press_key("mod+2").unwrap();
+            app.press("id:rp-route-stop-0").unwrap();
+            app.wait_for("id:rp-try-1").unwrap();
+            app.press_key("mod+1").unwrap();
         }
     }
     crate::common::wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
@@ -635,38 +637,35 @@ states:
     app.press("id:sidebar-run-history-1").unwrap();
     app.wait_for("id:runs-row-1").unwrap();
     app.press("id:runs-row-1").unwrap();
-    app.wait_for("id:wf-run-state-Review/design/ask >> text:Design review")
+    app.press_key("mod+2").unwrap();
+    let design = "id:rp-route-stop-2";
+    let build = "id:rp-route-stop-0";
+    app.wait_for(&format!("{design} >> text:/Design review/"))
         .unwrap();
     assert!(!app.screen().shows("New review title"));
-    assert!(!app.screen().shows("Build/build · Visit 3"));
-    app.press("id:wf-run-state-Review/design/ask").unwrap();
-    app.wait_for("id:wf-run-selected >> id:wf-run-state-Review/design/ask")
-        .unwrap();
+    app.tab_to(design);
+    app.press_key("space").unwrap();
+    assert!(app.screen().selected(design).unwrap());
     app.wait_until_idle().unwrap();
-    Layout::of(app.screen()).assert_inside(
-        "id:wf-run-state-Review/design/ask",
-        "id:wf-run-diagram-scroll",
-    );
-    app.press("id:wf-run-state-Review").unwrap();
-    app.wait_for("id:wf-run-selected >> id:wf-run-state-Review")
-        .unwrap();
-    app.press_key("up").unwrap();
-    app.wait_for("id:wf-run-selected >> id:wf-run-state-Build")
-        .unwrap();
+    Layout::of(app.screen()).assert_inside(design, "id:rp-route-scroll");
+    app.tab_to(build);
+    app.press_key("space").unwrap();
+    assert!(app.screen().selected(build).unwrap());
     app.wait_until_idle().unwrap();
-    Layout::of(app.screen()).assert_inside("id:wf-run-state-Build", "id:wf-run-diagram-scroll");
-    app.wait_for(&format!("Step {}", builds[1].number)).unwrap();
-    for (index, build) in builds.iter().enumerate() {
-        app.press(&format!("id:wf-step-card-{}", build.number))
+    Layout::of(app.screen()).assert_inside(build, "id:rp-route-scroll");
+    assert!(!app.screen().matches("text:/Try 3/").unwrap());
+    app.wait_for("text:/Skip 1 · Skipped/").unwrap();
+    for index in 0..2 {
+        app.press(&format!("id:rp-try-{index}")).unwrap();
+        app.wait_for(&format!("text:/Selected · Try {}/", index + 1))
             .unwrap();
-        let tool = build
-            .transcript
-            .iter()
-            .position(|event| matches!(event, factory_core::StepTranscriptEntry::ToolCall { .. }))
+    }
+    app.press("id:rp-all-calls").unwrap();
+    for index in 0..2 {
+        app.press(&format!("id:rp-log-entry >> nth={index}"))
             .unwrap();
-        app.press(&format!("id:wf-tool-card-{}-{tool}", build.number - 1))
+        app.wait_for(&format!("id:rp-output >> text:/revision-{}/", index + 1))
             .unwrap();
-        app.wait_for(&format!("revision-{}", index + 1)).unwrap();
     }
 }
 

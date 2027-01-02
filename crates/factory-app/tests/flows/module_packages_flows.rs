@@ -776,7 +776,8 @@ fn external_views_follow_project_and_step_selection_and_refresh_only_the_request
         .unwrap();
     assert!(!app.screen().matches(&share).unwrap());
 
-    app.press("id:wf-step-card-4").unwrap();
+    app.press("id:rp-module-step").unwrap();
+    app.press("role:option[4. Review gate]").unwrap();
     app.wait_for("Notes for Review gate").unwrap();
     assert!(app.shows("Pins at last refresh: 1"));
     assert!(!app.screen().matches(TASK).unwrap());
@@ -816,12 +817,13 @@ fn failed_and_invalid_external_renders_can_be_retried_in_their_card() {
         .unwrap();
     assert!(app.shows("Pin Fix until tests pass"));
     assert!(app.shows("api-gateway pins: 0"));
-    assert!(app.shows("Run usage"));
+    app.press("id:rp-technical").unwrap();
+    app.wait_for("Run usage").unwrap();
     app.press(&retry).unwrap();
     app.wait_for("Imported notes").unwrap();
     assert!(!app.screen().matches(&error).unwrap());
-    app.press("id:wf-tab-diff").unwrap();
-    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
+    app.press_key("mod+5").unwrap();
+    app.wait_for("id:rp-toggle-files").unwrap();
 }
 
 fn notes_definitions(source: &Path, version: &str, period: &str) {

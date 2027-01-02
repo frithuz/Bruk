@@ -11,7 +11,9 @@ use nsh_core::{element::desktop::MenuItem, prelude::*};
 use std::sync::Arc;
 
 mod activity;
+mod banners;
 mod change;
+mod controls;
 mod header;
 mod inspector;
 mod latest;
@@ -19,6 +21,7 @@ mod review;
 mod route;
 mod speech;
 mod story;
+mod technical;
 mod timeline;
 mod work;
 
@@ -82,7 +85,7 @@ pub fn run_page_view() -> impl IntoElement {
             move || {
                 scroll().flex_1().child(dynamic(move || {
                     page.run
-                        .with(|r| crate::workflow_run::workflow_run_empty_state(&r.workflow_name))
+                        .with(|r| banners::workflow_run_empty_state(&r.workflow_name))
                 }))
             },
         ))
@@ -135,7 +138,7 @@ fn panes(page: Page) -> impl IntoElement {
                     "Step inspector divider",
                     content(page),
                     when(visible, move || inspector::panel(page, &id)),
-                    294.,
+                    split::session_width(294.),
                     376.,
                     242.,
                     visible,
@@ -170,6 +173,7 @@ fn content(page: Page) -> impl IntoElement {
     // Two visits to the same destination can carry different history.
     let visit = computed(move || (page.screen.get(), nav::revision(), nav::linked()));
     view()
+        .test_id("rp-content")
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
@@ -232,8 +236,7 @@ fn back_button() -> nsh_base::ButtonElement {
         )
 }
 
-/// The application and palette can use these same actions when the
-/// complete page replaces the original run layout.
+/// Use the same commands for the application menu and the palette.
 pub fn view_menu_items(enabled: bool) -> Vec<MenuItem> {
     nav::COMMANDS
         .iter()
@@ -248,8 +251,8 @@ pub fn view_menu_items(enabled: bool) -> Vec<MenuItem> {
 }
 
 pub fn find_menu_item(active: bool) -> MenuItem {
-    MenuItem::new("Find in Activity…")
-        .shortcut("mod+f")
+    MenuItem::new(nav::FIND.label)
+        .shortcut(nav::FIND.shortcut)
         .disabled(!active)
-        .on_select(nav::find)
+        .on_select(nav::FIND.perform)
 }

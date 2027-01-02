@@ -651,7 +651,9 @@ mod tests {
         assert!(!context.current(&host, MODULE));
         assert!(slot.actionable(&ViewContext::read(&host, MODULE)).is_none());
         let second = ViewContext::read(&host, MODULE);
-        run_views().update(|views| views.workflow_run_selected_step = 1);
+        crate::run_page::select(Some(crate::run_page::Selection::Visit(
+            factory_workflows::run_description::VisitId::Row(1),
+        )));
         assert!(!second.current(&host, MODULE));
         let first_try = ViewContext::read(&host, MODULE);
         crate::run_page::select(Some(crate::run_page::Selection::Visit(

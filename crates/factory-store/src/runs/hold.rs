@@ -707,8 +707,7 @@ pub struct HeldRunBanner {
     pub retries_step: bool,
     /// Retry Checkout starts this run again from a fresh fetch.
     pub retries_checkout: bool,
-    /// For a run that offers Keep and Undo (BRUK-154): how each file of that change changed, as
-    /// the Diff tab shows a file.
+    /// File previews while the run waits for a settings decision (BRUK-154).
     pub settings_diffs: Vec<DiffFileChange>,
     /// Keep and Undo are offered in place of Resume: the step the run is held before would load a
     /// change to the agents' settings, and nothing else holds it.
@@ -1192,27 +1191,35 @@ pub(crate) fn keep_held_gate_answer(
     } else if gate_id.contains(":gate:") {
         return Err(Failure::Storage);
     }
-    held_runs().update(|held| {
-        if let Some(run) = held.runs.get_mut(&run_id) {
-            if let Some(resume) = &record.resume {
-                run.saved
-                    .view
-                    .facts
-                    .queued_reviews
-                    .clone_from(&resume.gate_answers);
-                run_views().update(|v| {
+    // A view subscriber can read both stores. Publish only after the
+    // held record and its displayed copy agree about the saved answer.
+    batch(|| {
+        let mut update = None;
+        held_runs().update(|held| {
+            if let Some(run) = held.runs.get_mut(&run_id) {
+                if let Some(resume) = &record.resume {
+                    run.saved
+                        .view
+                        .facts
+                        .queued_reviews
+                        .clone_from(&resume.gate_answers);
                     let key = (
                         run.saved.project_name.clone(),
                         run.saved.workflow_name.clone(),
                     );
-                    if v.workflow_run_slots.get(&key) == Some(&run_id)
-                        && let Some(view) = v.workflow_runs_detail.get_mut(&key)
-                    {
-                        view.facts.queued_reviews.clone_from(&resume.gate_answers);
-                    }
-                });
+                    update = Some((key, resume.gate_answers.clone()));
+                }
+                run.record = record;
             }
-            run.record = record;
+        });
+        if let Some((key, answers)) = update {
+            run_views().update(|v| {
+                if v.workflow_run_slots.get(&key) == Some(&run_id)
+                    && let Some(view) = v.workflow_runs_detail.get_mut(&key)
+                {
+                    view.facts.queued_reviews = answers;
+                }
+            });
         }
     });
     crate::dashboard::refresh_dashboard();
@@ -1386,8 +1393,6 @@ pub fn open_held_run(run_id: &str) {
                     }
                     views.show_run(&key, &run.saved.id, view);
                     views.active_workflow_run_key = key.clone();
-                    views.workflow_run_selected_step = run.record.before_step.index;
-                    views.workflow_run_tab = factory_workflows::RunDetailTab::Output;
                     core.selected_project = Some(run.saved.project_id);
                     shell.expanded_projects.insert(run.saved.project_id);
                     shell.active_view = ActiveView::WorkflowRun;

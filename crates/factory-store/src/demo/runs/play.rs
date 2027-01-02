@@ -399,11 +399,7 @@ impl Writer<'_> {
                 self.example_entry(entry);
             }
         }
-        // Static labels of the old release example. These remain for
-        // the original step inspector until the run-page switch.
-        let step = &mut self.view.steps[2];
-        step.loop_badge = row.loop_badge.take();
-        step.progress = row.progress.clone();
+        self.view.steps[2].progress = row.progress.clone();
         self.view.attempt_summary = Some("attempt 2 of 5".into());
     }
 

@@ -359,9 +359,6 @@ pub fn switch(main: Main) {
 
 pub fn open(screen: Screen) {
     let Some(run) = active_run_id() else { return };
-    if let Screen::Module(name) = &screen {
-        crate::set_workflow_run_tab(factory_workflows::RunDetailTab::Module(name.clone()));
-    }
     nav().update(|n| n.show(n.origin(&run), Destination { run, screen }));
 }
 
@@ -450,11 +447,6 @@ pub fn back() {
             }
             Some(Origin::Run(dest, selected, previous)) => {
                 if reveal(&dest.run) {
-                    if let Screen::Module(name) = &dest.screen {
-                        crate::set_workflow_run_tab(factory_workflows::RunDetailTab::Module(
-                            name.clone(),
-                        ));
-                    }
                     let (filters, reading) = *previous;
                     let restore = match &reading.focus {
                         Some(Focus::OtherRun(id))
@@ -548,6 +540,18 @@ pub(crate) fn forget(id: &str) {
     });
 }
 
+/// Only a live worker can advance the footer clock. A saved view
+/// keeps the duration from its last checkpoint or terminal event.
+pub fn live_elapsed(id: &str) -> Option<String> {
+    let db = crate::state::core().with_untracked(|s| s.db.clone());
+    let registry = runner_registry().lock().ok()?;
+    let record = &registry.active_runs.get(id)?.record;
+    if !record.started_in(db.as_ref()) {
+        return None;
+    }
+    Some(factory_types::format_duration_ms(record.elapsed_ms()))
+}
+
 pub fn started_at(id: &str) -> Option<i64> {
     if let Some(at) = runner_registry()
         .lock()
@@ -639,6 +643,13 @@ pub fn start_of(screen: &Screen) -> Focus {
     }
 }
 
+pub const FIND: Command = Command {
+    id: "run-find",
+    label: "Find in Activity…",
+    shortcut: "mod+f",
+    perform: find,
+};
+
 pub const COMMANDS: [Command; 5] = [
     Command {
         id: "run-story",
@@ -683,9 +694,12 @@ pub fn steer(run: &str, visit: &VisitId, text: &str) -> bool {
             .workflow_runs_detail
             .get(&views.active_workflow_run_key)?;
         let row = visit_row(view, visit)?;
-        (view.steps.get(row)?.status == factory_workflows::RunStepStatus::Running).then_some(row)
+        let step = view.steps.get(row)?;
+        (step.status == factory_workflows::RunStepStatus::Running
+            && step.step_kind != "approval_gate")
+            .then_some(row)
     });
-    row.is_some_and(|row| crate::runs::view::steer_to(Some(row), text))
+    row.is_some_and(|row| crate::runs::view::steer_to(row, text))
 }
 
 fn visit_row(view: &factory_workflows::WorkflowRunViewData, id: &VisitId) -> Option<usize> {
@@ -699,6 +713,17 @@ fn visit_row(view: &factory_workflows::WorkflowRunViewData, id: &VisitId) -> Opt
         (VisitId::Attempt(id), Some(t)) if *id == t.id => Some(row),
         _ => None,
     }
+}
+
+/// The same row that modules receive in the workspace snapshot.
+pub fn selected_module_row() -> Option<usize> {
+    run_views().with(|views| {
+        views.module_index(
+            views
+                .workflow_runs_detail
+                .get(&views.active_workflow_run_key)?,
+        )
+    })
 }
 
 pub(crate) fn module_row(

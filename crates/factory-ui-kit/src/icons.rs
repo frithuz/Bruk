@@ -358,7 +358,7 @@ pub fn loop_arrows(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     .text_color(color)
 }
 
-/// Shield icon for Needs approval step cards.
+/// Shield icon for approval requests.
 pub fn shield_approval(color: impl IntoReactive<AdaptiveColor>) -> Icon {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 13 4.2v3.6c0 3.1-2.1 5.1-5 6-2.9-.9-5-2.9-5-6V4.2L8 2.2Z"/></svg>"#,

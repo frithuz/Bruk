@@ -799,6 +799,7 @@ states:
             WorkKind::Issue => "Issue",
             WorkKind::PullRequest => "Pull request",
         };
+        reveal_technical_details(&mut app);
         for detail in [kind, "#12", branch] {
             app.wait_for(&format!("id:wf-run-details >> text:{detail}"))
                 .unwrap();
@@ -834,6 +835,7 @@ states:
     )
     .unwrap();
     app.press("id:runs-row-2").unwrap();
+    reveal_technical_details(&mut app);
     app.wait_for("id:wf-run-details >> text:Completed 'review' (1 step)")
         .unwrap();
     assert!(
@@ -1111,34 +1113,32 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     assert!(app.screen().shows("Cost $0.84"));
     assert!(app.screen().shows("4 modules active"));
 
-    // Verify run header and all 5 step pipeline cards.
-    assert!(app.screen().shows("Run #42"));
+    // Story, Route map and the inspector use the same five steps.
     assert!(
         app.screen()
-            .matches("id:wf-run-state-pill >> text:Running")
+            .matches("id:run-footer-summary >> text:Running")
             .unwrap()
     );
-    assert!(app.screen().shows("1. Gather changes"));
-    assert!(app.screen().shows("2. Draft changelog"));
-    assert!(app.screen().shows("3. Fix until tests pass"));
-    assert!(app.screen().shows("Loop · attempt 2 of 5"));
-    assert!(app.screen().shows("4. Review gate"));
-    assert!(app.screen().shows("5. Open pull request"));
-
-    // Verify Step 3 Output transcript and tool call cards.
-    assert!(
-        app.screen()
-            .shows("Attempt 1 · 2 tests failed · output passed to attempt 2")
-    );
-    assert!(app.screen().shows("package.json"));
-    assert!(app.screen().shows("npm version 2.8.0 --no-git-tag-version"));
-    assert!(app.screen().shows("Exit 0"));
-    assert!(app.screen().shows("npm test"));
-    assert!(app.screen().shows("0:38"));
-    assert!(app.screen().shows("src/router.test.ts"));
-    assert!(app.screen().shows("src/ratelimit.test.ts"));
-
-    // Verify right-hand Step 3 inspector sections.
+    app.wait_for("id:rp-story-scroll").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-all-parts").unwrap();
+    for (i, title) in [
+        "Gather changes",
+        "Draft changelog",
+        "Fix until tests pass",
+        "Review gate",
+        "Open pull request",
+    ]
+    .iter()
+    .enumerate()
+    {
+        app.wait_for(&format!("id:rp-route-stop-{i} >> text:{title}"))
+            .unwrap();
+    }
+    app.press("id:rp-route-stop-2").unwrap();
+    app.wait_for("id:rp-try-0").unwrap();
+    app.wait_for("id:rp-try-1").unwrap();
+    reveal_technical_details(&mut app);
     assert!(app.screen().shows("implementer · repository"));
     assert!(app.screen().shows("Codex"));
     assert!(app.screen().shows("Pinned in agent"));
@@ -1156,14 +1156,16 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     assert!(!app.screen().shows("Budget Guard"));
     assert!(app.screen().shows("Next: approval gate"));
 
-    // Switch between Output and Diff; with no module adding one, there is no other tab.
-    app.press("id:wf-tab-diff").unwrap();
-    app.wait_for("3 files changed in worktree run-42").unwrap();
+    // Without any module views this run only offers Bruk’s views.
+    app.press_key("mod+5").unwrap();
+    app.wait_for("Worktree · run-42").unwrap();
+    app.wait_for("3 files · 10 lines added · 3 removed")
+        .unwrap();
     assert!(app.screen().shows("CHANGELOG.md"));
     assert!(!app.screen().matches("id:wf-tab-coverage").unwrap());
     assert!(!app.screen().shows("Test Coverage Report"));
 
-    let file = "role:button[Toggle diff for CHANGELOG.md]";
+    let file = "id:diff-trigger-CHANGELOG.md";
     app.tab_to(file);
     for expected in [false, true] {
         app.press_key("space").unwrap();
@@ -1172,41 +1174,52 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
             Some(expected)
         );
     }
-    app.press("id:wf-run-diff-toggle-all").unwrap();
+    app.press("id:rp-toggle-files").unwrap();
     app.wait_for("Expand all").unwrap();
     assert_eq!(
         app.screen().accessibility_state(file).unwrap().expanded,
         Some(false)
     );
-    app.press("id:wf-run-diff-toggle-all").unwrap();
+    app.press("id:rp-toggle-files").unwrap();
     app.wait_for("Collapse all").unwrap();
     assert_eq!(
         app.screen().accessibility_state(file).unwrap().expanded,
         Some(true)
     );
 
-    // Jump back to Output via View › Output (⌘1).
-    app.press_key("mod+1").unwrap();
-    app.wait_for("npm test").unwrap();
-
-    // Select Step 1 and verify inspector updates, then return to Step 3.
-    app.press("id:wf-step-card-1").unwrap();
+    app.press_key("escape").unwrap();
+    app.press("id:rp-route-stop-0").unwrap();
     app.wait_for("release-collector · repository").unwrap();
-    app.press("id:wf-step-card-3").unwrap();
+    app.press("id:rp-route-stop-2").unwrap();
     app.wait_for("implementer · repository").unwrap();
 
-    // Expand Attempt 1 details banner.
-    app.press("id:wf-attempt-banner").unwrap();
+    // Both attempts and their results remain available in Activity.
+    app.press("id:rp-all-calls").unwrap();
+    let row = |i| format!("id:rp-log-entry >> nth={i}");
+    app.wait_for(&row(5)).unwrap();
+    assert!(app.screen().shows("package.json"));
+    assert!(app.screen().shows("npm version 2.8.0 --no-git-tag-version"));
+    assert!(app.screen().shows("npm test"));
+    app.press(&row(3)).unwrap();
+    app.wait_for("Attempt 1 · 2 tests failed · output passed to attempt 2")
+        .unwrap();
     app.wait_for(
         "FAIL src/version.test.ts — expected APP_VERSION to equal \"2.7.3\", received \"2.8.0\" (2 assertions).",
     )
     .unwrap();
-
+    app.press(&row(5)).unwrap();
+    app.wait_for("id:rp-output >> text:/src.router.test.ts/")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:rp-output >> text:/src.ratelimit.test.ts/")
+            .unwrap()
+    );
     // Send a steering instruction from the bottom composer.
     app.type_text("id:wf-run-steer-input", "skip the e2e suite")
         .unwrap();
     app.press("id:wf-run-steer-send").unwrap();
-    app.wait_for("You steered this step").unwrap();
+    app.wait_for("id:rp-log-entry >> text:You said").unwrap();
     assert!(app.screen().shows("skip the e2e suite"));
     // Pressing Send leaves the box focused, ready for the next note.
     app.press_key("a").unwrap();
@@ -1218,7 +1231,8 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
 
     // Open and close Command Palette from the header button.
     app.press("id:wf-header-search").unwrap();
-    app.wait_for("Switch to Diff tab").unwrap();
+    app.type_text("label:Search commands", "changes").unwrap();
+    app.wait_for("Changes").unwrap();
     app.press("role:button[Close Command Palette]").unwrap();
 
     // Toggle inspector visibility with ⌥⌘I.
@@ -1229,7 +1243,7 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
 
     // Stop the active run via the header controls.
     app.press("id:wf-header-stop").unwrap();
-    app.wait_for("id:wf-run-state-pill >> text:Stopped")
+    app.wait_for("id:run-footer-summary >> text:Stopped")
         .unwrap();
 }
 
@@ -1297,6 +1311,7 @@ fn long_input_and_output_names_stay_inside_the_step_inspector() {
     app.press("id:sidebar-run-history-1").unwrap();
     app.wait_for("id:runs-row-1").unwrap();
     app.press("id:runs-row-1").unwrap();
+    reveal_technical_details(&mut app);
     let inside = |selector: &str| format!("id:wf-inspector-panel >> {selector}");
     app.wait_for(&inside(&format!("text:{LONG_OUTPUT}")))
         .unwrap();
@@ -1304,7 +1319,7 @@ fn long_input_and_output_names_stay_inside_the_step_inspector() {
 
     for value in [LONG_NAME, LONG_SOURCE, LONG_OUTPUT] {
         let value = inside(&format!("text:{value}"));
-        layout.assert_inside(&value, "id:wf-inspector-panel");
+        layout.assert_within_sides(&value, "id:wf-inspector-panel");
         layout.assert_wraps(&value);
     }
     // Beside a long name or source, the other takes the next line, whole.
@@ -1438,6 +1453,7 @@ fn a_runs_details_and_audit_evidence_are_in_the_sidebar_and_fit_its_narrowest_wi
     app.press("id:sidebar-run-history-1").unwrap();
     app.wait_for("id:runs-row-11").unwrap();
     app.press("id:runs-row-11").unwrap();
+    reveal_technical_details(&mut app);
     let sidebar = "id:wf-inspector-panel";
     let details = |selector: &str| format!("{sidebar} >> id:wf-run-details >> {selector}");
     let audit = |selector: &str| format!("{sidebar} >> id:audit-panel >> {selector}");
@@ -1449,7 +1465,7 @@ fn a_runs_details_and_audit_evidence_are_in_the_sidebar_and_fit_its_narrowest_wi
     app.press_keys(&["right"; 12]).unwrap();
     app.wait_until_idle().unwrap();
     let layout = Layout::of(app.screen());
-    assert_points(layout.edges(sidebar).width(), 250.0, "the sidebar");
+    assert_points(layout.edges(sidebar).width(), 242.0, "the sidebar");
 
     let branch = details(&text_reading(LONG_BRANCH));
     let run_id = audit("id:audit-run");
@@ -1496,23 +1512,17 @@ fn a_runs_details_and_audit_evidence_are_in_the_sidebar_and_fit_its_narrowest_wi
     ] {
         assert!(
             !app.screen()
-                .matches(&format!("id:wf-run-canvas >> {moved}"))
+                .matches(&format!("id:rp-content >> {moved}"))
                 .unwrap(),
             "{moved} is in the main pane"
         );
     }
-    let (header, content) = (
-        layout.edges("id:wf-run-header"),
-        layout.edges(DIAGRAM_PANEL),
-    );
-    assert_points(
-        content.top - header.bottom,
-        14.0,
-        "the room under the header",
-    );
+    let header = layout.edges("id:rp-heading-scroll");
+    let content = layout.edges("id:rp-story-scroll");
+    assert!(content.top >= header.bottom);
     assert!(
         app.screen()
-            .matches("id:wf-run-header >> id:wf-run-state-pill >> text:Succeeded")
+            .matches("id:run-footer-summary >> text:Succeeded")
             .unwrap()
     );
     let counters: Vec<_> = app
@@ -1626,6 +1636,7 @@ fn a_runs_trace_opens_from_the_sidebar_once_delivered_and_only_for_that_run() {
         app.press("id:sidebar-run-history-1").unwrap();
         app.press(&format!("id:runs-row-{number}")).unwrap();
         app.wait_for(&format!("payments · Run #{number}")).unwrap();
+        reveal_technical_details(app);
     };
     let action = format!("id:wf-run-details >> id:telemetry-open-{VIEWER}");
     open(&mut app, 1);
@@ -1634,10 +1645,10 @@ fn a_runs_trace_opens_from_the_sidebar_once_delivered_and_only_for_that_run() {
     assert!(!app.screen().enabled(&action).unwrap());
     let layout = Layout::of(app.screen());
     layout.assert_within_sides(&action, "id:wf-run-details");
-    layout.assert_inside(&action, "id:wf-inspector-panel");
+    layout.assert_within_sides(&action, "id:wf-inspector-panel");
     assert!(
         !app.screen()
-            .matches(&format!("id:wf-run-canvas >> id:telemetry-open-{VIEWER}"))
+            .matches(&format!("id:rp-content >> id:telemetry-open-{VIEWER}"))
             .unwrap()
     );
 
@@ -1667,9 +1678,9 @@ fn a_runs_trace_opens_from_the_sidebar_once_delivered_and_only_for_that_run() {
     assert!(!app.screen().enabled(&action).unwrap());
 }
 
-// ---- Long text in the run view's diagram, Output tab and Diff tab (BRUK-232) ------------------
+// ---- Long text in the run page, Activity and Changes (BRUK-232) ------------------
 
-/// A shell command longer than a step card's pill and a tool card's header have room for.
+/// A shell command too long to fit on one line in Activity.
 const LONG_COMMAND: &str = "cd ~/Projects/acme/services/billing-api && cargo test -p factory-runner --lib --features integration -- --test-threads=1 --nocapture && cargo clippy --all-targets";
 /// An agent whose id makes its step's pill longer than the card.
 const LONG_AGENT_BADGE: &str = "Claude \u{b7} implementation-reviewer-for-the-whole-workspace";
@@ -1677,7 +1688,7 @@ const LONG_AGENT_BADGE: &str = "Claude \u{b7} implementation-reviewer-for-the-wh
 const LONG_DIFF_PATH: &str = "apps/web/src/features/billing/components/invoices/summary/__tests__/__snapshots__/InvoiceSummaryTableWithDiscountsAndTaxes.test.tsx.snap";
 /// A file the agent reads, by its absolute path.
 const LONG_READ_PATH: &str = "/Users/someone/Projects/acme/services/billing-api/config/environments/production/overrides/regions/eu-central-1/billing-api.production.eu-central-1.yaml";
-/// A line of output with spaces, longer than the Output tab is wide.
+/// A line of output with spaces, wider than the Activity result.
 const LONG_OUTPUT_LINE: &str = "warning: the lint `clippy::needless_borrow` fires on every call of `render_invoice_summary` in crates/billing/src/invoices/summary.rs; remove the borrow or allow it there, then run the tests again";
 /// A line of output with no place to break, as a lockfile hash has.
 const UNBROKEN_LINE: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -1822,8 +1833,25 @@ fn open_first_run(app: &mut App) {
     app.press("id:runs-row-1").unwrap();
 }
 
-/// Older runs kept the verification error and the agent's concatenated
-/// progress messages in the subtitle, even with all the messages in Output.
+fn read_failure(app: &mut App, message: &str) {
+    app.wait_for("id:rp-diagnostic").unwrap();
+    app.press("id:rp-diagnostic").unwrap();
+    app.wait_for(&format!("id:rp-open-entry >> text:{message}"))
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("id:rp-story-scroll").unwrap();
+}
+
+fn reveal_technical_details(app: &mut App) {
+    app.wait_for("id:rp-technical").unwrap();
+    if !app.screen().matches("id:wf-run-details").unwrap() {
+        app.press("id:rp-technical").unwrap();
+    }
+    app.wait_for("id:wf-run-details").unwrap();
+}
+
+/// Older runs kept the verification error and the agent’s concatenated
+/// progress messages in the subtitle, even when also saved in Activity.
 #[test]
 fn reopening_a_long_failure_keeps_it_in_the_originating_steps_output() {
     use factory_core::{RunExecutionState, RunStepStatus, StepTranscriptEntry};
@@ -1852,42 +1880,41 @@ fn reopening_a_long_failure_keeps_it_in_the_originating_steps_output() {
     let mut app = start_with_db(db_path);
     for _ in 0..2 {
         open_first_run(&mut app);
-        app.wait_for("id:wf-step-failure").unwrap();
-        assert_eq!(app.screen().count("id:wf-step-failure").unwrap(), 1);
+        app.wait_for("id:rp-diagnostic").unwrap();
+        app.press("id:rp-diagnostic").unwrap();
+        let error = "id:rp-open-entry >> text:/Could not verify/";
+        app.wait_for(error).unwrap();
+        assert_eq!(app.screen().count(error).unwrap(), 1);
         assert!(app.screen().shows(&diagnostic));
         assert!(!app.screen().matches("id:status-line").unwrap());
         let layout = Layout::of(app.screen());
         layout.assert_one_line("id:run-footer-summary-text");
-        let error = "id:wf-step-failure >> text:/Could not verify/";
         layout.assert_wraps(error);
-        layout.assert_inside(error, "id:wf-step-failure");
-        assert!(
-            layout.edges("id:wf-step-failure").top
-                >= layout.edges("text:Reviewing change 39.").bottom
-        );
-        app.press("id:wf-step-card-1").unwrap();
-        app.wait_for("id:wf-tool-card-0-0").unwrap();
-        assert!(!app.screen().matches("id:wf-step-failure").unwrap());
+        layout.assert_within_sides(error, "id:rp-open-entry");
+        app.press_key("mod+2").unwrap();
+        app.press("id:rp-route-stop-0").unwrap();
+        app.press("id:rp-all-calls").unwrap();
+        app.wait_for("id:rp-log-entry >> text:exit 0").unwrap();
+        assert!(!app.screen().matches(error).unwrap());
         assert!(
             !app.screen()
                 .texts()
                 .iter()
                 .any(|text| text.contains("Could not verify") || text.contains("Reviewing change"))
         );
-        app.press("id:wf-step-card-2").unwrap();
-        app.wait_for("id:wf-step-failure").unwrap();
-        assert_eq!(app.screen().count("id:wf-step-failure").unwrap(), 1);
+        app.press_key("mod+1").unwrap();
+        app.press("id:rp-diagnostic").unwrap();
+        app.wait_for(error).unwrap();
+        assert_eq!(app.screen().count(error).unwrap(), 1);
+        app.press_key("mod+1").unwrap();
     }
 }
 
-/// A long shell command's or agent's pill keeps inside its step card in the run's diagram, cut
-/// with an ellipsis, on a step the run has been to and one it hasn't. A long tool title keeps
-/// inside its card's header, cut at its end (a command) or in its middle (a path), and the status
-/// beside it stays whole. A long output line wraps inside the Output tab beside its badge and
-/// suffix, which stay whole, and a line with no place to break stays whole on one line, for the
-/// output to scroll sideways to.
+/// Command and file names truncate beside their status. Older run previews
+/// keep badges and suffixes visible beside wrapping lines and scroll to the
+/// end of an unbroken line.
 #[test]
-fn long_pills_tool_titles_and_output_lines_stay_inside_the_run_view() {
+fn long_tool_titles_and_output_lines_stay_inside_activity() {
     use nsh_core::EllipsizeMode;
 
     let temp = TempDir::new().unwrap();
@@ -1899,48 +1926,37 @@ fn long_pills_tool_titles_and_output_lines_stay_inside_the_run_view() {
     );
     let mut app = start_with_db(db_path);
     open_first_run(&mut app);
-    app.wait_for("id:wf-tool-card-0-0-output").unwrap();
-    let tool = "id:wf-tool-card-0-0";
+    app.press_key("mod+4").unwrap();
+    let tool = "id:rp-log-entry >> nth=0";
+    app.wait_for(tool).unwrap();
     app.tab_to(tool);
-    for expanded in [false, true] {
+    for expanded in [true, false, true] {
         app.press_key("space").unwrap();
         assert_eq!(
             app.screen().accessibility_state(tool).unwrap().expanded,
             Some(expanded)
         );
         assert_eq!(
-            app.screen().matches("id:wf-tool-card-0-0-output").unwrap(),
+            app.screen().matches("id:rp-preview-lines").unwrap(),
             expanded
         );
     }
     let layout = Layout::of(app.screen());
 
-    // The diagram's pills.
-    let shell_badge = factory_workflows::shell_step_actor(LONG_COMMAND);
-    for (card, badge) in [
-        ("id:wf-step-card-1", shell_badge.as_str()),
-        ("id:wf-step-card-2", LONG_AGENT_BADGE),
-    ] {
-        let pill = format!("{card} >> text:{badge}");
-        layout.assert_inside(&pill, card);
-        layout.assert_truncated(&pill, EllipsizeMode::Tail);
-    }
-
-    // The tool cards' headers.
-    let header = "id:wf-tool-card-0-0";
+    let header = tool;
     let (command, status) = (
         format!("{header} >> text:{LONG_COMMAND}"),
         format!("{header} >> text:exit 0"),
     );
     layout.assert_inside(&command, header);
-    layout.assert_truncated(&command, EllipsizeMode::Tail);
+    layout.assert_truncated(&command, EllipsizeMode::Middle);
     layout.assert_inside(&status, header);
     layout.assert_one_line(&status);
     assert!(layout.edges(&command).right <= layout.edges(&status).left);
-    let read = "id:wf-tool-card-0-1";
+    let read = "id:rp-log-entry >> nth=1";
     let (path, done) = (
         format!("{read} >> text:Read {LONG_READ_PATH}"),
-        format!("{read} >> text:done"),
+        format!("{read} >> text:Done"),
     );
     layout.assert_inside(&path, read);
     layout.assert_truncated(&path, EllipsizeMode::Middle);
@@ -1948,7 +1964,7 @@ fn long_pills_tool_titles_and_output_lines_stay_inside_the_run_view() {
     layout.assert_one_line(&done);
 
     // The output's lines.
-    let output = "id:wf-tool-card-0-0-output";
+    let output = "id:rp-preview-lines";
     let inside = |selector: &str| format!("{output} >> {selector}");
     let (long_line, new_path, suffix, badge) = (
         inside(&format!("text:{LONG_OUTPUT_LINE}")),
@@ -1987,11 +2003,10 @@ fn long_pills_tool_titles_and_output_lines_stay_inside_the_run_view() {
     );
 }
 
-/// In the Diff tab, a long file path wraps at its slashes inside its card's header, beside the
-/// counts, which stay whole; a diff line with no place to break stays whole on one line; and a
-/// long worktree name wraps the summary beside the totals and Collapse all.
+/// Check wrapping for a path, an unbroken diff line and a worktree
+/// name in the saved previews of an older run.
 #[test]
-fn a_long_diff_path_and_worktree_name_stay_inside_the_diff_tab() {
+fn a_long_diff_path_and_worktree_name_stay_inside_changes() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     save_release_run(
@@ -2001,8 +2016,7 @@ fn a_long_diff_path_and_worktree_name_stay_inside_the_diff_tab() {
     );
     let mut app = start_with_db(db_path);
     open_first_run(&mut app);
-    app.wait_for("id:wf-tab-diff").unwrap();
-    app.press("id:wf-tab-diff").unwrap();
+    app.press_key("mod+5").unwrap();
     let header = format!("role:button[Toggle diff for {LONG_DIFF_PATH}]");
     app.wait_for(&header).unwrap();
     let layout = Layout::of(app.screen());
@@ -2019,11 +2033,9 @@ fn a_long_diff_path_and_worktree_name_stay_inside_the_diff_tab() {
     }
     layout.assert_one_line(&format!("text:+  integrity: {UNBROKEN_LINE}"));
 
-    let summary = "text:/^1 files changed in worktree/";
-    layout.assert_wraps(summary);
-    let toggle = "id:wf-run-diff-toggle-all";
-    layout.assert_one_line(&format!("{toggle} >> text:Collapse all"));
-    assert!(layout.edges(summary).right <= layout.edges(toggle).left);
+    let summary = "text:/^Worktree · release-candidate/";
+    layout.assert_within_sides(summary, "id:rp-change-scroll");
+    layout.assert_within_sides(&header, "id:rp-legacy-changes");
 }
 
 /// A manual run has no queue item to recover its identity from. Change the
@@ -3526,7 +3538,7 @@ fn workflow_inspectors_resize_with_the_keyboard_and_keep_their_width_when_hidden
             "id:sidebar-workflow-1-release-prep",
             "Step inspector divider",
             "id:wf-inspector-panel",
-            286.0,
+            294.0,
         ),
     ] {
         app.press(page).unwrap();
@@ -3551,40 +3563,6 @@ fn workflow_inspectors_resize_with_the_keyboard_and_keep_their_width_when_hidden
     }
 }
 
-/// The Run page's divider between the workflow diagram and the tabs below it (BRUK-915).
-const RUN_DIVIDER_HANDLE: &str = "role:splitter[Run diagram divider]";
-/// The divider's keyboard grip, the Tab stop the split helpers give each divider.
-const RUN_DIVIDER_GRIP: &str = "id:split-Run diagram divider";
-/// The panel above the divider, holding the workflow diagram.
-const DIAGRAM_PANEL: &str = "id:wf-run-diagram-panel";
-/// The panel below the divider, holding the tab bar and the selected tab's content.
-const DETAIL_PANEL: &str = "id:wf-run-detail-panel";
-
-/// Opens api-gateway's Release prep run #42, a running run with a step selected, its Output tab
-/// and the steering composer, and waits for its split to be laid out.
-fn open_release_prep_run_42(app: &mut App) {
-    app.press("id:sidebar-workflow-1-release-prep").unwrap();
-    app.wait_for("api-gateway · Run #42").unwrap();
-    app.wait_for(DIAGRAM_PANEL).unwrap();
-    app.wait_until_idle().unwrap();
-}
-
-/// Drags the divider `dy` points down (up when negative).
-fn drag_run_divider(app: &mut App, dy: f32) {
-    use nsh_core::prelude::{point, px};
-    app.drag(RUN_DIVIDER_HANDLE, point(px(0.0), px(dy)))
-        .unwrap();
-    app.wait_until_idle().unwrap();
-}
-
-fn edges_of(app: &App, selector: &str) -> Edges {
-    Layout::of(app.screen()).edges(selector)
-}
-
-fn height_of(app: &App, selector: &str) -> f32 {
-    edges_of(app, selector).height()
-}
-
 #[track_caller]
 fn assert_points(actual: f32, expected: f32, what: &str) {
     assert!(
@@ -3593,334 +3571,49 @@ fn assert_points(actual: f32, expected: f32, what: &str) {
     );
 }
 
-/// Whether a vertical scroll view lying inside `panel` holds more than it shows, so what overflows
-/// the panel scrolls within it.
-fn scrolls_within(app: &App, panel: &str) -> bool {
-    let around = edges_of(app, panel);
-    app.screen()
-        .layout_nodes()
-        .into_iter()
-        .filter(|node| !node.hidden)
-        .any(|node| {
-            let Some(scroll) = &node.scroll else {
-                return false;
-            };
-            let b = node.bounds;
-            let edges = Edges {
-                left: b.origin.x.0,
-                top: b.origin.y.0,
-                right: b.origin.x.0 + b.size.width.0,
-                bottom: b.origin.y.0 + b.size.height.0,
-            };
-            !scroll.horizontal
-                && edges.is_inside(&around)
-                && scroll
-                    .content_size
-                    .is_some_and(|content| content.height.0 > b.size.height.0 + 0.5)
-        })
-}
-
-/// Dragging the divider between the diagram and the tabs gives the room to one panel or the other,
-/// and the chart grows with its panel. The run header stays fixed above both panels,
-/// the tab bar and the Output content are in the lower panel, and the steering composer stays below
-/// the split (BRUK-915).
 #[test]
-fn the_run_diagram_divider_drags_room_between_the_diagram_and_the_tabs() {
+fn view_switches_preserve_the_draft_selection_and_inspector_width_until_a_restart() {
     let temp = TempDir::new().unwrap();
-    let mut app = start_with_demo_db(temp.path().join("factory.db"));
-    open_release_prep_run_42(&mut app);
-    assert!(app.screen().matches(RUN_DIVIDER_HANDLE).unwrap());
-
-    let header = "id:wf-run-state-pill";
-    let diagram = "id:wf-run-diagram";
-    let tabs = "id:wf-run-tabs";
-    let output = "id:wf-attempt-banner";
-    let composer = "id:wf-run-steer-input";
-    let layout = Layout::of(app.screen());
-    layout.assert_inside(diagram, DIAGRAM_PANEL);
-    layout.assert_inside(tabs, DETAIL_PANEL);
-    layout.assert_within_sides(output, DETAIL_PANEL);
-    let upper = layout.edges(DIAGRAM_PANEL);
-    let lower = layout.edges(DETAIL_PANEL);
-    assert!(
-        upper.bottom <= lower.top,
-        "diagram panel {upper:?} should sit above the detail panel {lower:?}"
-    );
-    let above = layout.edges(header);
-    assert!(
-        above.bottom <= upper.top,
-        "{header} {above:?} should sit above both panels, from {upper:?}"
-    );
-    let below = layout.edges(composer);
-    assert!(
-        below.top >= lower.bottom,
-        "{composer} {below:?} should sit below the split, under {lower:?}"
-    );
-    let fixed_before: Vec<Edges> = [header, composer]
-        .iter()
-        .map(|selector| layout.edges(selector))
-        .collect();
-    let (upper_h, lower_h, diagram_h) = (
-        upper.height(),
-        lower.height(),
-        layout.edges(diagram).height(),
-    );
-
-    // Down gives the diagram's panel more room, and the chart fills it.
-    drag_run_divider(&mut app, 40.0);
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        upper_h + 40.0,
-        "diagram panel after dragging down 40",
-    );
-    assert_points(
-        height_of(&app, DETAIL_PANEL),
-        lower_h - 40.0,
-        "detail panel after dragging down 40",
-    );
-    assert_points(
-        height_of(&app, diagram),
-        diagram_h + 40.0,
-        "workflow chart after dragging down 40",
-    );
-    let layout = Layout::of(app.screen());
-    layout.assert_inside(diagram, DIAGRAM_PANEL);
-    for (selector, before) in [header, composer].iter().zip(&fixed_before) {
-        assert_eq!(
-            &layout.edges(selector),
-            before,
-            "{selector} moved with the divider"
-        );
-    }
-
-    // Up gives the lower panel more height.
-    drag_run_divider(&mut app, -80.0);
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        upper_h - 40.0,
-        "diagram panel after dragging up 80",
-    );
-    assert_points(
-        height_of(&app, DETAIL_PANEL),
-        lower_h + 40.0,
-        "detail panel after dragging up 80",
-    );
-    let layout = Layout::of(app.screen());
-    layout.assert_inside(tabs, DETAIL_PANEL);
-    for (selector, before) in [header, composer].iter().zip(&fixed_before) {
-        assert_eq!(
-            &layout.edges(selector),
-            before,
-            "{selector} moved with the divider"
-        );
-    }
-}
-
-/// The divider's keyboard grip is a Tab stop with a label and description. Up and Down move the
-/// divider 10 points, Home and End move it to its limits, and neither panel goes below its minimum
-/// height: at either limit what overflows scrolls within its own panel and the tab bar stays
-/// reachable (BRUK-915).
-#[test]
-fn the_run_diagram_divider_grip_moves_with_the_arrow_keys_within_minimum_heights() {
-    let temp = TempDir::new().unwrap();
-    let mut app = start_with_demo_db(temp.path().join("factory.db"));
-    open_release_prep_run_42(&mut app);
-
-    let grip = app
-        .screen()
-        .accessibility(Some(RUN_DIVIDER_GRIP))
-        .unwrap()
-        .expect("the divider's keyboard grip is in the accessibility tree");
-    assert!(
-        grip.name.contains("Run diagram divider"),
-        "grip label: {:?}",
-        grip.name
-    );
-    let description = app
-        .screen()
-        .accessibility_description(RUN_DIVIDER_GRIP)
-        .unwrap()
-        .unwrap_or_default();
-    for key in ["Up", "Down", "Home", "End"] {
-        assert!(
-            description.contains(key),
-            "the grip's description {description:?} should name {key}"
-        );
-    }
-
-    let header = edges_of(&app, "id:wf-run-state-pill");
-    let start = height_of(&app, DIAGRAM_PANEL);
-    let total = start + height_of(&app, DETAIL_PANEL);
-    app.tab_to(RUN_DIVIDER_GRIP);
-    app.press_key("down").unwrap();
-    assert_points(height_of(&app, DIAGRAM_PANEL), start + 10.0, "after Down");
-    app.press_key("up").unwrap();
-    app.press_key("up").unwrap();
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        start - 10.0,
-        "after Down, Up, Up",
-    );
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL) + height_of(&app, DETAIL_PANEL),
-        total,
-        "both panels together",
-    );
-
-    // Home: the diagram's panel at its minimum height, which Up doesn't go past.
-    app.press_key("home").unwrap();
-    let top_limit = height_of(&app, DIAGRAM_PANEL);
-    assert!(
-        top_limit < start - 10.0,
-        "Home left the divider at {top_limit}"
-    );
-    assert!(top_limit > 0.0, "the diagram's panel has no minimum height");
-    app.press_key("up").unwrap();
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        top_limit,
-        "Up at the top limit",
-    );
-    let layout = Layout::of(app.screen());
-    assert_eq!(layout.edges("id:wf-run-state-pill"), header);
-    let (diagram, upper) = (
-        layout.edges("id:wf-run-diagram"),
-        layout.edges(DIAGRAM_PANEL),
-    );
-    assert!(
-        (diagram.top >= upper.top && diagram.bottom <= upper.bottom + 0.5)
-            || scrolls_within(&app, DIAGRAM_PANEL),
-        "the diagram {diagram:?} overflows its panel {upper:?} without scrolling in it"
-    );
-    layout.assert_inside("id:wf-run-tabs", DETAIL_PANEL);
-
-    // End: the detail panel at its minimum height, which Down doesn't go past. The Output
-    // transcript scrolls within it and the tab bar is still there to press.
-    app.press_key("end").unwrap();
-    let bottom_limit = height_of(&app, DIAGRAM_PANEL);
-    assert!(
-        bottom_limit > start + 10.0,
-        "End left the divider at {bottom_limit}"
-    );
-    let lower_min = height_of(&app, DETAIL_PANEL);
-    assert!(lower_min > 0.0, "the detail panel has no minimum height");
-    app.press_key("down").unwrap();
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        bottom_limit,
-        "Down at the bottom limit",
-    );
-    assert_points(
-        height_of(&app, DETAIL_PANEL),
-        lower_min,
-        "detail panel at its minimum",
-    );
-    assert_eq!(edges_of(&app, "id:wf-run-state-pill"), header);
-    Layout::of(app.screen()).assert_inside("id:wf-run-tabs", DETAIL_PANEL);
-    assert!(
-        scrolls_within(&app, DETAIL_PANEL),
-        "the Output transcript should scroll within the detail panel at its minimum height"
-    );
-
-    // Once focus moves on, the arrow keys no longer move the divider.
-    app.press_key("tab").unwrap();
-    app.press_key("up").unwrap();
-    assert_points(height_of(&app, DIAGRAM_PANEL), bottom_limit, "Up after Tab");
-
-    app.press("id:wf-tab-diff").unwrap();
-    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
-    assert!(app.screen().selected("id:wf-tab-diff").unwrap());
-    Layout::of(app.screen()).assert_within_sides("id:wf-run-diff-toggle-all", DETAIL_PANEL);
-}
-
-/// Resizing keeps the selected step, the active tab and the composer's draft, and leaves the step
-/// inspector's width as it was; the inspector's own divider leaves the new one where it is
-/// (BRUK-915).
-#[test]
-fn resizing_the_run_diagram_keeps_the_selection_tab_draft_and_inspector_width() {
-    let temp = TempDir::new().unwrap();
-    let mut app = start_with_demo_db(temp.path().join("factory.db"));
-    open_release_prep_run_42(&mut app);
-    let inspector = "id:wf-inspector-panel";
-    let width = |app: &App| edges_of(app, inspector).width();
-    assert_eq!(width(&app), 286.0);
-
-    app.press("id:wf-step-card-1").unwrap();
-    app.wait_for("release-collector · repository").unwrap();
-    app.press("id:wf-tab-diff").unwrap();
-    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut app = start_with_demo_db(db_path.clone());
+    let open = |app: &mut App| {
+        app.press("id:sidebar-workflow-1-release-prep").unwrap();
+        app.wait_for("api-gateway · Run #42").unwrap();
+    };
+    open(&mut app);
+    let width = |app: &App| {
+        Layout::of(app.screen())
+            .edges("id:wf-inspector-panel")
+            .width()
+    };
+    assert_eq!(width(&app), 294.0);
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-all-parts").unwrap();
+    app.press("id:rp-route-stop-0").unwrap();
     app.type_text("id:wf-run-steer-input", "skip the e2e suite")
         .unwrap();
-    let start = height_of(&app, DIAGRAM_PANEL);
-
-    drag_run_divider(&mut app, 30.0);
-    app.tab_to(RUN_DIVIDER_GRIP);
-    app.press_key("down").unwrap();
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        start + 40.0,
-        "after the drag and Down",
-    );
-    assert_eq!(
-        width(&app),
-        286.0,
-        "the inspector's width after moving the run divider"
-    );
-    assert!(app.screen().shows("release-collector · repository"));
-    assert!(app.screen().selected("id:wf-tab-diff").unwrap());
-    assert!(!app.screen().selected("id:wf-tab-output").unwrap());
-    assert!(app.screen().matches("id:wf-run-diff-toggle-all").unwrap());
+    app.tab_to("id:split-Step inspector divider");
+    app.press_key("left").unwrap();
+    assert_eq!(width(&app), 304.0);
+    app.press_key("mod+5").unwrap();
+    app.wait_for("id:rp-toggle-files").unwrap();
+    app.press_key("escape").unwrap();
+    assert!(app.screen().selected("id:rp-route-stop-0").unwrap());
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.press("id:runs-row-45").unwrap();
+    app.wait_for("id:rp-route-scroll").unwrap();
+    open(&mut app);
+    app.wait_for("id:rp-route-scroll").unwrap();
+    assert_eq!(width(&app), 304.0);
     assert_eq!(
         app.screen().input_text("id:wf-run-steer-input").unwrap(),
         Some("skip the e2e suite")
     );
-
-    // The inspector's divider moves the inspector and leaves the run divider where it is.
-    app.tab_to("id:split-Step inspector divider");
-    app.press_key("left").unwrap();
-    assert_eq!(width(&app), 296.0);
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        start + 40.0,
-        "the run divider after moving the inspector",
-    );
-}
-
-/// The divider keeps where people put it when they switch to another run and back, for the rest
-/// of the app's session; a restart puts it back where it starts (BRUK-915).
-#[test]
-fn the_run_diagram_divider_keeps_its_place_across_runs_until_a_restart() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    let mut app = start_with_demo_db(db_path.clone());
-    open_release_prep_run_42(&mut app);
-    let start = height_of(&app, DIAGRAM_PANEL);
-    app.tab_to(RUN_DIVIDER_GRIP);
-    app.press_keys(&["down", "down", "down"]).unwrap();
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        start + 30.0,
-        "after Down ×3",
-    );
-
-    // Switch to run #41 of Fix issue, then back to run #42.
-    app.press("id:sidebar-workflows-1").unwrap();
-    app.press("id:wfo-row-fix-issue").unwrap();
-    app.wait_for("id:wfo-recent-run-41").unwrap();
-    app.press("id:wfo-recent-run-41").unwrap();
-    app.wait_for("api-gateway · Run #41").unwrap();
-    app.wait_for(DIAGRAM_PANEL).unwrap();
-    open_release_prep_run_42(&mut app);
-    assert_points(
-        height_of(&app, DIAGRAM_PANEL),
-        start + 30.0,
-        "back on run #42 after run #41",
-    );
     drop(app);
-
     let mut app = start_with_demo_db(db_path);
-    open_release_prep_run_42(&mut app);
-    assert_points(height_of(&app, DIAGRAM_PANEL), start, "after a restart");
+    open(&mut app);
+    app.wait_for("id:rp-story-scroll").unwrap();
+    assert_eq!(width(&app), 294.0);
 }
 
 #[test]
@@ -9162,8 +8855,10 @@ states:
         &mut app,
         "check",
         "Check build",
-        "Failed 'Check build': Missing file",
+        "id:run-footer-summary >> text:Failed",
     );
+    app.press("id:rp-diagnostic").unwrap();
+    app.wait_for("Missing file").unwrap();
     let id = wait_for_run_saved(&mut app, 1, RunExecutionState::Failed);
     app.press("id:sidebar-dashboard-btn").unwrap();
     app.wait_for("0 succeeded · 1 failed").unwrap();
@@ -9178,7 +8873,7 @@ states:
             .shows("No workflow requests recorded in this period.")
     );
     app.press(&format!("id:dashboard-open-run-{id}")).unwrap();
-    app.wait_for("Run #1").unwrap();
+    app.wait_for("build · Run #1").unwrap();
     assert!(app.screen().shows("Check build"));
 }
 
@@ -9342,15 +9037,15 @@ states:
     app.wait_for_gone("id:wfe-run-input-note", std::time::Duration::from_secs(10))
         .unwrap();
     app.wait_for("id:wf-approve-gate-btn").unwrap();
-    assert!(app.screen().shows("Run #2"));
+    assert!(crate::run_page::activity::name(&app, "id:app-header-subtitle").ends_with(" · Run #2"));
     assert_eq!(panics.all(), Vec::<String>::new());
 }
 
-/// Approving a review gate from the run header answers the gate's Inbox item too, so the Inbox
+/// Approving a review gate in the inspector answers the gate’s Inbox item too, so the Inbox
 /// offers only the gate the run waits at next, and approving there finishes the run. The run view
 /// follows the run's own events from the gate, so the run's history rebuilds its view.
 #[test]
-fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
+fn approving_a_gate_in_the_inspector_answers_its_inbox_item() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("runner-repo");
@@ -9391,12 +9086,15 @@ states:
     app.wait_for("id:wfo-run-start").unwrap();
     app.press("id:wfo-run-start").unwrap();
 
-    // Approve the first gate from the run view: the run goes on to the second, as its runner
-    // says, rather than reading as finished.
+    // After approval, follow the run’s own events to its next request.
     app.wait_for("id:wf-approve-gate-btn").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for("Your review is needed · Second approval")
+        .unwrap();
+    app.press("Your review is needed · Second approval")
+        .unwrap();
     app.wait_for("Approve the release").unwrap();
-    app.wait_for("id:wf-run-state-pill >> text:Needs approval")
+    app.wait_for("id:run-footer-summary >> text:Needs approval")
         .unwrap();
 
     app.press("id:sidebar-dashboard-btn").unwrap();
@@ -9496,9 +9194,15 @@ states:
     app.press(picker).unwrap();
     app.wait_for("role:option[Build]").unwrap();
     std::fs::remove_file(temp.path().join("Verify")).unwrap();
-    app.wait_for_gone(picker, std::time::Duration::from_secs(10))
+    // Never send the draft to a different lane without an explicit choice.
+    app.wait_for("id:wf-run-steer-select >> text:Choose step")
         .unwrap();
-    assert!(!app.screen().matches("role:option[Build]").unwrap());
+    assert!(!app.screen().enabled("id:wf-run-steer-send").unwrap());
+    if !app.screen().matches("role:option[Build]").unwrap() {
+        app.press(picker).unwrap();
+    }
+    app.press("role:option[Build]").unwrap();
+    assert!(app.screen().enabled("id:wf-run-steer-send").unwrap());
     assert_eq!(
         app.screen().input_text(input).unwrap(),
         Some("Report timings")
@@ -9589,8 +9293,8 @@ states:
     app.press("id:wfo-inspector-run").unwrap();
     app.wait_for("id:wfo-run-start").unwrap();
     app.press("id:wfo-run-start").unwrap();
-    for number in [first + 1, second + 1] {
-        app.wait_for(&format!("id:wf-step-card-{number} >> text:Needs approval"))
+    for review in ["First review", "Second review"] {
+        app.wait_for(&format!("Your review is needed · {review}"))
             .unwrap();
     }
     app
@@ -9631,12 +9335,12 @@ fn dashboard_counts_one_run_with_parallel_reviews_and_opens_each_gate() {
 }
 
 #[test]
-fn approving_the_second_parallel_card_leaves_only_the_first_review_in_the_inbox() {
+fn approving_the_second_parallel_request_leaves_only_the_first_review_in_the_inbox() {
     let temp = TempDir::new().unwrap();
     let mut app = start_parallel_reviews(&temp, [1, 2], ["", ""]);
-    app.press("id:wf-step-card-3").unwrap();
+    app.press("Your review is needed · Second review").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
-    app.wait_for("id:wf-step-card-3 >> text:Done").unwrap();
+    app.wait_for("id:rp-step-details >> text:Done").unwrap();
     app.press("id:sidebar-inbox-btn").unwrap();
     app.wait_for("First review").unwrap();
     assert!(!app.screen().shows("Second review"));
@@ -9645,7 +9349,7 @@ fn approving_the_second_parallel_card_leaves_only_the_first_review_in_the_inbox(
 }
 
 #[test]
-fn choosing_on_a_parallel_card_answers_that_steps_choices() {
+fn choosing_on_a_parallel_request_answers_that_steps_choices() {
     let temp = TempDir::new().unwrap();
     let mut app = start_parallel_reviews(
         &temp,
@@ -9655,10 +9359,10 @@ fn choosing_on_a_parallel_card_answers_that_steps_choices() {
             "choices: [{id: second, label: Choose B}]",
         ],
     );
-    app.press("id:wf-step-card-3").unwrap();
+    app.press("Your review is needed · Second review").unwrap();
     app.press("id:wf-gate-choice-second").unwrap();
-    app.wait_for("id:wf-step-card-3 >> text:Done").unwrap();
-    app.press("id:wf-step-card-2").unwrap();
+    app.wait_for("id:rp-step-details >> text:Done").unwrap();
+    app.press("Your review is needed · First review").unwrap();
     // Plain Approve is not offered. The gate can still be answered from the Inbox.
     app.press_key("mod+enter").unwrap();
     app.wait_for("Run #1's review gate offers its own choices: pick one of them")
@@ -9680,9 +9384,9 @@ fn choosing_at_step_index_two_keeps_step_tens_gate_answerable_in_the_inbox() {
             "choices: [{id: second, label: Choose B}]",
         ],
     );
-    app.press("id:wf-step-card-3").unwrap();
+    app.press("Your review is needed · First review").unwrap();
     app.press("id:wf-gate-choice-first").unwrap();
-    app.wait_for("id:wf-step-card-3 >> text:Done").unwrap();
+    app.wait_for("id:rp-step-details >> text:Done").unwrap();
     app.press("id:sidebar-inbox-btn").unwrap();
     app.wait_for("id:inbox-gate-choice-second").unwrap();
     app.press("id:inbox-gate-choice-second").unwrap();
@@ -9693,16 +9397,19 @@ fn choosing_at_step_index_two_keeps_step_tens_gate_answerable_in_the_inbox() {
 fn approve_step_shortcut_uses_the_selected_gate_or_the_only_waiting_gate() {
     let temp = TempDir::new().unwrap();
     let mut app = start_parallel_reviews(&temp, [1, 2], ["", ""]);
-    app.press("id:wf-step-card-1").unwrap();
     app.press_key("mod+enter").unwrap();
     app.wait_for("Several steps need approval. Pick the step to approve.")
         .unwrap();
-    app.press("id:wf-step-card-3").unwrap();
+    app.press("Your review is needed · Second review").unwrap();
     app.press_key("mod+enter").unwrap();
-    app.wait_for("id:wf-step-card-3 >> text:Done").unwrap();
-    app.wait_for("id:wf-step-card-2 >> text:Needs approval")
+    app.wait_for("id:rp-step-details >> text:Done").unwrap();
+    // A repeated shortcut must never approve the other review.
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("This review is closed. Open the current request in Inbox.")
         .unwrap();
-    app.press("id:wf-step-card-1").unwrap();
+    app.wait_for("Your review is needed · First review")
+        .unwrap();
+    app.press("id:rp-follow").unwrap();
     app.press_key("mod+enter").unwrap();
     app.wait_for("Completed 'Reviews' (3 steps)").unwrap();
 }
@@ -10236,15 +9943,15 @@ states:
             .collect::<Vec<_>>(),
         [1]
     );
-    // Its gate leaves the Inbox, which shows the second run's in its place. The first run is
-    // saved as its end lands, before what that end changes is drawn, and it draws the Inbox
-    // again, Approve with it: a press then would go to an Approve that has just gone, so the
-    // test waits for the end to land on the status line too.
+    // Answering returns to the run whose gate we reviewed. Reopen
+    // the Inbox to reach the other run’s independent request.
+    app.wait_for("runner-repo · Run #1").unwrap();
+    app.wait_for("id:run-footer-summary >> text:Succeeded")
+        .unwrap();
+    app.press_key("mod+i").unwrap();
     app.wait_for_gone(&gate_of_run(1), std::time::Duration::from_secs(10))
         .unwrap();
     app.wait_for(&shown_gate_of_run(2)).unwrap();
-    app.wait_for("Completed 'Shell And Approve' (2 steps)")
-        .unwrap();
     app.press("id:inbox-approve-review").unwrap();
     let runs = finished_runs(&mut app, 2);
 
@@ -10355,8 +10062,9 @@ states:
         &mut app,
         "test",
         "Test suite",
-        "Failed 'Test suite': Command exited 127",
+        "id:run-footer-summary >> text:Failed",
     );
+    read_failure(&mut app, "Failed 'Test suite': Command exited 127");
     runs_once_saved(&mut app, &db_path, |number, _| number == 1);
     let runs = runs_once_saved(&mut app, &db_path, |number, _| number == 2);
     assert_eq!(runs.len(), 2);
@@ -10446,7 +10154,7 @@ states:
     app.wait_for("Registered project 'runner-repo'").unwrap();
 
     for (id, name, finished) in [
-        ("fail", "Fail", "Failed 'Fail': Check failed"),
+        ("fail", "Fail", "id:run-footer-summary >> text:Failed"),
         ("pass", "Pass", "Completed 'Pass' (1 step)"),
     ] {
         app.press("id:sidebar-workflows-1").unwrap();
@@ -10456,6 +10164,9 @@ states:
         app.wait_for("id:wfo-run-start").unwrap();
         app.press("id:wfo-run-start").unwrap();
         app.wait_for(finished).unwrap();
+        if id == "fail" {
+            read_failure(&mut app, "Failed 'Fail': Check failed");
+        }
     }
 
     // The successful run's worktree and branch go once it has ended, off the UI thread.
@@ -10564,7 +10275,15 @@ states:
     git(&["config", "commit.gpgsign", "false"]);
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "init"]);
-    let ship_failed = "Failed 'Ship': Check failed";
+    let ship_failed = "id:run-footer-summary >> text:Failed";
+    let check_diagnostic = |app: &mut App| {
+        app.press("id:rp-diagnostic").unwrap();
+        app.wait_for("id:rp-open-entry >> text:/Check failed/")
+            .unwrap();
+        assert_eq!(app.screen().count("id:rp-open-entry").unwrap(), 1);
+        app.press_key("escape").unwrap();
+        app.wait_for("id:rp-story-scroll").unwrap();
+    };
     let retry_message = "Step 'Check' failed. Retry Step runs it again in the run's worktree, with what the steps before it gave, and the run goes on from there.";
 
     {
@@ -10582,14 +10301,16 @@ states:
             &mut app,
             "give-up",
             "Give up",
-            "Failed 'Give up': Not today",
+            "id:run-footer-summary >> text:Failed",
         );
+        app.press("id:rp-diagnostic").unwrap();
+        app.wait_for("Not today").unwrap();
         assert!(!app.screen().matches("id:wf-failed-banner").unwrap());
 
         run_workflow_from_its_page(&mut app, "ship", "Ship", ship_failed);
         app.wait_for("id:wf-failed-retry-step").unwrap();
         assert!(!app.screen().matches("id:status-line").unwrap());
-        assert_eq!(app.screen().count("id:wf-step-failure").unwrap(), 1);
+        check_diagnostic(&mut app);
         assert!(
             app.screen()
                 .texts()
@@ -10613,8 +10334,8 @@ states:
     app.wait_for("id:wfo-recent-run-2").unwrap();
     app.press("id:wfo-recent-run-2").unwrap();
     app.wait_for("id:wf-failed-retry-step").unwrap();
-    assert_eq!(app.screen().count("id:wf-step-failure").unwrap(), 1);
-    assert!(app.screen().shows(ship_failed));
+    check_diagnostic(&mut app);
+    assert!(app.screen().matches(ship_failed).unwrap());
     assert!(app.screen().shows(retry_message));
     std::fs::write(&fixed, "").unwrap();
     app.press("id:wf-failed-retry-step").unwrap();
@@ -10934,7 +10655,7 @@ states:
         app.press("id:wfo-run-start").unwrap();
         match id {
             "notes" => app.wait_for("Completed 'Notes' (1 step)").unwrap(),
-            "broken" => app.wait_for("Failed 'Broken': Check failed").unwrap(),
+            "broken" => read_failure(&mut app, "Failed 'Broken': Check failed"),
             _ => {
                 // Stop Run in the run view, once its step is going.
                 wait_until(&mut app, &format!("{name}'s step to start"), || {
@@ -11011,7 +10732,7 @@ states:
 /// The frozen diagram contains each authored state once. Reentry creates
 /// separate visits and selecting one reveals its own transcript.
 #[test]
-fn a_runs_view_draws_its_path_over_the_workflows_diagram_also_after_a_restart() {
+fn a_runs_route_shows_each_try_and_branch_also_after_a_restart() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("diagram-repo");
@@ -11057,26 +10778,20 @@ states:
     )
     .unwrap();
 
-    let assert_diagram = |app: &mut App| {
-        app.wait_for("id:wf-run-state-Check").unwrap();
-        let screen = app.screen();
-        assert!(screen.matches("id:wf-run-diagram").unwrap());
-        assert!(screen.matches("id:wf-run-state-Tidy").unwrap());
-        assert!(screen.matches("id:wf-run-state-Ship").unwrap());
-        assert!(screen.matches("id:wf-run-state-Report").unwrap());
-        assert!(
-            screen
-                .matches("id:wf-run-state-Check-edge-1 >> text:↻  Check")
-                .unwrap()
-        );
-        assert!(
-            screen
-                .matches("id:wf-run-state-Check-edge-2 >> text:→  Report")
-                .unwrap()
-        );
-        assert!(screen.texts().iter().any(|s| s.contains("2 visits")));
-        assert!(screen.shows("Check/check · Visit 1"));
-        assert!(screen.shows("Check/check · Visit 2"));
+    let assert_route = |app: &mut App| {
+        app.press_key("mod+2").unwrap();
+        for step in ["Check", "Tidy", "Ship", "Report"] {
+            app.wait_for(&format!("id:rp-route-scroll >> text:{step}"))
+                .unwrap();
+        }
+        app.press("id:rp-route-scroll >> text:Check").unwrap();
+        app.wait_for("id:rp-connections >> text:/Check/").unwrap();
+        app.wait_for("id:rp-connections >> text:/Report/").unwrap();
+        for attempt in 0..2 {
+            app.press(&format!("id:rp-try-{attempt}")).unwrap();
+            app.wait_for(&format!("text:/Selected · Try {}/", attempt + 1))
+                .unwrap();
+        }
     };
 
     {
@@ -11101,10 +10816,12 @@ states:
         app.press("id:wfo-inspector-run").unwrap();
         app.wait_for("id:wfo-run-start").unwrap();
         app.press("id:wfo-run-start").unwrap();
-        app.wait_for("Failed 'Retry': Two attempts failed").unwrap();
-        assert_diagram(&mut app);
-        app.press("id:wf-run-state-Check").unwrap();
-        app.wait_for("exit 1").unwrap();
+        app.wait_for("id:run-footer-summary >> text:Failed")
+            .unwrap();
+        read_failure(&mut app, "Failed 'Retry': Two attempts failed");
+        assert_route(&mut app);
+        app.wait_for("id:wf-inspector-panel >> text:Exit code 1")
+            .unwrap();
         app.press("id:wf-header-edit").unwrap();
         app.wait_for("id:wfe-state-Check").unwrap();
         assert!(
@@ -11134,6 +10851,28 @@ states:
     // The app quit as it went, which wrote every event of the run's history.
     assert_saved_view_rebuilds_from_history(&db_path, &runs[0]);
 
+    // The checks didn't pass. Reporting the result succeeded, even
+    // though its unconditional next step ended the run in failure.
+    let description = factory_workflows::run_description::Description::from_view(&runs[0].view);
+    let results: Vec<_> = description
+        .visits
+        .iter()
+        .filter(|v| v.kind == "shell_command")
+        .map(|v| (v.consequence.exit_code, v.label()))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (Some(0), "Done"),
+            (Some(1), "Didn’t pass"),
+            (None, "Skipped"),
+            (None, "Skipped"),
+            (Some(1), "Didn’t pass"),
+            (None, "Skipped"),
+            (Some(0), "Done")
+        ]
+    );
+
     // After a restart, the run's view draws the same.
     let mut app = start_with_db(db_path);
     app.wait_for("id:sidebar-workflows-1").unwrap();
@@ -11142,7 +10881,7 @@ states:
     app.press("id:wfo-row-retry").unwrap();
     app.wait_for("id:wfo-recent-run-1").unwrap();
     app.press("id:wfo-recent-run-1").unwrap();
-    assert_diagram(&mut app);
+    assert_route(&mut app);
 }
 
 /// The startup sweep deletes run folders nothing touched for longer than Log retention, and

@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 
 use factory_config::{DefaultLandingView, InboxFilter};
 use factory_types::ProjectId;
-use factory_workflows::RunDetailTab;
 use nsh_core::geometry::{Bounds, Points};
 use nsh_core::prelude::*;
 
@@ -291,12 +290,8 @@ pub fn open_project_workflow(project_id: ProjectId, workflow_name: &str) {
                         .project(project_id)
                         .map(|p| p.name.clone())
                         .unwrap_or_default();
-                    let step_index = run_views
-                        .ensure_workflow_run_mut(&project_name, &target)
-                        .active_step_index;
+                    run_views.ensure_workflow_run_mut(&project_name, &target);
                     run_views.active_workflow_run_key = (project_name, target);
-                    run_views.workflow_run_selected_step = step_index;
-                    run_views.workflow_run_tab = RunDetailTab::Output;
                     shell.active_view = ActiveView::WorkflowRun;
                     shell.status_message = None;
                 })

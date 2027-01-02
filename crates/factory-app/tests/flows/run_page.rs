@@ -1,4 +1,4 @@
-//! Mount the replacement page directly until the application switches.
+//! Exercise the page in isolation, including legacy destinations and synthetic events.
 use crate::common::{App, Layout, resize_window_holding, start_window};
 use factory_core::{PersistedWorkflowRun, ProjectDatabase};
 use factory_store::{
@@ -35,6 +35,17 @@ pub(super) fn RunWindow() -> impl IntoElement {
     effect(move || {
         let run = in_run.get();
         let mut commands = view_menu_items(run);
+        use factory_workflows::RunDetailTab;
+        commands.push(
+            MenuItem::new("Old output link")
+                .shortcut("alt+mod+o")
+                .on_select(|| store::set_workflow_run_tab(RunDetailTab::Output)),
+        );
+        commands.push(
+            MenuItem::new("Old diff link")
+                .shortcut("alt+mod+l")
+                .on_select(|| store::set_workflow_run_tab(RunDetailTab::Diff)),
+        );
         commands.push(
             MenuItem::new("Inbox")
                 .shortcut("mod+i")
@@ -150,10 +161,7 @@ pub(super) fn RunWindow() -> impl IntoElement {
         let inbox = computed(|| store::active_view() == store::ActiveView::Inbox);
         view()
             .flex_1()
-            .child(when(
-                move || inbox.get(),
-                factory_ui_ops::inbox::inbox_with_reviews,
-            ))
+            .child(when(move || inbox.get(), factory_ui_ops::inbox::inbox_view))
             .child(when(move || !inbox.get(), run_page_view))
             .child(
                 view()
@@ -325,6 +333,28 @@ fn views_follow_the_session_but_preserve_each_runs_selection() {
     selected(&app, "story");
     app.wait_for("id:fixture-selection >> text:None").unwrap();
 }
+#[test]
+fn old_links_open_activity_and_changes_without_picking_a_main_view() {
+    let dir = setup(fixture(1));
+    let mut app = start(&dir);
+    selected(&app, "story");
+    app.press_key("mod+3").unwrap();
+    app.press_key("alt+mod+o").unwrap();
+    app.wait_for("id:rp-log-heading").unwrap();
+    app.wait_for("id:rp-back >> text:Back to Timeline").unwrap();
+    app.press_key("alt+mod+l").unwrap();
+    app.wait_for("id:rp-change-scroll").unwrap();
+    app.wait_for("id:rp-back >> text:Back to Activity").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("id:rp-log-heading").unwrap();
+    app.press_key("escape").unwrap();
+    selected(&app, "timeline");
+    app.press_key("alt+mod+o").unwrap();
+    drop(app);
+    let app = start(&dir);
+    selected(&app, "story");
+}
+
 #[test]
 fn temporary_destinations_return_in_order_without_changing_the_main_preference() {
     let dir = setup(fixture(1));

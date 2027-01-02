@@ -17,8 +17,6 @@ pub mod startup;
 pub use factory_types::Channel;
 mod menu;
 mod ui;
-#[doc(hidden)]
-pub use ui::shell_with;
 #[cfg(target_os = "macos")]
 mod upgrade;
 
@@ -198,6 +196,14 @@ fn AppWithDb(props: AppWithDbProps) -> impl IntoElement {
     if props.open_menubar_popover {
         store::open_menubar_popover(None);
     }
+    app_surface()
+}
+
+/// Mount the full desktop with a store initialized by the host. This
+/// lets the offline workflow harness interpose a publication barrier
+/// while using Bruk's real windows, menus and lifecycle.
+#[component]
+pub fn AppWithStore() -> impl IntoElement {
     app_surface()
 }
 

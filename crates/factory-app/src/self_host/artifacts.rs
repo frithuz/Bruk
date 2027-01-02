@@ -245,6 +245,14 @@ pub(super) fn exercise(
         .map_err(|_| "review note")?;
     }
     press(app, "id:inbox-request-changes")?;
+    // Submitting a review takes us back to that exact gate. Wait
+    // for the new request before revisiting the Inbox for version 2.
+    app.wait_for_within(
+        "id:rp-request >> nth=0 >> text:/Your review is needed/",
+        LIMIT,
+    )
+    .map_err(|_| "revised plan")?;
+    app.press_key("mod+i").map_err(|_| "open revised plan")?;
     press(app, "role:button[Compare plan · v2 with previous version]")?;
     for text in ["text:/PRIVATE-draft/", "text:/PRIVATE-approved/"] {
         app.wait_for(text).map_err(|_| "compare drafts")?;
@@ -507,11 +515,27 @@ fn verify(app: &mut Headless, db: &ProjectDatabase, run: &str, export: bool) -> 
         }
     }
     start(app, "id:wfo-recent-run-1")?;
+    app.press_key("mod+2").map_err(|_| "route map")?;
+    let description = factory_workflows::run_description::Description::from_view(&record.view);
+    let plan = factory_workflows::run_description::map::Plan::new(&record.view, &description);
     let mut show = |attempt: &ArtifactAttempt, button: &'static str, needle: &str| -> Check {
         let row = attempt.row.ok_or("missing history row")?;
-        let step = record.view.steps.get(row).ok_or("unknown history step")?;
-        let card = format!("id:wf-step-card-{}", step.number);
-        app.press(&card).map_err(|_| "history step")?;
+        let visit = description.at_row(row).ok_or("unknown history step")?;
+        let step = &description.steps[visit.step];
+        let stop = plan
+            .stops
+            .iter()
+            .position(|stop| stop.key == step.key)
+            .ok_or("missing route stop")?;
+        app.press(&format!("id:rp-route-stop-{stop}"))
+            .map_err(|_| "history step")?;
+        let index = step
+            .visits
+            .iter()
+            .position(|&i| description.visits[i].id == visit.id)
+            .ok_or("missing try")?;
+        app.press(&format!("id:rp-try-{index}"))
+            .map_err(|_| "history try")?;
         press(app, button)?;
         app.wait_for(needle).map_err(|_| "history preview")
     };

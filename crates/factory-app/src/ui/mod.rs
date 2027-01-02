@@ -13,7 +13,7 @@ pub(crate) use factory_ui_ops::{
 pub(crate) use factory_ui_preferences::preferences;
 pub(crate) use factory_ui_projects::{project_settings, work_queue};
 pub(crate) use factory_ui_workflows::{
-    agent_editor, agents, chart_editor as workflow_editor, runs, workflow_run, workflows,
+    agent_editor, agents, chart_editor as workflow_editor, run_page, runs, workflows,
 };
 
 use factory_config::PreferencesTab;
@@ -37,15 +37,6 @@ const PROJECT_FILTER_MAX_WIDTH: f32 = 220.0;
 pub(crate) fn shell() -> impl IntoElement {
     static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let _boot_span = crate::boot_log::once_span("boot.ui.shell_first_build", &FIRST_BUILD);
-    shell_with(content_pane(), workflow_run_header_controls)
-}
-
-/// Let layout tests exercise a page with the actual sidebar, title
-/// bar and footer before switching the application's content router.
-pub fn shell_with<C: IntoElement + 'static>(
-    content: impl IntoElement,
-    controls: fn() -> C,
-) -> impl IntoElement {
     view()
         .flex_1()
         .bg(palette::canvas_bg())
@@ -55,7 +46,7 @@ pub fn shell_with<C: IntoElement + 'static>(
         ))
         .child(when(
             || store::active_view() != ActiveView::WorkflowEditor,
-            move || top_header_bar(controls),
+            top_header_bar,
         ))
         .child(when(
             || store::manual_start_warning().is_some(),
@@ -79,7 +70,7 @@ pub fn shell_with<C: IntoElement + 'static>(
                     },
                     sidebar,
                 ))
-                .child(content),
+                .child(content_pane()),
         )
         .child(when(
             || showing_run() || !store::module_statusbar_items().is_empty(),
@@ -89,7 +80,8 @@ pub fn shell_with<C: IntoElement + 'static>(
 
 /// Whether the window shows a run, with its summary in the footer bar.
 fn showing_run() -> bool {
-    store::active_view() == ActiveView::WorkflowRun && !store::active_workflow_run().is_empty()
+    store::active_view() == ActiveView::WorkflowRun
+        && store::run_page::Active.with(|run| !run.is_empty())
 }
 
 /// Binds the shortcuts of the modules' commands that apply to what the window shows. Bruk has
@@ -118,7 +110,7 @@ fn module_shortcuts() -> impl IntoElement {
 /// controls and the modules' toolbar items on the right. In a window too narrow for both, the left
 /// gives up room and cuts the title and subtitle with an ellipsis, so the controls stay whole and
 /// in the window (BRUK-237).
-fn top_header_bar<C: IntoElement + 'static>(controls: fn() -> C) -> impl IntoElement {
+fn top_header_bar() -> impl IntoElement {
     nsh_base::title_bar()
         .test_id("app-header")
         .h(px(54.0))
@@ -210,7 +202,7 @@ fn top_header_bar<C: IntoElement + 'static>(controls: fn() -> C) -> impl IntoEle
                         ))
                         .child(when(
                             || store::active_view() == ActiveView::WorkflowRun,
-                            controls,
+                            workflow_run_header_controls,
                         ))
                         .child(module_chrome::module_toolbar_items()),
                 ),
@@ -244,7 +236,9 @@ fn header_title_block() -> impl IntoElement {
                 ActiveView::WorkflowEditor => store::chart_editor::active()
                     .map(|s| s.editor.document().metadata().name.clone())
                     .unwrap_or_default(),
-                ActiveView::WorkflowRun => store::active_workflow_run().workflow_name,
+                ActiveView::WorkflowRun => {
+                    store::run_page::Active.with(|run| run.workflow_name.clone())
+                }
                 ActiveView::ProjectSettings => "Project settings".to_owned(),
                 ActiveView::RegisterProject => "Register Project".to_owned(),
                 ActiveView::Chat => store::active_chat_meta()
@@ -331,14 +325,13 @@ fn header_title_block() -> impl IntoElement {
                         .unwrap_or_default();
                     format!("{name} › Workflows")
                 }
-                ActiveView::WorkflowRun => {
-                    let run = store::active_workflow_run();
+                ActiveView::WorkflowRun => store::run_page::Active.with(|run| {
                     if run.is_empty() {
                         format!("{} · No runs yet", run.project_name)
                     } else {
                         format!("{} · Run #{}", run.project_name, run.run_number)
                     }
-                }
+                }),
                 ActiveView::ProjectSettings => {
                     let settings = store::active_project_settings();
                     if settings.project_name.is_empty() {
@@ -374,43 +367,6 @@ fn header_title_block() -> impl IntoElement {
         )
 }
 
-/// Request a pause or resume the saved run.
-fn workflow_run_pause_button() -> impl IntoElement {
-    button()
-        .test_id("wf-header-pause")
-        .accessibility_label(move || {
-            Some(SharedString::from(
-                if store::active_workflow_run_state() == RunExecutionState::Paused {
-                    "Resume Run"
-                } else {
-                    "Pause Run"
-                },
-            ))
-        })
-        .disabled(|| {
-            let state = store::active_workflow_run_state();
-            !state.can_pause() && state != RunExecutionState::Paused
-        })
-        .on_press(store::toggle_pause_workflow_run)
-        .w(px(32.0))
-        .h_full()
-        .rounded(px(7.0))
-        .items_center()
-        .justify_center()
-        .border_r_1()
-        .border_color(palette::divider_color())
-        .hover(|s| s.bg(palette::subtle_surface_bg()))
-        .active(|s| s.opacity(0.75))
-        .disabled_style(|s| s.opacity(0.35))
-        .child(dynamic(|| {
-            if store::active_workflow_run_state() == RunExecutionState::Paused {
-                icons::play_filled(palette::text_primary()).into_element()
-            } else {
-                icons::pause(palette::text_primary()).into_element()
-            }
-        }))
-}
-
 fn workflow_run_header_controls() -> impl IntoElement {
     nsh_base::toolbar_group()
         .accessibility_label("Workflow run")
@@ -423,7 +379,7 @@ fn workflow_run_header_controls() -> impl IntoElement {
                 .accessibility_label("Search or run a command")
                 .on_press(store::toggle_command_palette)
                 .h(px(30.0))
-                .w(px(236.0))
+                .min_w(px(236.0))
                 .px(px(10.0))
                 .rounded(px(8.0))
                 .border_1()
@@ -461,33 +417,6 @@ fn workflow_run_header_controls() -> impl IntoElement {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_muted()),
                         ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .h(px(30.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .child(workflow_run_pause_button())
-                .child(
-                    button()
-                        .test_id("wf-header-stop")
-                        .accessibility_label("Stop Run")
-                        .disabled(|| store::active_workflow_run_state().is_terminal())
-                        .on_press(store::stop_workflow_run)
-                        .w(px(32.0))
-                        .h_full()
-                        .rounded(px(7.0))
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.75))
-                        .disabled_style(|s| s.opacity(0.35))
-                        .child(icons::stop_square(palette::text_primary())),
                 ),
         )
         .child(
@@ -1063,7 +992,7 @@ fn content_pane() -> impl IntoElement {
                 ))
                 .child(when(
                     || store::active_view() == ActiveView::WorkflowRun,
-                    workflow_run::workflow_run_view,
+                    run_page::run_page_view,
                 ))
                 .child(when(
                     || store::active_view() == ActiveView::ProjectSettings,
@@ -1116,9 +1045,37 @@ fn footer_bar() -> impl IntoElement {
 /// footer's other items leave it, from its left: a summary too long for that room is cut with an
 /// ellipsis, and Elapsed and the cost stay whole after it (BRUK-237).
 fn run_footer_summary() -> impl IntoElement {
-    dynamic(|| {
-        let run = store::active_workflow_run();
-        let dot_color = match run.execution_state {
+    let summary = computed(|| {
+        let id = store::audit::active_run_id();
+        store::run_page::Active.with(|run| {
+            (
+                id,
+                run.execution_state,
+                run.status_text(),
+                run.footer_summary(),
+                run.total_elapsed.clone(),
+                run.usage.cost_label(),
+            )
+        })
+    });
+    dynamic(move || {
+        let (id, state, status, title, saved, cost) = summary.get();
+        let elapsed = signal(saved);
+        if let Some(id) = id
+            && !state.is_terminal()
+            && !state.is_held()
+            && state != RunExecutionState::Interrupted
+        {
+            // Scope the timer to this run. Only the elapsed label
+            // changes on a tick, without writing into the saved view.
+            spawn(async move {
+                while let Some(time) = store::run_page::live_elapsed(&id) {
+                    elapsed.set(time);
+                    timer(std::time::Duration::from_secs(1)).await;
+                }
+            });
+        }
+        let dot_color = match state {
             RunExecutionState::Running | RunExecutionState::Succeeded => {
                 palette::provider_dot_green()
             }
@@ -1153,7 +1110,15 @@ fn run_footer_summary() -> impl IntoElement {
                     .gap(px(6.5))
                     .child(view().w(px(6.5)).h(px(6.5)).rounded_full().bg(dot_color))
                     .child(
-                        text(run.footer_summary())
+                        text(status)
+                            .test_id("rp-state")
+                            .shrink_and_truncate()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_primary()),
+                    )
+                    .child(
+                        text(title)
                             .test_id("run-footer-summary-text")
                             .shrink_and_truncate()
                             .text_size(px(11.0))
@@ -1161,14 +1126,14 @@ fn run_footer_summary() -> impl IntoElement {
                     ),
             )
             .child(
-                text(format!("Elapsed {}", run.total_elapsed))
+                text(move || format!("Elapsed {}", elapsed.get()))
                     .test_id("run-footer-elapsed")
                     .text_size(px(11.0))
                     .tabular_nums()
                     .text_color(palette::text_muted()),
             )
             .child(
-                text(run.usage.cost_label())
+                text(cost)
                     .test_id("run-footer-cost")
                     .text_size(px(11.0))
                     .tabular_nums()
@@ -1185,7 +1150,7 @@ fn active_modules_button() -> impl IntoElement {
         .hover(|s| s.opacity(0.8))
         .child(
             text(move || {
-                let count = store::active_workflow_run().active_modules_count;
+                let count = store::run_page::Active.with(|run| run.active_modules_count);
                 format!("{count} modules active")
             })
             .text_size(px(11.0))

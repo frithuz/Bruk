@@ -7,8 +7,7 @@
 //! in the same working directory, so whoever runs such a turn takes an [`AgentSettingsSnapshot`]
 //! before it and asks it afterwards what changed ([`AgentSettingsSnapshot::changes`]): files git
 //! tracks or not, ignored ones included. An [`AgentSettingsChange`] keeps each changed file as it
-//! was, to put it back ([`AgentSettingsChange::undo`]), and how it changed, as a run's Diff tab
-//! shows a file.
+//! was for [`AgentSettingsChange::undo`] and a preview for the operator's decision.
 //!
 //! A snapshot reads what is there without following symbolic links: a link is kept as the path it
 //! points to. What it keeps of the files is capped, so a file too large to keep is only told apart
@@ -62,7 +61,7 @@ pub const MAX_KEPT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_KEPT_BYTES: u64 = 32 * 1024 * 1024;
 /// How many files a snapshot looks at in each settings folder.
 const MAX_FILES_PER_FOLDER: usize = 20_000;
-/// How many lines of a file's diff are kept, as a run's Diff tab keeps them.
+/// Maximum lines in the settings preview for a single file.
 const MAX_DIFF_LINES: usize = 120;
 /// Lines of context around each change in a diff.
 const DIFF_CONTEXT: usize = 3;
@@ -382,7 +381,7 @@ pub struct ChangedSettingsFile {
     /// What it was before; `None` when it wasn't there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<SettingsFileContent>,
-    /// How it changed, as a run's Diff tab shows a file.
+    /// Preview of the change to this file.
     pub diff: DiffFileChange,
 }
 
@@ -456,7 +455,7 @@ impl AgentSettingsChange {
         self.files.iter().map(|file| file.path.as_str())
     }
 
-    /// How each file changed, for the Diff tab's cards.
+    /// File previews for the settings review.
     pub fn diffs(&self) -> Vec<DiffFileChange> {
         self.files.iter().map(|file| file.diff.clone()).collect()
     }
@@ -624,8 +623,7 @@ impl SettingsFileContent {
     }
 }
 
-/// How a file changed, as a run's Diff tab shows a file: its lines, for text, or what changed
-/// about it otherwise.
+/// Preview text changes by line and describe other file changes in a note.
 fn file_diff(
     path: &str,
     before: Option<&Seen>,

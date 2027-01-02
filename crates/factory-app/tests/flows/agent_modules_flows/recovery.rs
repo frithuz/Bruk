@@ -308,6 +308,8 @@ fn workflow_questions_survive_restart_and_answers_do_not_approve_review() {
     );
     app.press("id:inbox-request-changes").unwrap();
     app.press("id:review-send").unwrap();
+    app.wait_for("id:rp-page").unwrap();
+    app.press_key("mod+i").unwrap();
     app.wait_for_within("Revised draft", WAIT).unwrap();
     app.paste(
         "id:inbox-note-input",

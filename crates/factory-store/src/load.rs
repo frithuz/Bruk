@@ -20,9 +20,8 @@ use factory_storage::{
 };
 use factory_types::{Project, default_provider};
 use factory_workflows::{
-    BrukCatalog, FactoryState, ProjectWorkflowsOverview, RecentRunStatus, RunDetailTab,
-    RunOutcomeDot, WorkflowRecentRun, WorkflowsFilter, WorkflowsSort,
-    sync_project_workflows_from_catalog,
+    BrukCatalog, FactoryState, ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot,
+    WorkflowRecentRun, WorkflowsFilter, WorkflowsSort, sync_project_workflows_from_catalog,
 };
 
 use crate::chats::{Chats, load_chat_sessions};
@@ -615,7 +614,6 @@ impl AppState {
             machines_fleet,
             workflow_runs_detail,
             active_workflow_run_key,
-            workflow_run_selected_step,
             active_workflow_editor_key,
         ) = if demo_mode {
             (
@@ -623,7 +621,6 @@ impl AppState {
                 MachinesFleet::sample(),
                 BTreeMap::new(),
                 Default::default(),
-                0,
                 ("api-gateway".to_owned(), "fix-issue".to_owned()),
             )
         } else {
@@ -687,7 +684,6 @@ impl AppState {
                 MachinesFleet::empty(),
                 runs_detail,
                 active_key,
-                0,
                 (String::new(), String::new()),
             )
         };
@@ -800,8 +796,6 @@ impl AppState {
                 active_workflow_run_key,
                 workflow_run_slots,
                 background_run_views: BTreeMap::new(),
-                workflow_run_selected_step,
-                workflow_run_tab: RunDetailTab::Output,
                 workflow_run_inspector_visible: true,
                 run_start_gates: BTreeMap::new(),
             },

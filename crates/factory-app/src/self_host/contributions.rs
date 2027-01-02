@@ -88,6 +88,11 @@ fn window(app: &mut Headless) -> Check {
     press(app, "id:module-status-fixture-parity-show")?;
     wait(app, "report from status_bar")?;
     app.press_key("mod+k").map_err(|_| "command palette")?;
+    // The palette only mounts rows near the viewport. Reach the
+    // command by name even when the run actions fill the first page.
+    wait(app, "label:Search commands")?;
+    app.type_text("label:Search commands", "Show report")
+        .map_err(|_| "find module command")?;
     press(
         app,
         "id:palette-module-fixture-parity-fixture-parity-report",

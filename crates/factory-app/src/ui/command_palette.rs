@@ -8,9 +8,9 @@
 use std::rc::Rc;
 
 use factory_module_api::commands::CommandSource;
+use factory_store::run_page::{self as nav, Screen};
 use factory_ui_common::controls::button;
 use factory_ui_kit::long_text::TextInRow;
-use factory_workflows::RunDetailTab;
 use nsh_base::{CommandEntry, CommandItem, command, dialog};
 use nsh_core::prelude::*;
 
@@ -53,7 +53,7 @@ fn rows(query: &str) -> Vec<Row> {
             run: Rc::new(command.run),
         })
         .collect();
-    // The modules' run view tabs, under their modules, beside Bruk's "Switch to Diff tab".
+    // The modules' run tabs, grouped by module.
     for tab in store::module_run_tabs() {
         let title = format!("Switch to {} tab", tab.title);
         if !tab.available
@@ -63,7 +63,7 @@ fn rows(query: &str) -> Vec<Row> {
         {
             continue;
         }
-        let target = RunDetailTab::Module(tab.reference());
+        let target = Screen::Module(tab.reference());
         rows.push(Row {
             shown: RowShown {
                 id: format!("tab:{}", tab.reference()),
@@ -77,7 +77,7 @@ fn rows(query: &str) -> Vec<Row> {
                 module_name: Some(tab.module_name.clone()),
                 shortcut: None,
             },
-            run: Rc::new(move || store::set_workflow_run_tab(target.clone())),
+            run: Rc::new(move || nav::open(target.clone())),
         });
     }
     for command in store::available_module_commands() {

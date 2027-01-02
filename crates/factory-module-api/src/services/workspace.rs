@@ -285,7 +285,7 @@ setters!(RunSnapshot {
     with_step(steps): push StepSnapshot;
 });
 
-/// One entry of a step's output, in the order it happened, as the run view's Output tab shows it.
+/// One entry of a step's transcript, in recorded order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -293,7 +293,7 @@ pub enum StepOutputEntry {
     /// What the agent said in a turn, in Markdown.
     AgentMessage { text: String },
     /// A tool the agent used (`verb` `"Ran"`, `target` `"cargo test"`), what Bruk said about
-    /// it (`"Passed"`), and its output, line by line.
+    /// it (`"Passed"`), and its output preview, line by line.
     ToolCall {
         verb: String,
         target: String,
@@ -308,7 +308,8 @@ pub enum StepOutputEntry {
     Notice { message: String },
 }
 
-/// What a step has done so far: its output, as the run view's Output tab shows it.
+/// The most recent transcript entries that fit the module's byte budget.
+/// Activity reads retained results separately when the operator opens a call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StepOutput {
@@ -316,7 +317,8 @@ pub struct StepOutput {
     pub step: usize,
     #[serde(default)]
     pub entries: Vec<StepOutputEntry>,
-    /// Bruk left out the oldest entries, past [`MAX_STEP_OUTPUT_BYTES`].
+    /// The oldest entries fell outside [`MAX_STEP_OUTPUT_BYTES`]. An
+    /// individual tool's preview may be shortened even when this is false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
 }
@@ -365,7 +367,8 @@ setters!(DiffFile {
     with_patch(patch): into String;
 });
 
-/// Everything the run open in the run view changed, as its Diff tab shows it.
+/// The open run's file counts and available patch previews. A module reads
+/// this snapshot independently of the operator's selected review in Changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DiffSnapshot {
@@ -406,11 +409,10 @@ pub trait WorkspaceReadService: Send + Sync {
     /// The step selected in the run view, if it has a run.
     fn selected_step(&self) -> Result<Option<StepSnapshot>, ModuleError>;
 
-    /// The output of step `step` (from 1) of the run open in the run view, as its Output tab
-    /// shows it; `None` without a run, or a step with that number.
+    /// The open run's transcript preview for step `step` (from 1).
+    /// Returns `None` if there is no open run or no such step.
     fn step_output(&self, step: usize) -> Result<Option<StepOutput>, ModuleError>;
 
-    /// What the run open in the run view changed, as its Diff tab shows it; `None` without a
-    /// run.
+    /// The open run's change summary. Returns `None` if there is no open run.
     fn run_diff(&self) -> Result<Option<DiffSnapshot>, ModuleError>;
 }

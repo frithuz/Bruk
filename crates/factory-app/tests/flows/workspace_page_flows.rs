@@ -303,9 +303,8 @@ states:
     );
     assert!(!app.screen().matches("id:workspace-inspector-stop").unwrap());
     app.press("id:workspace-inspector-open").unwrap();
-    app.wait_for("id:wf-run-state-pill").unwrap();
-    assert!(app.screen().shows("Run #1"));
-    assert!(!app.screen().shows("Run #2"));
+    app.wait_for("id:rp-state").unwrap();
+    assert!(crate::run_page::activity::name(&app, "id:app-header-subtitle").ends_with(" · Run #1"));
 
     // Back on the page, it's still the one selected.
     app.press("id:sidebar-project-1").unwrap();
@@ -313,7 +312,8 @@ states:
     app.press("id:workspace-run-row-3").unwrap();
     app.wait_for("Run #3 \u{b7} Slow").unwrap();
     app.press("id:workspace-inspector-open").unwrap();
-    app.wait_for("text:Run #3").unwrap();
+    app.wait_for("id:rp-state").unwrap();
+    assert!(crate::run_page::activity::name(&app, "id:app-header-subtitle").ends_with(" · Run #3"));
 }
 
 /// From the Workspace page's inspector, Stop Run stops the run selected while it goes, and so does
@@ -919,9 +919,10 @@ fn demo_review_and_history_open_the_same_run_and_preserve_the_real_profile() {
     app.wait_for("api-gateway · Run #41").unwrap();
     assert!(
         app.screen()
-            .matches("id:wf-run-state-pill >> text:Needs approval")
+            .matches("id:run-footer-summary >> text:Needs approval")
             .unwrap()
     );
+    app.press("id:rp-technical").unwrap();
     for detail in [
         "Issue",
         "#318",
@@ -935,11 +936,13 @@ fn demo_review_and_history_open_the_same_run_and_preserve_the_real_profile() {
             "{detail}"
         );
     }
-    assert!(app.screen().shows(tests));
+    app.press_key("mod+4").unwrap();
+    app.wait_for(&format!("id:rp-log-entry >> text:{tests} >> nth=0"))
+        .unwrap();
     assert!(app.screen().shows(effect));
     assert!(!app.screen().shows("release/2.8"));
-    app.press("id:wf-tab-diff").unwrap();
-    app.wait_for("2 files changed in worktree run-41").unwrap();
+    app.press_key("mod+5").unwrap();
+    app.wait_for("id:rp-change-scroll").unwrap();
     for file in files {
         assert!(app.screen().shows(file));
     }
@@ -973,12 +976,13 @@ fn demo_review_and_history_open_the_same_run_and_preserve_the_real_profile() {
     app.press("id:runs-row-41").unwrap();
     app.wait_for("api-gateway · Run #41").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
-    app.wait_for("id:wf-run-state-pill >> text:Succeeded")
+    app.wait_for("id:run-footer-summary >> text:Succeeded")
         .unwrap();
-    assert!(
-        app.screen()
-            .shows(&format!("Opened a pull request from {branch} into main."))
-    );
+    app.press_key("mod+4").unwrap();
+    app.wait_for(&format!(
+        "id:rp-log-entry >> text:Opened a pull request from {branch} into main."
+    ))
+    .unwrap();
     app.press_key("mod+y").unwrap();
     app.wait_for("id:runs-no-match").unwrap();
     app.press("id:runs-filter-done").unwrap();
@@ -994,7 +998,7 @@ fn demo_review_and_history_open_the_same_run_and_preserve_the_real_profile() {
     app.wait_for("api-gateway · Run #41").unwrap();
     assert!(
         app.screen()
-            .matches("id:wf-run-state-pill >> text:Succeeded")
+            .matches("id:run-footer-summary >> text:Succeeded")
             .unwrap()
     );
 
@@ -1016,6 +1020,8 @@ fn demo_request_changes_restarts_only_the_reviewed_run() {
     let mut app = start_with_demo_db(temp.path().join("factory.db"));
     app.press("id:dashboard-live-request-req-71d0").unwrap();
     app.press("id:inbox-request-changes").unwrap();
+    app.press("id:review-send").unwrap();
+    app.wait_for("api-gateway · Run #41").unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
     app.wait_for("Codex · addressing review feedback").unwrap();
     app.press("id:sidebar-run-history-1").unwrap();
@@ -1023,7 +1029,8 @@ fn demo_request_changes_restarts_only_the_reviewed_run() {
     app.wait_for("Showing 1–1 of 1").unwrap();
     app.press("id:runs-row-41").unwrap();
     app.wait_for("api-gateway · Run #41").unwrap();
-    assert!(app.screen().shows("Addressing review feedback"));
+    app.press_key("mod+4").unwrap();
+    app.wait_for("text:/Addressing review feedback/").unwrap();
     assert!(!app.screen().matches("id:wf-approve-gate-btn").unwrap());
     app.press_key("mod+i").unwrap();
     assert!(app.screen().matches("id:inbox-row-req-8f2c").unwrap());
@@ -1290,8 +1297,8 @@ fn the_run_history_pages_through_a_projects_runs_and_opens_any_of_them() {
     app.press_key("up").unwrap();
     assert!(app.screen().matches("id:runs-row-2").unwrap());
     app.press_key("enter").unwrap();
-    app.wait_for("id:wf-run-state-pill").unwrap();
-    assert!(app.screen().shows("Run #2"));
+    app.wait_for("id:rp-state").unwrap();
+    assert!(crate::run_page::activity::name(&app, "id:app-header-subtitle").ends_with(" · Run #2"));
     assert!(!app.screen().matches("id:runs-page").unwrap());
 
     // Back on the Run history, it's on the same page, and Previous goes back one.
@@ -1468,9 +1475,8 @@ states:
     app.press("id:wfo-row-tag").unwrap();
     app.wait_for("id:wfo-recent-run-1").unwrap();
     app.press("id:wfo-recent-run-1").unwrap();
-    app.wait_for("id:wf-run-state-pill").unwrap();
-    assert!(app.screen().shows("Run #1"));
-    assert!(!app.screen().shows("Run #2"));
+    app.wait_for("id:rp-state").unwrap();
+    assert!(crate::run_page::activity::name(&app, "id:app-header-subtitle").ends_with(" · Run #1"));
 
     // All Runs opens the Run history on Tag's runs.
     app.press("id:sidebar-workflows-1").unwrap();
@@ -1678,6 +1684,6 @@ fn keyboard_selection_deletes_only_the_requested_failed_run() {
     assert!(db.get_workflow_run_by_id("run-fix-2").unwrap().is_some());
     assert!(db.run_was_deleted("run-fix-3").unwrap());
     app.press("id:runs-row-2").unwrap();
-    app.wait_for("id:wf-run-state-pill").unwrap();
-    assert!(app.screen().shows("Run #2"));
+    app.wait_for("id:rp-state").unwrap();
+    assert!(crate::run_page::activity::name(&app, "id:app-header-subtitle").ends_with(" · Run #2"));
 }

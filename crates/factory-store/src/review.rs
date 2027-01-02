@@ -22,7 +22,7 @@ use factory_workflows::{
     changes::ReviewSeal,
     run_description::review::{self, Effect, OptionShown},
 };
-pub use link::{Original, watch_inbox_answers};
+pub use link::Original;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,7 +170,11 @@ pub(crate) fn displayed_gate() -> Result<Option<String>, Failure> {
     }
     nav::Active.with_untracked(|r| {
         let row = nav::module_row(r, &selected).ok_or(Failure::Closed)?;
-        Ok(r.steps.get(row).ok_or(Failure::Closed)?.gate_id.clone())
+        r.steps
+            .get(row)
+            .and_then(|s| s.gate_id.clone())
+            .map(Some)
+            .ok_or(Failure::Closed)
     })
 }
 

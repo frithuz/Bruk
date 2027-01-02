@@ -38,18 +38,6 @@ pub fn inbox_header_controls() -> impl IntoElement {
 
 /// Primary-window Inbox view: oldest-first master-detail split plus shortcut footer bar.
 pub fn inbox_view() -> impl IntoElement {
-    inbox(None)
-}
-
-/// Mounted directly until the new run page replaces the original layout.
-pub fn inbox_with_reviews() -> impl IntoElement {
-    store::review::watch_inbox_answers();
-    inbox(Some(review_link))
-}
-
-type ReviewLink = fn(store::review::Target) -> AnyElement;
-
-fn inbox(link: Option<ReviewLink>) -> impl IntoElement {
     bind_inbox_shortcuts();
 
     view()
@@ -71,7 +59,7 @@ fn inbox(link: Option<ReviewLink>) -> impl IntoElement {
         .child(factory_ui_common::split::with_list(
             "Inbox list width",
             inbox_master_list(),
-            inbox_detail_pane(link),
+            inbox_detail_pane(),
             326.0,
             226.0,
             370.0,
@@ -680,7 +668,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
 
 // --- Right Detail Pane ------------------------------------------------------------------
 
-fn inbox_detail_pane(link: Option<ReviewLink>) -> impl IntoElement {
+fn inbox_detail_pane() -> impl IntoElement {
     // Draft changes share the Inbox signal. Keep the question's radio group
     // mounted while its selection changes so the next arrow stays in it.
     let pending = computed(store::inbox_selected_pending);
@@ -695,7 +683,7 @@ fn inbox_detail_pane(link: Option<ReviewLink>) -> impl IntoElement {
         .bg(palette::card_bg())
         .child(dynamic(move || {
             if let Some(req) = pending.get() {
-                pending_detail_surface(&req, feedback.get(), link).into_element()
+                pending_detail_surface(&req, feedback.get()).into_element()
             } else if let Some(ans) = store::inbox_selected_answered() {
                 answered_detail_surface(&ans).into_element()
             } else {
@@ -829,11 +817,7 @@ fn answered_detail_surface(item: &AnsweredInboxItem) -> impl IntoElement {
     )
 }
 
-fn pending_detail_surface(
-    req: &AttentionRequest,
-    feedback: Option<String>,
-    link: Option<ReviewLink>,
-) -> impl IntoElement {
+fn pending_detail_surface(req: &AttentionRequest, feedback: Option<String>) -> impl IntoElement {
     let mut body = view().p(px(26.0)).gap(px(16.0)).child(detail_header(req));
 
     if let Some(msg) = feedback {
@@ -881,7 +865,7 @@ fn pending_detail_surface(
             body = body.child(question_detail_section(req, detail));
         }
         AttentionRequestBody::Review(detail) => {
-            body = body.child(review_detail_section(req, detail, link));
+            body = body.child(review_detail_section(req, detail));
         }
         AttentionRequestBody::LoopExhausted(detail) => {
             body = body.child(loop_exhausted_detail_section(req, detail));
@@ -1659,14 +1643,14 @@ fn conversation_section(
             .flex_row()
             .flex_wrap()
             .gap(px(8.0))
-            .child(review_answer_button(
+            .child(question_button(
                 "inbox-send-answers",
                 "Send Answers",
                 true,
                 sending,
                 move || store::send_answers(&id),
             ))
-            .child(review_answer_button(
+            .child(question_button(
                 "inbox-stop-conversation",
                 "Stop Run",
                 false,
@@ -1676,6 +1660,50 @@ fn conversation_section(
                 },
             )),
     )
+}
+
+fn question_button<M>(
+    test_id: &str,
+    label: &str,
+    main: bool,
+    blocked: impl IntoProp<bool, M>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let button = button()
+        .test_id(test_id)
+        .accessibility_label(label.to_owned())
+        .disabled(blocked)
+        .disabled_style(|s| s.opacity(0.5))
+        .on_press(on_press)
+        .h(px(34.0))
+        .rounded(px(8.0))
+        .items_center()
+        .justify_center();
+    if main {
+        button
+            .px(px(16.0))
+            .bg(palette::nav_active_bg())
+            .active(|s| s.opacity(0.85))
+            .child(
+                text(label.to_owned())
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::nav_active_fg()),
+            )
+    } else {
+        button
+            .px(px(14.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .child(
+                text(label.to_owned())
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_primary()),
+            )
+    }
 }
 
 fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> impl IntoElement {
@@ -1832,11 +1860,7 @@ fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> i
 
 // --- Review Gate Detail -----------------------------------------------------------------
 
-fn review_detail_section(
-    req: &AttentionRequest,
-    detail: &ReviewDetail,
-    link: Option<ReviewLink>,
-) -> impl IntoElement {
+fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl IntoElement {
     let mut files_list = view().gap(px(6.0));
     for file in &detail.files {
         files_list = files_list.child(review_file_row(
@@ -1903,57 +1927,11 @@ fn review_detail_section(
                 .child(files_list),
         );
 
-    // A gate with choices of its own offers them in place of Approve and Request Changes
-    // (BRUK-171), the first as the main one. They take the room Stop Run leaves them, and go on
-    // to more lines when they don't fit there.
     let blocked = signal(false);
     let files = factory_ui_common::artifacts::panel(
         store::artifacts::Source::Gate(req.id.clone()),
         blocked,
     );
-    let mut answers = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0));
-    if detail.choices.is_empty() {
-        let approve = req.id.clone();
-        let revise = req.id.clone();
-        answers = answers
-            .child(review_answer_button(
-                "inbox-approve-review",
-                req.primary_action_label(),
-                true,
-                blocked,
-                move || store::inbox_answer_review(&approve, store::ReviewAction::Approve),
-            ))
-            .child(review_answer_button(
-                "inbox-request-changes",
-                "Request Changes",
-                false,
-                false,
-                move || store::inbox_answer_review(&revise, store::ReviewAction::RequestChanges),
-            ));
-    } else {
-        for (index, choice) in detail.choices.iter().enumerate() {
-            let id = choice.id.clone();
-            let gate = req.id.clone();
-            answers = answers.child(review_answer_button(
-                &format!("inbox-gate-choice-{}", choice.id),
-                &choice.label,
-                index == 0,
-                blocked,
-                move || store::inbox_answer_review(&gate, store::ReviewAction::Choice(&id)),
-            ));
-        }
-    }
-    let note_label = if detail.choices.is_empty() {
-        "(sent with Request Changes, optional)"
-    } else {
-        "(sent with your choice, optional)"
-    };
     // A gate that offers a parallel block's lanes (BRUK-178) shows what each would keep.
     let lane_choices = detail
         .choices
@@ -1990,23 +1968,17 @@ fn review_detail_section(
             lanes
         });
 
-    let is_demo = store::demo_mode() && link.is_none();
     let gate = req.id.clone();
     let current = computed(move || store::review::target(&gate));
-    let controls = if is_demo {
-        answers.into_element()
-    } else {
-        dynamic(move || {
-            current.get().map(|t| {
-                factory_ui_common::review::controls(
-                    t,
-                    blocked,
-                    factory_ui_common::review::Surface::Inbox,
-                )
-            })
+    let controls = dynamic(move || {
+        current.get().map(|t| {
+            factory_ui_common::review::controls(
+                t,
+                blocked,
+                factory_ui_common::review::Surface::Inbox,
+            )
         })
-        .into_element()
-    };
+    });
     let actions = view()
         .gap(px(10.0))
         .flex_row()
@@ -2037,12 +2009,11 @@ fn review_detail_section(
 
     view()
         .gap(px(16.0))
-        .child(link.map(|show| dynamic(move || current.get().map(show))))
+        .child(dynamic(move || current.get().map(review_link)))
         .child(summary_card)
         .child(files)
         .child(lane_choices)
         .child(actions)
-        .child(is_demo.then(|| note_to_agent_section(note_label, &req.note_placeholder)))
 }
 
 fn review_link(t: store::review::Target) -> AnyElement {
@@ -2146,53 +2117,6 @@ fn review_file_row(path: &str, additions: u64, deletions: u64) -> impl IntoEleme
                 ),
         )
 }
-
-/// A button that answers a review: the main one filled, the others outlined.
-fn review_answer_button<M>(
-    test_id: &str,
-    label: &str,
-    main: bool,
-    blocked: impl IntoProp<bool, M>,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    let button = button()
-        .test_id(test_id)
-        .accessibility_label(label.to_owned())
-        .disabled(blocked)
-        .disabled_style(|s| s.opacity(0.5))
-        .on_press(on_press)
-        .h(px(34.0))
-        .rounded(px(8.0))
-        .items_center()
-        .justify_center();
-    if main {
-        button
-            .px(px(16.0))
-            .bg(palette::nav_active_bg())
-            .active(|s| s.opacity(0.85))
-            .child(
-                text(label.to_owned())
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::nav_active_fg()),
-            )
-    } else {
-        button
-            .px(px(14.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::control_bg())
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .child(
-                text(label.to_owned())
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_primary()),
-            )
-    }
-}
-
-// --- Loop Exhausted Detail --------------------------------------------------------------
 
 fn mcp_problem_detail_section(
     req: &AttentionRequest,

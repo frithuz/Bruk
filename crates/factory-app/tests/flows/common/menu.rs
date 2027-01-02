@@ -35,18 +35,26 @@ impl ApplicationMenu {
         menu
     }
 
-    pub fn choose(&self, app: &mut App, title: &str) {
-        app.wait_until_idle().unwrap();
-        let id = self
-            .0
+    fn action(&self, title: &str) -> (u32, bool) {
+        self.0
             .lock()
             .unwrap()
             .iter()
             .find_map(|item| match item {
-                MenuItem::Action(a) if a.label == title && a.enabled => Some(a.id),
+                MenuItem::Action(a) if a.label == title => Some((a.id, a.enabled)),
                 _ => None,
             })
-            .expect(title);
+            .expect(title)
+    }
+
+    pub fn enabled(&self, title: &str) -> bool {
+        self.action(title).1
+    }
+
+    pub fn choose(&self, app: &mut App, title: &str) {
+        app.wait_until_idle().unwrap();
+        let (id, enabled) = self.action(title);
+        assert!(enabled, "{title} is disabled");
         assert_ne!(id, 0);
         app.engine().control().dispatch_event(
             ROOT_ID,

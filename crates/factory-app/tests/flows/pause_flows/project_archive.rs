@@ -217,7 +217,7 @@ fn archived_history_usage_chat_and_bindings_survive_a_missing_checkout() {
     app.press("id:sidebar-workflows-1").unwrap();
     app.press("id:wfo-row-release").unwrap();
     app.press("id:wfo-recent-run-1").unwrap();
-    app.wait_for("id:wf-run-state-pill").unwrap();
+    app.wait_for("id:rp-state").unwrap();
 }
 
 #[test]

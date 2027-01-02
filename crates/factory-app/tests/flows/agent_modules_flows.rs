@@ -2346,7 +2346,7 @@ states:
     step_started
         .recv_timeout(Duration::from_secs(30))
         .expect("the shell step never started");
-    app.wait_for("id:wf-step-card-1 >> text:Running").unwrap();
+    app.wait_for("id:rp-step-details >> text:Running").unwrap();
 
     reset_bruk(&mut app);
     app.wait_for_within("id:resetting", WAIT).unwrap();
@@ -2710,12 +2710,9 @@ states:
     let mut app = start_with_claude(temp.path().join("factory.db"));
     link_project(&mut app, "reviews", &repo);
     start_run(&mut app, "reviews");
-    for number in [1, 2] {
-        app.wait_for_within(
-            &format!("id:wf-step-card-{number} >> text:Waiting for setup"),
-            WAIT,
-        )
-        .unwrap();
+    for job in ["First", "Second"] {
+        app.wait_for_within(&format!("Your help is needed with setup · {job}"), WAIT)
+            .unwrap();
     }
     // Both decisions and the shared MCP setup notice belong to one run.
     app.press_key("mod+shift+d").unwrap();
@@ -2736,32 +2733,30 @@ states:
         .unwrap();
     app.wait_for(action).unwrap();
     app.press(action).unwrap();
-    app.wait_for_within("id:wf-step-card-2 >> text:Done", WAIT)
+    app.press_key("mod+2").unwrap();
+    app.wait_for_within("id:rp-route-stop-1 >> text:Done", WAIT)
         .unwrap();
 
     let finish = if join == "first" { 4 } else { 3 };
     if join == "first" {
-        app.wait_for_within("id:wf-step-card-1 >> text:Stopped", WAIT)
+        app.wait_for_within("id:rp-route-stop-0 >> text:Stopped", WAIT)
             .unwrap();
-        app.wait_for_within("id:wf-step-card-3 >> text:Done", WAIT)
+        app.wait_for_within("id:rp-route-stop-2 >> text:Done", WAIT)
             .unwrap();
-        app.press("id:wf-step-card-1").unwrap();
+        app.press("id:rp-route-stop-0").unwrap();
         assert!(!app.screen().matches("id:wf-mcp-gate").unwrap());
         assert_eq!(fake.prompt_texts(), ["Review B"]);
     } else {
-        app.press("id:wf-step-card-1").unwrap();
+        app.press("id:rp-route-stop-0").unwrap();
         app.wait_for(action).unwrap();
         app.press(action).unwrap();
-        app.wait_for_within("id:wf-step-card-1 >> text:Done", WAIT)
+        app.wait_for_within("id:rp-route-stop-0 >> text:Done", WAIT)
             .unwrap();
         assert_eq!(fake.prompt_texts(), ["Review B", "Review A"]);
     }
-    app.wait_for_within(
-        &format!("id:wf-step-card-{finish} >> text:Needs approval"),
-        WAIT,
-    )
-    .unwrap();
-    app.press(&format!("id:wf-step-card-{finish}")).unwrap();
+    app.wait_for_within("Your review is needed · Finish", WAIT)
+        .unwrap();
+    app.press("Your review is needed · Finish").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
     app.wait_for_within(&format!("Completed 'Reviews' ({finish} steps)"), WAIT)
         .unwrap();
@@ -2818,18 +2813,15 @@ states:
     let mut app = start_with_db(db_path.clone());
     link_project(&mut app, "reviews", &repo);
     start_run(&mut app, "reviews");
-    for number in [1, 2, 3] {
-        app.wait_for_within(
-            &format!("id:wf-step-card-{number} >> text:Needs approval"),
-            WAIT,
-        )
-        .unwrap();
+    for job in ["First", "Second", "Begin"] {
+        app.wait_for_within(&format!("Your review is needed · {job}"), WAIT)
+            .unwrap();
     }
-    app.press("id:wf-step-card-3").unwrap();
+    app.press("Your review is needed · Begin").unwrap();
     app.press("id:wf-approve-gate-btn").unwrap();
     app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
 
-    app.press("id:wf-step-card-2").unwrap();
+    app.press("Your review is needed · Second").unwrap();
     app.press("id:wf-gate-choice-ship").unwrap();
     app.wait_for_within("Saved for resume · Run #1 · Second", WAIT)
         .unwrap();
@@ -2866,7 +2858,21 @@ states:
             note: None
         }
     );
-    // The selected step is already answered. The shortcut can approve the remaining gate.
+    // The shortcut cannot silently answer a different gate.
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("This review is closed. Open the current request in Inbox.")
+        .unwrap();
+    assert_eq!(
+        db.list_held_workflow_runs().unwrap()[0]
+            .1
+            .resume
+            .as_ref()
+            .unwrap()
+            .gate_answers
+            .len(),
+        1
+    );
+    app.press("Your review is needed · First").unwrap();
     app.press_key("mod+enter").unwrap();
     app.wait_for_within("Saved for resume · Run #1 · First", WAIT)
         .unwrap();
@@ -6366,7 +6372,7 @@ fn wait_held(app: &mut App, state: &str, message: &str) {
     );
     assert!(
         screen
-            .matches(&format!("id:wf-run-state-pill >> text:{state}"))
+            .matches(&format!("id:run-footer-summary >> text:{state}"))
             .unwrap()
     );
     assert!(!screen.matches("id:wf-run-steer-input").unwrap());
@@ -6490,11 +6496,8 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
         "Frozen",
         "Stopped before step 'Review': Claude runs through the Fake Claude module, which is turned off in Settings \u{203a} Modules. Turn the module on to resume, or restart fresh.",
     );
-    assert!(
-        app.screen()
-            .matches("id:wf-step-card-1 >> text:Done")
-            .unwrap()
-    );
+    app.press_key("mod+2").unwrap();
+    app.wait_for("id:rp-route-stop-0 >> text:Done").unwrap();
     assert!(fake.prompt_texts().is_empty());
     let held = ProjectDatabase::open(&db_path)
         .unwrap()
@@ -6575,7 +6578,7 @@ fn restart_fresh_starts_a_new_run_and_stops_the_frozen_one() {
     app.press("id:wf-held-restart-fresh").unwrap();
     // The new run starts from its first step and waits at its gate.
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
-    assert!(app.screen().shows("Run #2"));
+    assert!(crate::run_page::activity::name(&app, "id:app-header-subtitle").ends_with(" · Run #2"));
     app.press("id:wf-approve-gate-btn").unwrap();
     app.wait_for_within("Completed 'review-it' (4 steps)", WAIT)
         .unwrap();
@@ -8912,26 +8915,20 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
         wait_until(&mut app, "Helper's first part to start", || {
             fake.state().turn_held
         });
-        app.wait_for_within("id:wf-inspector-subagent-helper-2 >> text:queued", WAIT)
+        app.press("id:rp-technical").unwrap();
+        app.wait_for_within("id:wf-inspector-subagent-helper-2 >> text:/queued/", WAIT)
             .unwrap();
-        let screen = app.screen();
-        assert!(
-            screen
-                .matches("id:wf-inspector-subagent-helper-1 >> text:running")
-                .unwrap()
-        );
-        assert!(
-            screen
-                .matches("id:wf-subagent-status-helper-2 >> text:queued")
-                .unwrap()
-        );
-        assert!(screen.shows("Handing it out."));
-        assert!(screen.shows("Helper (helper-1)"));
-        assert!(screen.shows("Helper (helper-2)"));
-        // Folded, a run quotes its task; what it did shows once it's opened.
-        assert!(screen.shows("First part."));
-        assert!(screen.shows("Second part."));
-        assert!(!screen.shows("Looked at src/lib.rs."));
+        app.wait_for("id:wf-inspector-subagent-helper-1 >> text:/running/")
+            .unwrap();
+        app.press_key("mod+4").unwrap();
+        // Child activity is already in order, with no parent disclosure.
+        app.wait_for("id:rp-log-entry >> text:/Handing it out/")
+            .unwrap();
+        app.wait_for("id:rp-log-entry >> text:/helper-1.*First part/")
+            .unwrap();
+        app.wait_for("id:rp-log-entry >> text:/helper-2.*Second part/")
+            .unwrap();
+        app.wait_for("id:rp-log-entry >> text:/queued/").unwrap();
         // Bruk answered Lead's question about its own tool, and nothing went to the Inbox for it.
         assert_eq!(
             fake.state().bruk_answer,
@@ -8951,10 +8948,9 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
         assert_eq!(Path::new(program), std::env::current_exe().unwrap());
         assert_eq!(args.len(), 2, "{args:?}");
         assert_eq!(args[0], "--bruk-mcp-relay");
-        app.press("role:button[Subagent Helper (helper-1)]")
+        app.wait_for("id:rp-log-entry >> text:/Looked at src/")
             .unwrap();
-        app.wait_for("Looked at src/lib.rs.").unwrap();
-        assert!(app.screen().shows("src/lib.rs"));
+        app.wait_for("id:rp-log-entry >> text:src/lib.rs").unwrap();
         fake.state().release_turn = true;
 
         // Helper's second part asks to reach a host: its Inbox item names it, and Lead, which
@@ -8994,13 +8990,24 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
         app.press("id:wfo-row-delegate").unwrap();
         app.wait_for_within("id:wfo-recent-run-1", WAIT).unwrap();
         app.press("id:wfo-recent-run-1").unwrap();
-        app.wait_for_within("Got reports from Helper (helper-2)", WAIT)
+        app.press_key("mod+4").unwrap();
+        for (id, report) in [
+            (1, "Still running: Helper (helper-2) (running)"),
+            (2, "Reported: Helper (helper-2) (finished)"),
+        ] {
+            let row = format!("id:rp-log-entry >> text:/Got reports from Helper .*helper-{id}/");
+            app.wait_for_within(&row, WAIT).unwrap();
+            app.press(&row).unwrap();
+            assert!(
+                app.screen().texts().iter().any(|s| s.contains(report)),
+                "{:?}",
+                app.screen().texts()
+            );
+            app.press(&row).unwrap();
+        }
+        app.wait_for("id:rp-log-entry >> text:/Both parts are in/")
             .unwrap();
         let screen = app.screen();
-        assert!(screen.shows("Got reports from Helper (helper-1)"));
-        assert!(screen.shows("Still running: Helper (helper-2) (running)"));
-        assert!(screen.shows("Reported: Helper (helper-2) (finished)"));
-        assert!(screen.shows("Both parts are in."));
         let waits = fake.state().waits.clone();
         assert!(waits[0].contains("Still running: `helper-2`"), "{waits:#?}");
         assert!(
@@ -9012,39 +9019,22 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
         // The inspector lists each with its status, time, tokens and cost; the step's totals
         // include them.
         for child in ["helper-1", "helper-2"] {
-            assert!(
-                screen
-                    .matches(&format!(
-                        "id:wf-inspector-subagent-{child} >> text:finished"
-                    ))
-                    .unwrap(),
-                "{child}"
+            let selector = format!(
+                "id:wf-inspector-subagent-{child} >> text:/finished · 0:\\d\\d · 110 tok · \\$0\\.01$/"
             );
             assert!(
-                screen
-                    .matches(&format!(
-                        "id:wf-inspector-subagent-{child} >> text:/^0:\\d\\d \u{b7} 110 tok \u{b7} \\$0\\.01$/"
-                    ))
-                    .unwrap(),
+                screen.matches(&selector).unwrap(),
                 "{child}: {:?}",
                 screen.texts()
             );
         }
         assert!(screen.shows("1270 tok"), "{:?}", screen.texts());
         assert!(screen.shows("$0.05"), "{:?}", screen.texts());
-        // Opened, a run shows what it did, the question it asked, and its report.
-        app.press("role:button[Subagent Helper (helper-2)]")
+        app.press("id:wf-inspector-subagent-helper-2").unwrap();
+        app.wait_for("id:rp-open-entry >> text:/Second part done with the data/")
             .unwrap();
-        app.wait_for("Second part done with the data.").unwrap();
-        let screen = app.screen();
-        assert!(screen.shows("Second part done with the data."));
-        assert!(
-            screen
-                .matches("text:/^Allow Claude's subagent Helper \\(helper-2\\) to reach api\\.example\\.com\\? It waits in the Inbox/")
-                .unwrap(),
-            "{:?}",
-            screen.texts()
-        );
+        app.wait_for("id:rp-log-entry >> text:/Allow Claude's subagent Helper/")
+            .unwrap();
     }
 
     // The run's history keeps what its subagents did with its step: saved, and shown again when
@@ -9068,13 +9058,17 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
     app.press("id:wfo-row-delegate").unwrap();
     app.wait_for_within("id:wfo-recent-run-1", WAIT).unwrap();
     app.press("id:wfo-recent-run-1").unwrap();
-    app.wait_for_within("role:button[Subagent Helper (helper-1)]", WAIT)
+    app.press("id:rp-technical").unwrap();
+    app.press("id:wf-inspector-subagent-helper-1").unwrap();
+    app.wait_for_within(
+        "id:rp-log-entry >> text:/Got reports from Helper .*helper-2/",
+        WAIT,
+    )
+    .unwrap();
+    app.wait_for("id:rp-log-entry >> text:/Looked at src/")
         .unwrap();
-    assert!(app.screen().shows("Got reports from Helper (helper-2)"));
-    app.press("role:button[Subagent Helper (helper-1)]")
+    app.wait_for("id:rp-open-entry >> text:/First part done/")
         .unwrap();
-    app.wait_for("Looked at src/lib.rs.").unwrap();
-    assert!(app.screen().shows("First part done."));
 }
 
 /// A step title long enough that a live permission request's reason wraps in the Inbox's Why
@@ -9444,17 +9438,15 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
     assert_ne!(helper.model.as_deref(), Some("fake-model-1"));
     assert_eq!(helper.model, lead.model);
     assert_eq!(checker.model.as_deref(), Some("fake-model-9"));
-    // Helper's card opens once the run's page shows the run ended: a card opened while the run
-    // was ending folded again as it ended.
-    app.wait_for_within("id:wf-run-state-pill >> text:Succeeded", WAIT)
+    app.wait_for_within("id:run-footer-summary >> text:Succeeded", WAIT)
         .unwrap();
-    app.press("role:button[Subagent Helper (helper-1)]")
+    app.press_key("mod+4").unwrap();
+    app.press("id:rp-log-entry >> text:/Claude doesn't offer the model/")
         .unwrap();
     app.wait_for_within(
-        "Claude doesn't offer the model fake-model-1 that subagent Helper asks for, so it runs on the step's model.",
+        "id:rp-open-entry >> text:/Claude doesn't offer the model fake-model-1 that subagent Helper asks for, so it runs on the step's model./",
         WAIT,
-    )
-    .unwrap();
+    ).unwrap();
 }
 
 // ---- What modules post: Inbox › Setup ----------------------------------------------------------
@@ -9747,7 +9739,9 @@ states:
     );
     assert!(working_dir.contains(LONG_FOLDER), "{working_dir}");
 
-    app.press("id:wf-step-card-1").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-route-stop-0").unwrap();
+    app.press("id:rp-technical").unwrap();
     let inside = |selector: &str| format!("id:wf-inspector-panel >> {selector}");
     let (config, working_dir) = (
         inside(&text_reading(&config)),
@@ -9758,7 +9752,7 @@ states:
 
     for (label, value) in [("Config", &config), ("Working dir", &working_dir)] {
         let label = inside(&format!("text:{label}"));
-        layout.assert_inside(value, "id:wf-inspector-panel");
+        layout.assert_within_sides(value, "id:wf-inspector-panel");
         layout.assert_wraps(value);
         layout.assert_one_line(&label);
         assert!(

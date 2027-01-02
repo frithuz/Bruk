@@ -267,8 +267,6 @@ impl AppStateMut<'_> {
             }
         }
         let key = ("api-gateway".to_owned(), "Release prep".to_owned());
-        self.run_views.workflow_run_selected_step =
-            self.run_views.workflow_runs_detail[&key].active_step_index;
         self.run_views.active_workflow_run_key = key;
         self.refresh_demo_runs();
     }
@@ -403,9 +401,6 @@ fn change(
                     };
                     queue.finish_item_run(work, run.run_number, outcome);
                 }
-            }
-            if shown && s.run_views.active_workflow_run_key == key {
-                s.run_views.workflow_run_selected_step = view.active_step_index;
             }
             s.refresh_demo_runs();
             crate::run_page::history::invalidate();
@@ -653,10 +648,10 @@ pub(crate) fn pause(id: &str) {
     });
 }
 
-pub(crate) fn steer(id: &str, picked: Option<usize>, instruction: &str) -> bool {
+pub(crate) fn steer(id: &str, picked: usize, instruction: &str) -> bool {
     change(id, |w, _, _, shell| {
         let row = w.view.active_step_index;
-        if picked.is_some_and(|p| p != row)
+        if picked != row
             || w.view.execution_state != State::Running
             || instruction.trim().is_empty()
         {

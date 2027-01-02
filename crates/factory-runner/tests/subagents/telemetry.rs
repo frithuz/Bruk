@@ -207,6 +207,9 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
             fs::write(file, format!("{source}PRIVATE_AGENT_CANARY\n")).unwrap();
         }
         let mut req = fixture.request(Duration::from_secs(10));
+        // Change the project catalog on restart without changing
+        // files in the checkout where approval was requested.
+        req.use_isolated_worktrees = true;
         if reopen {
             revised = factory_workflows::events::agent_sha256(
                 &req.catalog,
@@ -291,7 +294,8 @@ fn a_recovered_workflow_links_queued_children_and_generation_to_the_original_tra
             journal
                 .commit(&session, &state, Phase::Held, disk.as_ref(), &[])
                 .unwrap();
-            assert!(!fixture.repo.join("tried").exists());
+            assert_ne!(state.working_dir, fixture.repo);
+            assert!(!state.working_dir.join("tried").exists());
         } else {
             assert_eq!(
                 outcome,

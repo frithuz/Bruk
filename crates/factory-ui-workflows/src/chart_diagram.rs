@@ -19,15 +19,13 @@ fn name(path: &NodePath) -> String {
     }
 }
 
-/// `badges` holds validation problems in the editor, or visit status when
-/// drawing a frozen run. Only the editor supplies a layout callback.
-pub fn canvas(
-    prefix: &'static str,
+/// Show the editable workflow with validation badges on the affected states.
+pub(crate) fn canvas(
     diagram: &Diagram,
     selected: &NodePath,
     select: impl Fn(NodePath) + Clone + 'static,
     badges: &BTreeMap<NodePath, String>,
-    move_card: Option<fn(NodePath, bool)>,
+    move_card: fn(NodePath, bool),
 ) -> AnyElement {
     let viewport = element_ref();
     let content = element_ref();
@@ -54,7 +52,7 @@ pub fn canvas(
     for (i, card) in diagram.cards.iter().enumerate() {
         let path = card.path.clone();
         let chosen = path == *selected;
-        let id = format!("{prefix}-state-{}", name(&path));
+        let id = format!("wfe-state-{}", name(&path));
         let mut kind = card.kind.clone();
         if card.lane {
             kind = format!("Lane · {kind}");
@@ -97,7 +95,7 @@ pub fn canvas(
                         .text_color(palette::text_muted()),
                 ),
         );
-        if let Some(move_card) = move_card.filter(|_| !path.is_empty()) {
+        if !path.is_empty() {
             for (up, symbol, action) in [(true, "↑", "up"), (false, "↓", "down")] {
                 let target = path.clone();
                 heading = heading.child(
@@ -138,7 +136,7 @@ pub fn canvas(
             let anchor = element_ref();
             panel = panel
                 .element_ref(&anchor)
-                .test_id(&format!("{prefix}-selected"))
+                .test_id("wfe-selected")
                 // All three refs need their mounted geometry before a
                 // keyboard or route selection can reveal the new card.
                 .on_layout(move |_: &Bounds<Points>| reveal(viewport, content, anchor));
@@ -219,7 +217,7 @@ pub fn canvas(
     }
     scroll()
         .element_ref(&viewport)
-        .test_id(&format!("{prefix}-diagram-scroll"))
+        .test_id("wfe-diagram-scroll")
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))

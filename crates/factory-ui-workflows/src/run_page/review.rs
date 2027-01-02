@@ -1,7 +1,7 @@
 //! A request is addressed by the waiting row and the original gate,
 //! independent of the active job and tab.
 use super::*;
-use crate::workflow_run as legacy;
+use super::{controls, technical};
 use factory_types::GateChoice;
 use factory_ui_common::review::Surface;
 use factory_workflows::RunStepStatus;
@@ -10,6 +10,9 @@ use factory_workflows::RunStepStatus;
 struct Review {
     run: String,
     row: usize,
+    // The row can stay selected from dispatch to completion. Reload
+    // local files when it settles even if no review gate is involved.
+    status: RunStepStatus,
     pending: bool,
     gate: Option<String>,
     choices: Vec<GateChoice>,
@@ -32,6 +35,7 @@ impl Review {
             Some(Self {
                 run: page.id.get(),
                 row,
+                status: step.status,
                 pending,
                 gate: step.gate_id.clone(),
                 choices: step.gate_choices.clone(),
@@ -100,7 +104,7 @@ impl Review {
             store::artifacts::Source::Step {
                 run: self.run,
                 row: self.row,
-                gate: self.gate.clone().filter(|_| self.pending),
+                gate: self.gate.clone(),
             },
             blocked,
         ));
@@ -108,19 +112,12 @@ impl Review {
             && let Some(target) = self.target
         {
             for choice in self.choices.iter().filter(|c| !c.files.is_empty()) {
-                area = area.child(legacy::gate_choice_files(choice));
+                area = area.child(controls::gate_choice_files(choice));
             }
             area = area.child(factory_ui_common::review::controls(
                 target,
                 blocked,
                 inside.unwrap_or(Surface::Inspector),
-            ));
-        } else if self.pending && store::demo_mode() {
-            area = area.child(legacy::review_gate_answers(
-                self.row,
-                self.gate.clone(),
-                &self.choices,
-                blocked,
             ));
         }
         if let Some(id) = self.gate
@@ -209,13 +206,16 @@ pub(super) fn requests(page: Page, row: Memo<Option<usize>>) -> impl IntoElement
         .child(dynamic(move || {
             start.with(|gate| {
                 gate.as_ref()
-                    .map(|g| legacy::start_gate_card(g).into_element())
+                    .map(|g| controls::start_gate_card(g).into_element())
             })
         }))
         .child(dynamic(move || {
             callout
                 .get()
-                .map(|(title, message)| legacy::next_callout_card(&title, &message).into_element())
+                .filter(|(_, message)| !message.trim().is_empty())
+                .map(|(title, message)| {
+                    technical::next_callout_card(&title, &message).into_element()
+                })
         }))
         .child(each(
             move || requests.get(),

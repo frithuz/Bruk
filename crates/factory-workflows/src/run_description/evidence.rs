@@ -14,7 +14,7 @@ pub(super) fn part(diagram: &Diagram, path: &NodePath) -> Option<String> {
 }
 
 fn present(s: &str) -> Option<&str> {
-    (!s.trim().is_empty()).then_some(s)
+    (!matches!(s.trim(), "" | "—")).then_some(s)
 }
 
 struct Identity<'a> {
@@ -92,7 +92,10 @@ impl Description {
                     "approval_gate" => Some("You".to_owned()),
                     "shell_command" => present(who.machine).map(str::to_owned),
                     "agent_task" => {
-                        match (present(who.provider), present(who.name).or(who.configured)) {
+                        match (
+                            present(who.provider),
+                            present(who.name).or_else(|| who.configured.and_then(present)),
+                        ) {
                             (Some(provider), Some(name))
                                 if agents.get(provider).is_some_and(|names| names.len() > 1)
                                     && provider != name =>
@@ -170,6 +173,17 @@ impl Description {
     }
 }
 
+// A single unconditional hop can lead to a failure that was
+// decided earlier. Reporting it successfully isn't a failed check.
+fn is_decision(card: &Card, edge: &Edge) -> bool {
+    edge.guard.is_some()
+        || card.edges.iter().any(|other| {
+            other.trigger == edge.trigger
+                && other.invoke_id == edge.invoke_id
+                && other.index != edge.index
+        })
+}
+
 fn consequence(
     chart: Option<&Diagram>,
     outcome: Option<&Outcome>,
@@ -191,6 +205,7 @@ fn consequence(
         let returns = matches!(edge.targets.as_slice(), [target]
             if earlier(&qualify(&taken.frame, target)));
         result.adverse = edge.trigger == "onDone"
+            && is_decision(card, edge)
             && (ends_in_failure(scope, edge)
                 || result.exit_code.is_some_and(|code| {
                     code != 0 && check_failed(scope, card, edge, code, returns)
@@ -306,12 +321,7 @@ fn reason<'a>(
         {
             continue;
         }
-        let alternatives = card
-            .edges
-            .iter()
-            .filter(|e| e.trigger == edge.trigger && e.invoke_id == edge.invoke_id)
-            .count();
-        if alternatives > 1 || edge.guard.is_some() || edge.trigger == "onError" {
+        if is_decision(card, edge) || edge.trigger == "onError" {
             attempt = event.attempt.as_deref();
             if let Some(words) = edge.route_words() {
                 decision = Some(format!("{} — {words}", card.title));

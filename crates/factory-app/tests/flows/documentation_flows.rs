@@ -933,3 +933,73 @@ fn narrow_pages_wrap_prose_and_scroll_tables_and_code_independently() {
             < Layout::of(app.screen()).edges("id:docs-article").top
     );
 }
+
+#[test]
+fn run_guide_shortcuts_and_old_palette_terms_open_the_same_views() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(tmp.path().join("factory.db"));
+    app.press("id:sidebar-workflow-1-release-prep").unwrap();
+    app.wait_for("id:rp-story-scroll").unwrap();
+    for (key, command, query, target) in [
+        ("mod+2", "run-route-map", "route map", "id:rp-route-scroll"),
+        ("mod+3", "run-timeline", "timeline", "id:rp-timeline-scroll"),
+        ("mod+4", "run-activity", "output", "id:rp-log-heading"),
+        ("mod+5", "run-changes", "diff", "id:rp-change-scroll"),
+    ] {
+        palette(&mut app, query, command);
+        app.wait_for(target).unwrap();
+        app.press_key("mod+1").unwrap();
+        app.wait_for("id:rp-story-scroll").unwrap();
+        app.press_key(key).unwrap();
+        app.wait_for(target).unwrap();
+        palette(&mut app, "story", "run-story");
+        app.wait_for("id:rp-story-scroll").unwrap();
+    }
+    app.press_key("mod+k").unwrap();
+    app.type_text("label:Search commands", "find in activity")
+        .unwrap();
+    assert!(!app.screen().matches("id:palette-run-find").unwrap());
+    // Escape clears a nonempty search first.
+    app.press_keys(&["escape", "escape"]).unwrap();
+    assert!(!app.screen().matches("id:command-palette").unwrap());
+    app.press_key("mod+4").unwrap();
+    palette(&mut app, "find in activity", "run-find");
+    app.wait_for("id:rp-find").unwrap();
+    app.press_key("z").unwrap();
+    assert_eq!(app.screen().input_text("id:rp-find").unwrap(), Some("z"));
+}
+
+#[test]
+fn find_in_the_view_menu_belongs_to_the_front_activity_window() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(tmp.path().join("factory.db"));
+    let view = ApplicationMenu::watch(&mut app, "View");
+    app.press("id:sidebar-workflow-1-release-prep").unwrap();
+    app.wait_for("id:rp-story-scroll").unwrap();
+    let find = "Find in Activity…";
+    assert!(!view.enabled(find));
+    view.choose(&mut app, "Activity");
+    app.wait_for("id:rp-log-heading").unwrap();
+    assert!(view.enabled(find));
+    if app.screen().matches("id:rp-find").unwrap() {
+        app.press("id:rp-filter-toggle").unwrap();
+    }
+    assert!(!app.screen().matches("id:rp-find").unwrap());
+
+    // A separate reader window has its own Find shortcut. Leaving
+    // Activity open behind it must not redirect the keystroke.
+    palette(&mut app, "documentation", "documentation");
+    app.wait_for("id:docs-article").unwrap();
+    assert!(!view.enabled(find));
+    app.press_key("mod+f").unwrap();
+    app.press_key("i").unwrap();
+    assert_eq!(app.screen().input_text(SEARCH).unwrap(), Some("i"));
+    app.press_window_close("documentation").unwrap();
+    app.wait_for("id:rp-log-heading").unwrap();
+    assert!(!app.screen().matches("id:rp-find").unwrap());
+
+    view.choose(&mut app, find);
+    app.wait_for("id:rp-find").unwrap();
+    app.press_key("a").unwrap();
+    assert_eq!(app.screen().input_text("id:rp-find").unwrap(), Some("a"));
+}

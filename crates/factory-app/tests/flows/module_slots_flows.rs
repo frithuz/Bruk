@@ -1,6 +1,6 @@
 //! Headless Native Shell UI tests for the places modules put their declarative views in Bruk's
 //! window (BRUK-84): a section of the sidebar under Projects for the selected project, a tab of
-//! the run view beside Output and Diff, and panels of the step inspector, in the run view and the
+//! the run page beside the view switcher, and panels of the step inspector, in the run view and the
 //! Workflow Editor, for the kinds of step they name. Each carries its module's badge, and a view
 //! that fails shows its error in its own card while the rest of the window carries on.
 //!
@@ -223,12 +223,10 @@ fn a_wait_that_fails_after_a_press_whose_view_was_drawn_again_names_the_press() 
     );
 }
 
-/// A module's view landing leaves the run's canvas as it is (BRUK-256): its step cards, its tabs
-/// and the Output tab stay in place, and a press sent as the view lands goes where it was sent.
-/// Selecting a step changes how its card looks and which step the Output tab shows, and leaves the
-/// cards and tabs in place too.
+/// The toolbar, route controls and module commands stay in place as
+/// a module redraws or a different step becomes selected (BRUK-256).
 #[test]
-fn a_module_view_landing_leaves_the_runs_canvas_in_place() {
+fn a_module_view_landing_leaves_the_run_controls_in_place() {
     let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
@@ -236,33 +234,35 @@ fn a_module_view_landing_leaves_the_runs_canvas_in_place() {
     app.wait_for(COVERAGE_TAB).unwrap();
 
     let recount = format!("{COST_CARD}-action-recount");
+    app.tab_to(&recount);
     let cost_drawn = |event: &AppEvent| {
         *event
             == AppEvent::ModuleViewDrawn {
                 view: "acme.insights/cost".to_owned(),
             }
     };
-    app.keeps_pressables("id:wf-run-canvas", |app| {
+    app.keeps_pressables("id:rp-content", |app| {
         app.press(&recount).unwrap();
         wait_for_event(app, cost_drawn);
     })
     .unwrap();
     app.wait_for("Recounted 1 times").unwrap();
 
-    app.keeps_pressables("id:wf-run-diagram", |app| {
-        app.press("id:wf-step-card-2").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.keeps_pressables("id:rp-map", |app| {
+        app.press("id:rp-route-stop-1").unwrap();
     })
     .unwrap();
-    app.keeps_pressables("id:wf-run-tabs", |app| {
-        app.press("id:wf-step-card-3").unwrap();
+    app.keeps_pressables("id:rp-toolbar", |app| {
+        app.press("id:rp-route-stop-2").unwrap();
     })
     .unwrap();
     app.wait_for("Cost of Fix until tests pass").unwrap();
 
-    // Pressed as the view lands, the Diff tab opens.
+    // Pressed as the view lands, Changes opens.
     app.press(&recount).unwrap();
-    app.press_now("id:wf-tab-diff").unwrap();
-    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
+    app.press_key_now("mod+5").unwrap();
+    app.wait_for("id:rp-toggle-files").unwrap();
     app.wait_for("Recounted 2 times").unwrap();
 }
 
@@ -276,6 +276,7 @@ fn a_module_view_landing_leaves_the_command_palettes_rows_in_place() {
     open_release_prep_run(&mut app);
     app.wait_for(COVERAGE_TAB).unwrap();
     app.press_key("mod+k").unwrap();
+    app.type_text("label:Search commands", "coverage").unwrap();
     app.wait_for("id:palette-tab-acme-insights-coverage")
         .unwrap();
 
@@ -339,18 +340,20 @@ fn a_sidebar_section_shows_its_view_for_the_selected_project_and_folds_away() {
 }
 
 #[test]
-fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_step() {
+fn a_module_tab_shows_its_view_for_the_selected_step() {
     let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     open_release_prep_run(&mut app);
 
     app.wait_for(COVERAGE_TAB).unwrap();
-    assert!(app.screen().matches("role:tablist[Run details]").unwrap());
-    app.tab_to("id:wf-tab-output");
-    app.press_key("right").unwrap();
-    assert!(app.screen().selected("id:wf-tab-diff").unwrap());
-    app.press_key("right").unwrap();
+    assert!(
+        app.screen()
+            .matches("role:tablist[Module run views]")
+            .unwrap()
+    );
+    app.tab_to(COVERAGE_TAB);
+    app.press_key("space").unwrap();
     app.wait_for("Coverage at Fix until tests pass").unwrap();
     assert!(app.screen().selected(COVERAGE_TAB).unwrap());
     assert!(app.screen().matches(COVERAGE_CARD).unwrap());
@@ -360,19 +363,17 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
             .unwrap()
     );
     // It reads the selected step's output through the workspace service.
-    let demo = factory_workflows::WorkflowRunViewData::sample_release_prep();
-    assert!(app.screen().shows(&format!(
-        "{} output entries read",
-        demo.steps[2].transcript.len()
-    )));
+    // The demo includes the failing test and a second try.
+    assert!(app.screen().shows("6 output entries read"));
 
     // Selecting another step draws it again, for that step.
-    app.press("id:wf-step-card-1").unwrap();
+    app.press("id:rp-module-step").unwrap();
+    app.press("role:option[1. Gather changes]").unwrap();
     app.wait_for("Coverage at Gather changes").unwrap();
     // Selecting a step draws every view the window shows again. The command palette's rows stay in
     // place as each one lands (BRUK-256).
 
-    // Output (⌘1) leaves the tab; the command palette switches back to it.
+    // Story (⌘1) leaves the tab; the command palette switches back to it.
     app.press_key("mod+1").unwrap();
     app.wait_for_gone("Coverage at Gather changes", Duration::from_secs(5))
         .unwrap();
@@ -386,66 +387,33 @@ fn a_run_tab_sits_beside_output_and_diff_and_shows_its_view_for_the_selected_ste
     app.wait_for("Coverage at Gather changes").unwrap();
 }
 
-/// The run page's lower panel, under the divider between the diagram and the tabs (BRUK-915).
-const DETAIL_PANEL: &str = "id:wf-run-detail-panel";
-/// The run page's upper panel, holding the workflow diagram (BRUK-915).
-const DIAGRAM_PANEL: &str = "id:wf-run-diagram-panel";
-
-/// A module's tab shows its view only inside the run page's lower panel, with the tab bar and
-/// Output and Diff, and keeps it there when the divider moves (BRUK-915).
+/// The module card lives in the same reading area as Story and
+/// Changes and survives resizing the inspector.
 #[test]
-fn a_run_tabs_view_shows_only_inside_the_lower_panel_of_the_run_split() {
+fn a_modules_view_stays_in_the_run_reading_area_when_resized() {
     let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     open_release_prep_run(&mut app);
-    app.wait_for(COVERAGE_TAB).unwrap();
-    app.wait_for(DETAIL_PANEL).unwrap();
-
-    let layout = Layout::of(app.screen());
-    layout.assert_inside("id:wf-run-tabs", DETAIL_PANEL);
-    layout.assert_within_sides("id:wf-attempt-banner", DETAIL_PANEL);
-    assert!(layout.edges("id:wf-attempt-banner").top >= layout.edges(DETAIL_PANEL).top);
-
-    app.press("id:wf-tab-diff").unwrap();
-    app.wait_for("id:wf-run-diff-toggle-all").unwrap();
-    let layout = Layout::of(app.screen());
-    layout.assert_within_sides("id:wf-run-diff-toggle-all", DETAIL_PANEL);
-    assert!(layout.edges("id:wf-run-diff-toggle-all").top >= layout.edges(DETAIL_PANEL).top);
-
+    app.press_key("mod+5").unwrap();
+    app.wait_for("id:rp-toggle-files").unwrap();
     app.press(COVERAGE_TAB).unwrap();
     app.wait_for("Coverage at Fix until tests pass").unwrap();
-    assert_eq!(app.screen().count(COVERAGE_CARD).unwrap(), 1);
-    let card_in_panel = |app: &App| {
+    app.tab_to("id:split-Step inspector divider");
+    for key in ["left", "right"] {
+        app.press_key(key).unwrap();
+        assert!(app.screen().selected(COVERAGE_TAB).unwrap());
+        assert_eq!(app.screen().count(COVERAGE_CARD).unwrap(), 1);
         let layout = Layout::of(app.screen());
-        let (card, panel) = (layout.edges(COVERAGE_CARD), layout.edges(DETAIL_PANEL));
-        layout.assert_inside("id:wf-run-tabs", DETAIL_PANEL);
-        layout.assert_within_sides(COVERAGE_CARD, DETAIL_PANEL);
-        assert!(
-            card.top >= panel.top,
-            "the module view {card:?} starts above the lower panel {panel:?}"
-        );
-        assert!(
-            card.top >= layout.edges("id:wf-run-tabs").bottom,
-            "the module view {card:?} should sit under the tab bar"
-        );
-        assert!(
-            card.top >= layout.edges(DIAGRAM_PANEL).bottom,
-            "the module view {card:?} should be below the diagram's panel"
-        );
-    };
-    card_in_panel(&app);
-
-    app.tab_to("id:split-Run diagram divider");
-    app.press_key("down").unwrap();
-    app.press_key("down").unwrap();
-    assert!(app.screen().selected(COVERAGE_TAB).unwrap());
-    assert_eq!(app.screen().count(COVERAGE_CARD).unwrap(), 1);
-    card_in_panel(&app);
+        layout.assert_within_sides(COVERAGE_CARD, "id:rp-module");
+        assert!(layout.edges(COVERAGE_CARD).top >= layout.edges("id:rp-toolbar").bottom);
+    }
+    app.press_key("escape").unwrap();
+    app.wait_for("id:rp-toggle-files").unwrap();
 }
 
 #[test]
-fn turning_a_modules_tab_off_leaves_the_run_view_on_output() {
+fn turning_a_modules_tab_off_restores_the_main_view() {
     let (_modules, _insights) = with_run_insights();
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
@@ -466,13 +434,13 @@ fn turning_a_modules_tab_off_leaves_the_run_view_on_output() {
         .unwrap();
     app.press_key("mod+w").unwrap();
 
-    // Its tab, panels and section leave the window, and the run view shows Output again.
+    // Its tab, panels and section leave the window, and the run view shows Story again.
     app.wait_for_gone(COVERAGE_TAB, wait).unwrap();
-    assert!(app.screen().selected("id:wf-tab-output").unwrap());
+    assert!(app.screen().selected("id:rp-story").unwrap());
     assert!(!app.screen().matches(COVERAGE_CARD).unwrap());
     assert!(!app.screen().matches(COST_CARD).unwrap());
     assert!(!app.screen().matches(SECTION).unwrap());
-    app.wait_for("npm test").unwrap();
+    app.wait_for("id:rp-story-scroll").unwrap();
 }
 
 #[test]
@@ -487,7 +455,8 @@ fn inspector_panels_show_for_the_kinds_of_step_they_name_in_the_run_and_the_edit
     assert!(app.screen().matches(COST_CARD).unwrap());
     assert!(app.screen().matches(&format!("{COST_CARD}-badge")).unwrap());
     assert!(app.screen().shows("A step of kind agent_task"));
-    assert!(app.screen().shows("Run usage"));
+    app.press("id:rp-technical").unwrap();
+    app.wait_for("Run usage").unwrap();
     assert!(!app.screen().matches(GATE_CARD).unwrap());
 
     // A panel's controls call the module back with the step they're for.
@@ -496,7 +465,9 @@ fn inspector_panels_show_for_the_kinds_of_step_they_name_in_the_run_and_the_edit
     app.wait_for("Recounted Fix until tests pass.").unwrap();
 
     // Step 4 is an approval gate: Gate notes in place of Agent cost.
-    app.press("id:wf-step-card-4").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-all-parts").unwrap();
+    app.press("id:rp-route-stop-3").unwrap();
     app.wait_for("Notes on Review gate").unwrap();
     assert!(app.screen().matches(GATE_CARD).unwrap());
     assert!(!app.screen().matches(COST_CARD).unwrap());
@@ -533,7 +504,8 @@ fn a_panel_that_fails_shows_its_error_in_its_card_and_the_inspector_carries_on()
     assert!(app.screen().shows("the billing API is down"));
     assert!(app.screen().matches(&format!("{COST_CARD}-badge")).unwrap());
     // The rest of the inspector and the window carry on.
-    assert!(app.screen().shows("Run usage"));
+    app.press("id:rp-technical").unwrap();
+    app.wait_for("Run usage").unwrap();
     assert!(app.screen().shows("Cost $0.84"));
     app.wait_for("Deploys for api-gateway").unwrap();
 

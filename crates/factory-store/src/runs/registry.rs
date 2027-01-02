@@ -111,6 +111,13 @@ fn same_database(
 }
 
 impl ActiveRunRecord {
+    /// Time from earlier segments plus the current monotonic clock.
+    /// The interval between pausing and resuming is outside both.
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.earlier_ms
+            .saturating_add(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
     /// Whether the run was started in the Bruk whose database is `db`: one process can hold
     /// more than one Bruk (tests do), and only a Bruk's own runs are its to stop or wait for.
     pub(crate) fn started_in(&self, db: Option<&Arc<Mutex<ProjectDatabase>>>) -> bool {

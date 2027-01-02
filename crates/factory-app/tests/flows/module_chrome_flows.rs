@@ -362,7 +362,7 @@ fn module_chrome_follows_what_the_window_shows() {
     );
 
     app.press("id:wf-header-search").unwrap();
-    app.wait_for("Switch to Diff tab").unwrap();
+    app.wait_for("label:Search commands").unwrap();
     // The command list only mounts the rows near its viewport.
     app.type_text("label:Search commands", "report").unwrap();
     app.wait_for("Open Run Report").unwrap();
@@ -636,11 +636,14 @@ fn a_long_workflow_name_and_branch_leave_the_run_views_controls_in_a_narrow_wind
     layout.assert_one_line("id:app-header-subtitle");
     for control in [
         "id:wf-header-search",
-        "id:wf-header-stop",
         "id:wf-header-edit",
         "id:module-toolbar-acme-deploy-deploys",
     ] {
         layout.assert_inside(control, header);
+    }
+    for control in ["id:wf-header-pause", "id:wf-header-stop"] {
+        layout.assert_inside(control, "id:rp-toolbar");
+        layout.assert_inside(control, "id:rp-page");
     }
     layout.assert_one_line("id:wf-header-edit >> text:Edit Workflow");
     assert!(

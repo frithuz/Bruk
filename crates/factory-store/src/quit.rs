@@ -133,10 +133,7 @@ pub(crate) fn stop_runs(why: Interruption) -> usize {
                     view.run_number = record.run_number;
                     view
                 });
-                let duration_ms = record.earlier_ms.saturating_add(
-                    u64::try_from(record.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                );
-                record.interrupted(run_id, view, duration_ms, now, why)
+                record.interrupted(run_id, view, record.elapsed_ms(), now, why)
             })
             .collect()
     });

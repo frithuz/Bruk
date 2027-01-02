@@ -138,6 +138,7 @@ pub(super) fn verify(app: &mut Headless, host: &ModuleHost, db: &ProjectDatabase
     press(app, "id:sidebar-workflows-1")?;
     press(app, "id:wfo-row-self-host")?;
     press(app, "id:wfo-recent-run-1")?;
+    press(app, "id:rp-technical")?;
     app.wait_for_within(RUN_BUTTON, LIMIT)
         .map_err(|_| "trace action in the run's sidebar")?;
     check(app, &format!("traces/{}", host.telemetry.opaque("run", id)))?;
@@ -152,6 +153,8 @@ pub(super) fn verify(app: &mut Headless, host: &ModuleHost, db: &ProjectDatabase
     press(app, "id:sidebar-workflows-1")?;
     press(app, "id:wfo-row-self-host")?;
     press(app, "id:wfo-recent-run-1")?;
+    app.wait_for_within("id:wf-run-details", LIMIT)
+        .map_err(|_| "technical details after disabling viewer")?;
     app.wait_for_gone(BUTTON, LIMIT)
         .map_err(|_| "disabled trace action")
 }

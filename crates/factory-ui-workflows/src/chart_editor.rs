@@ -243,12 +243,11 @@ pub fn workflow_editor_view() -> impl IntoElement {
                     messages.push_str(&words::message(editor, issue));
                 }
                 let diagram = canvas(
-                    "wfe",
                     &session.diagram,
                     editor.selected(),
                     model::select,
                     &badges,
-                    Some(model::move_card),
+                    model::move_card,
                 );
                 body = body
                     .flex_row()

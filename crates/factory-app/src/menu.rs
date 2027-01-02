@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 
 use factory_config::{PreferencesTab, ProjectSettingsTab};
 use factory_module_api::commands::{CommandSource, ModuleMenu};
+use factory_store::run_page::{self as nav, Screen};
 use factory_store::{ModuleMenuEntry, ModuleRunTab};
 use factory_types::ProjectId;
-use factory_workflows::{RunDetailTab, RunExecutionState};
+use factory_workflows::RunExecutionState;
 use nsh_core::{
     desktop::{MenuRole, WindowMode},
     element::{
@@ -39,6 +40,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) on_workflows: bool,
     pub(crate) on_workflow_editor: bool,
     pub(crate) on_workflow_run: bool,
+    pub(crate) in_activity: bool,
     pub(crate) inspector_visible: bool,
     pub(crate) has_queued_issues: bool,
     pub(crate) can_pause_run: bool,
@@ -56,9 +58,8 @@ pub(crate) struct MenuSnapshot {
 pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
     let demo_mode = store::demo_mode();
     let sidebar_visible = store::sidebar_visible();
-    let is_full_screen = main_window()
-        .state()
-        .is_some_and(|state| state.mode == WindowMode::FullScreen);
+    let window = main_window().state();
+    let is_full_screen = window.is_some_and(|state| state.mode == WindowMode::FullScreen);
     let recent_projects = store::recent_projects();
     let has_projects = !recent_projects.is_empty();
     let has_selected_project = store::selected_project().is_some();
@@ -109,6 +110,9 @@ pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
         on_workflows,
         on_workflow_editor,
         on_workflow_run,
+        in_activity: on_workflow_run
+            && window.is_some_and(|state| state.focused)
+            && matches!(nav::screen(), Screen::Activity(_)),
         inspector_visible,
         has_queued_issues,
         can_pause_run,
@@ -244,11 +248,6 @@ fn edit_menu() -> MenuItem {
             MenuItem::role(MenuRole::Copy),
             MenuItem::role(MenuRole::Paste),
             MenuItem::role(MenuRole::SelectAll),
-            MenuItem::separator(),
-            MenuItem::new("Find…").shortcut("mod+f").disabled(true),
-            MenuItem::new("Find in Run Output")
-                .shortcut("alt+mod+f")
-                .disabled(true),
         ],
     )
 }
@@ -285,23 +284,19 @@ fn view_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .shortcut("mod+k")
             .on_select(toggle_command_palette),
         MenuItem::separator(),
-        MenuItem::new("Output")
-            .shortcut("mod+1")
-            .disabled(!snapshot.on_workflow_run)
-            .on_select(|| store::set_workflow_run_tab(RunDetailTab::Output)),
-        MenuItem::new("Diff")
-            .shortcut("mod+2")
-            .disabled(!snapshot.on_workflow_run)
-            .on_select(|| store::set_workflow_run_tab(RunDetailTab::Diff)),
-        MenuItem::new("Logs").shortcut("mod+3").disabled(true),
+    ];
+    items.extend(factory_ui_workflows::run_page::view_menu_items(
+        snapshot.on_workflow_run,
+    ));
+    items.extend([
+        factory_ui_workflows::run_page::find_menu_item(snapshot.in_activity),
         MenuItem::separator(),
-        MenuItem::new("Wrap Transcript Lines").disabled(true),
         // Use `on_select` instead of `MenuRole::ToggleFullScreen` so AppKit's
         // `windowsMenu` stays attached to the `Window` submenu.
         MenuItem::new(full_screen_label)
             .shortcut("ctrl+cmd+f")
             .on_select(move || toggle_full_screen(is_full_screen)),
-    ];
+    ]);
     items.extend(from_modules_group(snapshot, ModuleMenu::View));
     MenuItem::submenu("View", items)
 }
@@ -479,16 +474,16 @@ fn from_modules_header() -> MenuItem {
 /// under a header, each running its module's command; nothing when there are none. Modules can't
 /// add items anywhere else.
 fn from_modules_group(snapshot: &MenuSnapshot, menu: ModuleMenu) -> Vec<MenuItem> {
-    // The `View` menu switches to the modules' run view tabs first, as it does to Output and Diff.
+    // List a module's run tabs before its other commands.
     let tabs: Vec<MenuItem> = match menu {
         ModuleMenu::View => snapshot
             .module_run_tabs
             .iter()
             .map(|tab| {
-                let target = RunDetailTab::Module(tab.reference());
+                let target = Screen::Module(tab.reference());
                 MenuItem::new(tab.title.clone())
                     .disabled(!(snapshot.on_workflow_run && tab.available))
-                    .on_select(move || store::set_workflow_run_tab(target.clone()))
+                    .on_select(move || nav::open(target.clone()))
             })
             .collect(),
         _ => Vec::new(),
@@ -750,6 +745,7 @@ pub(crate) mod tests {
             on_workflows: false,
             on_workflow_editor: false,
             on_workflow_run: false,
+            in_activity: false,
             inspector_visible: true,
             has_queued_issues: true,
             can_pause_run: false,

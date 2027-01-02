@@ -519,7 +519,11 @@ fn missing_or_awkward_words_fall_back_to_the_title_and_you_takes_are() {
     let s = d.story(&r, 500);
     assert!(s.now.text().contains("You are working on “Implement fix”"));
     assert!(s.past.text().contains("Codex finished “Implement fix”"));
-    assert!(!d.headline(&r).text.contains("DO THIS"));
+    assert!(
+        d.headline(&r)
+            .text
+            .starts_with("You are working on “Implement fix”")
+    );
     r.chart = None;
     assert!(d.story(&r, 500).now.text().contains("Implement fix"));
 }

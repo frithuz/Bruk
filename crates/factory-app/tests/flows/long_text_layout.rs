@@ -351,34 +351,11 @@ fn a_text_is_split_into_paragraphs_that_keep_the_blank_lines_before_them() {
 mod runs {
     use super::*;
     use crate::run_page::{self as fixture, activity, change, route};
-    use factory_store as store;
-    use factory_ui_workflows::run_page::{run_page_view, view_menu_items};
     use factory_workflows::{
         RunExecutionState, WorkflowRunViewData,
         output::{Failure, StoragePause},
     };
-    use nsh_core::element::desktop::{MenuItem, set_application_menu, window};
     use tempfile::TempDir;
-
-    #[component]
-    fn RunFrame() -> impl IntoElement {
-        use factory_ui_kit::sidebar::SidebarSize;
-        global::<SidebarSize>().set(SidebarSize::Large);
-        factory_ui_kit::palette::Theme::default().apply(factory_app::tokens_for_appearance(
-            &store::appearance_settings(),
-        ));
-        let mut items = view_menu_items(true);
-        items.push(factory_ui_workflows::run_page::find_menu_item(true));
-        items.push(
-            MenuItem::new("Inspector")
-                .shortcut("alt+mod+i")
-                .on_select(store::toggle_workflow_run_inspector),
-        );
-        set_application_menu(vec![MenuItem::submenu("View", items)]);
-        window()
-            .id("layout")
-            .content(|| factory_app::shell_with(run_page_view(), view))
-    }
 
     fn frame(run: WorkflowRunViewData, scale: f32) -> (TempDir, App) {
         let dir = fixture::setup(run);
@@ -388,18 +365,30 @@ mod runs {
 
     fn saved(dir: &TempDir, run: String, scale: f32) -> App {
         let file = dir.path().join("factory.db");
+        let number = {
+            let db = factory_core::ProjectDatabase::open(&file).unwrap();
+            let mut prefs = db.load_preferences().unwrap().unwrap_or_default();
+            prefs.appearance.monospace_font_size = 14;
+            db.save_preferences(&prefs).unwrap();
+            db.get_workflow_run_by_id(&run)
+                .unwrap()
+                .unwrap()
+                .view
+                .run_number
+        };
         let mut app = start_window_with(
-            Root::new::<RunFrame>(|| ()),
-            move || {
-                store::init_with_database_path(&file, factory_runner::LocalRunner);
-                store::set_monospace_font_size(14);
-                store::open_workflow_run_by_id(&run);
+            factory_app::root_with_db_path(file),
+            || {
+                global::<factory_ui_kit::sidebar::SidebarSize>()
+                    .set(factory_ui_kit::sidebar::SidebarSize::Large)
             },
             move |config| {
                 config.environment.font_scale = scale;
                 config.environment.reduce_motion = true;
             },
         );
+        app.press("id:sidebar-run-history-1").unwrap();
+        app.press(&format!("id:runs-row-{number}")).unwrap();
         app.wait_for("id:rp-headline").unwrap();
         app
     }
@@ -436,6 +425,11 @@ mod runs {
             let (_dir, mut app) = frame(busy(), scale);
             for (width, height) in [(1360., 920.), (960., 640.)] {
                 resize(&mut app, width, height);
+                let header = Layout::of(app.screen());
+                let shortcut = "id:wf-header-search >> text:⌘K";
+                header.assert_one_line(shortcut);
+                header.assert_inside(shortcut, "id:wf-header-search");
+                header.assert_inside("id:wf-header-edit", "id:app-header");
                 for (key, content) in [
                     ("mod+1", "id:rp-story-scroll"),
                     ("mod+2", "id:rp-route-scroll"),

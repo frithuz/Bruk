@@ -1,7 +1,7 @@
 //! Display just the selected occurrence. A dispatch can reuse a step
 //! row, so never lend that row's current settings to a previous try.
+use super::technical;
 use super::*;
-use crate::workflow_run as legacy;
 use chrono::{DateTime, Local};
 use factory_workflows::{
     RunStepStatus as Status, StepTranscriptEntry as Entry,
@@ -140,7 +140,7 @@ impl Facts {
                                 facts.description.push(format!("What it does · {words}"));
                             }
                             if let Some(next) = d.upcoming.steps.iter().find(|n| n.path == *path) {
-                                if !next.required {
+                                if next.conditional() {
                                     facts.status = "Possible next step".into()
                                 }
                                 facts.description.extend(next.after_join.clone());
@@ -528,7 +528,7 @@ fn technical(page: Page, facts: Memo<Facts>) -> impl IntoElement {
                 view()
                     .gap(px(14.))
                     .min_w(px(0.))
-                    .child(legacy::run_details_section())
+                    .child(technical::run_details_section())
                     .child(dynamic(move || {
                         page.run.with(|r| {
                             facts.with(|facts| {
@@ -563,8 +563,8 @@ fn technical(page: Page, facts: Memo<Facts>) -> impl IntoElement {
                                         .iter()
                                         .any(|s| !s.is_empty())
                                     {
-                                        col =
-                                            col.child(legacy::inspector_agent_section(step, r, i));
+                                        col = col
+                                            .child(technical::inspector_agent_section(step, r, i));
                                     }
                                     let git = &step.git;
                                     if [
@@ -577,7 +577,7 @@ fn technical(page: Page, facts: Memo<Facts>) -> impl IntoElement {
                                     .iter()
                                     .any(|s| !s.is_empty())
                                     {
-                                        col = col.child(legacy::inspector_git_section(step));
+                                        col = col.child(technical::inspector_git_section(step));
                                     }
                                     let p = &step.progress;
                                     if p.loop_label.is_some()
@@ -586,20 +586,21 @@ fn technical(page: Page, facts: Memo<Facts>) -> impl IntoElement {
                                         || !p.tokens.is_empty()
                                         || p.cost_micros > 0
                                     {
-                                        col = col.child(legacy::inspector_progress_section(step));
+                                        col =
+                                            col.child(technical::inspector_progress_section(step));
                                     }
                                     if !step.inputs.is_empty() {
-                                        col = col.child(legacy::inspector_inputs_section(step))
+                                        col = col.child(technical::inspector_inputs_section(step))
                                     }
                                     if !step.outputs.is_empty() {
-                                        col = col.child(legacy::inspector_outputs_section(step))
+                                        col = col.child(technical::inspector_outputs_section(step))
                                     }
                                 }
                                 if r.usage.tokens > 0
                                     || r.usage.spent_micros > 0
                                     || r.usage.cost_unreported
                                 {
-                                    col = col.child(legacy::run_usage_card(r))
+                                    col = col.child(technical::run_usage_card(r))
                                 }
                                 col.into_element()
                             })

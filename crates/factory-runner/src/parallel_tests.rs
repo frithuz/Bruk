@@ -435,7 +435,7 @@ fn held_report(events: &[RunnerEvent]) -> RunHoldReport {
         .expect("the run was held")
 }
 
-/// What each lane of the run changed, as the Diff tab shows it: the paths, by lane id.
+/// Changed paths recorded for each lane ID.
 fn lane_diffs(events: &[RunnerEvent]) -> Vec<(String, Vec<String>)> {
     let mut view = WorkflowRunViewData::starting("repo", "Wf", 1);
     for event in events {
@@ -499,7 +499,7 @@ fn two_writing_lanes(marks: &Path) -> Vec<State> {
 
 /// Two writing lanes each work in a copy of their own, and what each changed comes into the
 /// run's worktree at the join: the step after the block finds both, and reads what each changed.
-/// The Diff tab shows each lane's changes, and the kept lanes' copies are gone.
+/// Each lane's changes remain on record after the copies are gone.
 #[test]
 fn two_writing_lanes_merge_into_the_runs_worktree() {
     let project = Project::new(two_writing_lanes);

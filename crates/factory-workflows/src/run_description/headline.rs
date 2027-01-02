@@ -251,6 +251,9 @@ impl Description {
         let mut text = match (actor, phrase) {
             (Some("You"), Some(words)) => format!("You are {words}"),
             (Some(who), Some(words)) => format!("{who} is {words}"),
+            (Some("You"), None) if !visit.title.is_empty() => {
+                format!("You are working on “{}”", visit.title)
+            }
             (Some(who), None)
                 if visit.kind == "agent_task"
                     && view

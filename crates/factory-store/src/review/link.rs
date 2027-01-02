@@ -1,9 +1,9 @@
 //! Follow a request by its occurrence, never the current workflow slot.
-use super::{Target, acknowledgement, reject, target, with_request};
+use super::{Target, reject, target, with_request};
 use crate::{ActiveView, active_view, run_page as nav};
 use factory_runner_api::ReviewFailure;
 use factory_workflows::changes::Coverage;
-use nsh_core::{element::untracked, prelude::*};
+use nsh_core::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Original {
@@ -63,7 +63,7 @@ impl Target {
         }
     }
 
-    fn return_to_run(&self) {
+    pub(crate) fn open_in_run(&self) {
         batch(|| {
             if active_view() != ActiveView::WorkflowRun
                 || crate::audit::active_run_id().as_ref() != Some(&self.run)
@@ -74,38 +74,20 @@ impl Target {
                 && crate::audit::active_run_id().as_ref() == Some(&self.run)
             {
                 nav::switch(nav::main_view());
-                nav::select(Some(nav::Selection::Gate(self.gate.clone())));
-                acknowledgement(self);
+                nav::inspect(nav::Selection::Gate(self.gate.clone()));
             }
         });
     }
 }
 
-#[derive(Clone, Default)]
-struct Receipt(Option<Target>);
-
-/// Only a newly accepted local answer should move the reader. The Inbox
-/// may already have auto-selected its next item in the same update.
-pub fn watch_inbox_answers() {
-    let last = global::<Receipt>();
-    let initial = last.get_untracked().0;
-    effect(move || {
-        if let Some(t) = last.get().0
-            && Some(&t) != initial.as_ref()
-            && untracked(active_view) == ActiveView::Inbox
-        {
-            untracked(|| t.return_to_run());
-        }
-    });
-}
-
 pub(super) fn accepted(t: &Target, from_inbox: bool) {
-    if from_inbox {
-        global::<Receipt>().set(Receipt(Some(t.clone())));
-    } else if active_view() == ActiveView::WorkflowRun
-        && crate::audit::active_run_id().as_ref() == Some(&t.run)
-        && nav::reviewing_from_inbox(&t.gate)
+    // Keep the reader at the request they answered even when the Inbox
+    // auto-selects another question as it removes the accepted request.
+    if from_inbox
+        || (active_view() == ActiveView::WorkflowRun
+            && crate::audit::active_run_id().as_ref() == Some(&t.run)
+            && nav::reviewing_from_inbox(&t.gate))
     {
-        t.return_to_run();
+        t.open_in_run();
     }
 }

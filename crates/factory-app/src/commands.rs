@@ -2,7 +2,7 @@
 //! the menu bar's, each available where its menu item is, with the same shortcut.
 
 use factory_module_api::commands::KeyShortcut;
-use factory_workflows::RunDetailTab;
+use factory_store::run_page as nav;
 
 use crate::{
     menu::{self, MenuSnapshot},
@@ -26,7 +26,11 @@ impl From<store::run_page::Command> for BuiltinCommand {
     fn from(action: store::run_page::Command) -> Self {
         Self::new(action.id, action.label, action.perform)
             .shortcut(action.shortcut)
-            .keywords(&["run", "view"])
+            .keywords(match action.id {
+                "run-activity" => &["run", "view", "output", "transcript", "calls"],
+                "run-changes" => &["run", "view", "diff", "review"],
+                _ => &["run", "view"],
+            })
     }
 }
 
@@ -182,16 +186,15 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
         );
     }
     if snapshot.on_workflow_run {
-        commands.extend([
-            BuiltinCommand::new("tab-output", "Switch to Output tab", || {
-                store::set_workflow_run_tab(RunDetailTab::Output);
-            })
-            .shortcut("mod+1"),
-            BuiltinCommand::new("tab-diff", "Switch to Diff tab", || {
-                store::set_workflow_run_tab(RunDetailTab::Diff);
-            })
-            .shortcut("mod+2"),
-        ]);
+        commands.extend(
+            nav::COMMANDS
+                .into_iter()
+                .chain(nav::FOCUS_COMMANDS)
+                .map(BuiltinCommand::from),
+        );
+        if snapshot.in_activity {
+            commands.push(nav::FIND.into());
+        }
     }
     if snapshot.can_pause_run {
         commands.push(
@@ -247,11 +250,7 @@ mod tests {
             .map(|shortcut| KeyShortcut::parse(shortcut).unwrap().as_str().to_owned())
             .collect();
         let commands = builtin_commands(&snapshot);
-        assert!(
-            commands
-                .iter()
-                .any(|command| command.title == "Switch to Diff tab")
-        );
+        assert!(commands.iter().any(|command| command.title == "Changes"));
         for command in &commands {
             if let Some(shortcut) = command.shortcut {
                 let normal = KeyShortcut::parse(shortcut).unwrap();
@@ -273,7 +272,7 @@ mod tests {
         snapshot.has_queued_issues = false;
         let ids: Vec<&str> = builtin_commands(&snapshot).iter().map(|c| c.id).collect();
         assert!(!ids.contains(&"work-queue"), "{ids:?}");
-        assert!(!ids.contains(&"tab-diff"), "{ids:?}");
+        assert!(!ids.contains(&"run-changes"), "{ids:?}");
         assert!(!ids.contains(&"start-next"), "{ids:?}");
         assert!(ids.contains(&"open-project"), "{ids:?}");
     }

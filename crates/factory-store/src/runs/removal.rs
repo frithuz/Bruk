@@ -124,7 +124,6 @@ fn forget(db: &Mutex<ProjectDatabase>, deleted: &RunRemovalImpact) {
             views.workflow_runs_detail.remove(&key);
             if views.active_workflow_run_key == key {
                 views.active_workflow_run_key = Default::default();
-                views.workflow_run_selected_step = 0;
                 if s.shell.active_view == ActiveView::WorkflowRun {
                     s.shell.active_view = ActiveView::RunHistory;
                     s.runs_overview.open_for(deleted.project_id);

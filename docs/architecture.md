@@ -373,9 +373,9 @@ event from the moment the app starts ([Building](building.md#tests)).
 
 - `factory-app` brings together Workspace and chat (`factory-ui-chat`), Project Settings and
   Work Queue (`factory-ui-projects`), and workflows and run history (`factory-ui-workflows`).
-  These crates share the held-back banners, run form and status colors through
-  `factory-ui-common` so editing one view crate leaves the others cached. Only the editor and
-  run detail use the chart diagram, so it stays in `factory-ui-workflows`.
+  They share review controls, the run form and status colors through `factory-ui-common`.
+  The editor owns its diagram. The run page draws its route from the frozen definition and
+  recorded transitions.
 - The store and views depend on `factory-runner-api` so Cargo can reuse them when a worker
   changes. `factory-app` supplies `factory_runner::LocalRunner` when it initializes each store,
   including headless ones. The store keeps it in that app's nsh runtime and passes it to
@@ -422,18 +422,53 @@ The store maintains one ordered `run_events` history beside the saved view in
 journal boundaries share the durable checkpoint transaction. A quit or crash can interrupt a
 run while leaving a usable checkpoint. Stopping a held run ends it explicitly.
 
-`factory_runner_api::run_view_from_history` folds a run's events with
-`apply_runner_event_to_view_data`, from the view a run starts with, and gives its saved view. Only
-what the run view does on its own, rather than through an event, is left out: steering in the run
-header changes its view at once, before the run's own events say so. Approve there only answers
-the run's gate, and its view follows the run's events from there, as it does when the gate is
-approved in the Inbox.
+The live receiver and `factory_runner_api::run_view_from_history` apply the same events.
+`factory_workflows::run_description::Description` groups visits by full invocation path,
+distinguishes tries by attempt ID and indexes transcript entries by their own IDs. Story,
+Route map, Timeline, Activity and Changes share those identities. A row number alone cannot
+identify a retry. Session navigation in `factory-store` keeps a selected try independent of
+the running step, the steering recipient and the operator’s last choice of main view.
 
-The history keeps step and subagent transcripts. `RunnerEvent::for_history` strips content from
-`DiffUpdated` and `LaneDiffUpdated` while keeping paths and line counts. This avoids duplicating
-an entire changing diff on every edit. The saved view keeps the latest diff.
+The interpreter records the edges it took in each frame of the frozen workflow. The description
+uses that record to explain a route and the frozen graph to show possible next steps. Authored
+phrases travel with the diagram and stay outside the execution digest. Missing evidence in older
+runs stays unknown. A clock segment ends on pause or interruption, so a restart cannot turn time
+away into work. Historical ranges use completed, timed tries of the same path and kind in other
+finished runs of the same workflow and project.
 
-Removing a project removes its run records and events. Interrupted runs retain their history.
+A review binds a project, run, gate occurrence, checkout snapshot and required file versions.
+The Inbox and run page submit through `factory_store::review`. The runner or held checkpoint
+accepts a single answer. Resume and recovery recheck approval and custom choices against the
+original versions before using a deferred answer. Opening a newer diff cannot replace a missing
+original. A standard request for changes remains available when verification fails. Only the
+shipped Local feature manual editing step accepts a changed checkout for reinspection. Its
+policy comes from the frozen execution digest and invocation path. Required file checks still
+apply.
+
+### Output and retention
+
+Run events keep previews and the redacted patches for reviews and the final diff. The changing
+legacy diff events keep only paths and counts in history. The runner redacts each tool stream
+across writes before publishing or saving any part. Full results and reported edits live in
+private files outside the checkout. SQLite indexes their chunks by run, entry, stream and
+generation. Receipt order is independent of the order in which the streaming redactor releases
+safe chunks. A quiet pipe cannot delay saves from a busy one. The journal confirms the expected
+chunk count and completion state. Activity pages through the bytes on demand and distinguishes
+a partial save from expiry or a read error.
+
+Slow writes block the producer. A failed write stops new dispatches while running work drains.
+The runner keeps a bounded queue of unsaved chunks, records any loss and checkpoints the pause
+with completed work. Resume retries storage. If the checkpoint itself failed, recovery must
+resolve outstanding effects before the run can continue.
+
+Log retention counts from success, failure or Stop, including failures eligible for Retry Step.
+Recovery restores elapsed time from the checkpoint. For expiry it uses the recorded end time
+or the receipt of an older finish event. An unknown end date cannot trigger automatic expiry.
+Live, held, paused and interrupted runs keep their results. Manual cleanup rechecks eligibility
+before removal. Both policies preserve previews, history, reviews and the final diff. Deleting
+a run retires its number and retains aggregate usage. Run deletion, project removal and reset
+remove the associated output. A durable removal queue lets the next open finish interrupted
+file cleanup.
 
 ### A run's status
 

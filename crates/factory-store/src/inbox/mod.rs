@@ -690,20 +690,6 @@ pub fn inbox_answer_review(id: &str, action: ReviewAction<'_>) {
         }
     });
     let Some(decision) = decision else { return };
-    if crate::demo_mode()
-        && let Some(req) = inbox_selected_pending()
-        && let Some(run_id) = crate::demo::runs::run_id(&req.project_name, req.run_number)
-    {
-        let note = inbox_note_draft();
-        crate::demo::runs::review(
-            &run_id,
-            None,
-            Some(id),
-            matches!(action, ReviewAction::Approve),
-            Some(&note),
-        );
-        return;
-    }
     if let Some(t) = crate::review::target(id) {
         crate::review::submit(&t, decision.answer().expect("review"));
     } else {
@@ -792,11 +778,21 @@ pub fn inbox_secondary_deny_shortcut() {
 }
 
 pub fn inbox_open_selected_run() {
-    if let Some(AttentionRequestBody::Conversation { run_id, .. }) =
-        inbox_selected_pending().map(|r| r.body)
-    {
-        crate::runs::view::open_workflow_run_by_id(&run_id);
-        return;
+    if let Some(selected) = inbox_selected_pending() {
+        match selected.body {
+            AttentionRequestBody::Conversation { run_id, .. } => {
+                crate::runs::view::open_workflow_run_by_id(&run_id);
+                return;
+            }
+            AttentionRequestBody::Review(_) => {
+                if let Some(t) = crate::review::target(&selected.id) {
+                    t.open_in_run();
+                    main_window().focus();
+                    return;
+                }
+            }
+            _ => {}
+        }
     }
     let target = inbox().with(|s| {
         let id = s.inbox_selected_id.as_deref()?;

@@ -18,7 +18,7 @@ pub struct ChatSettingsChange {
     pub chat_id: String,
     /// Which agent changed which files, and what Keep and Undo do.
     pub message: String,
-    /// How each file changed, as the Diff tab shows a file.
+    /// File previews for the settings review.
     pub diffs: Vec<DiffFileChange>,
 }
 

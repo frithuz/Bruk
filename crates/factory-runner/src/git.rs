@@ -168,9 +168,9 @@ impl RunDiffBase {
     }
 }
 
-/// Everything changed in `working_dir` since `base`, the baseline commit or tree, as
-/// [`DiffFileChange`] cards for the Diff tab: commits made since, staged and unstaged changes,
-/// deleted files, and new files git doesn't ignore.
+/// Preview changes in `working_dir` since the baseline commit or tree `base`.
+/// Include commits, staged and unstaged changes, deletions and new files Git tracks
+/// or would add.
 ///
 /// New files are shown by marking them to be added (`git add --intent-to-add`) in a scratch
 /// copy of the repository's index at `scratch_index`, so nothing is written to the repository's

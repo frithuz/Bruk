@@ -4084,7 +4084,7 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
     // The run view says so.
     assert_eq!(view.execution_state, RunExecutionState::TimedOut);
     assert_eq!(view.steps[1].status, RunStepStatus::TimedOut);
-    assert_eq!(view.status_pill_label(), "Timed out");
+    assert_eq!(view.status_text(), "Timed out");
     assert_eq!(
         view.subtitle,
         "Timed out at step 'Step work': Claude sent nothing for 300 ms"
@@ -4380,7 +4380,7 @@ fn a_signed_out_turn_holds_its_run_as_needing_sign_in_and_retry_step_runs_it_aga
     // The run view says so.
     assert_eq!(view.execution_state, RunExecutionState::NeedsSignIn);
     assert_eq!(view.steps[1].status, RunStepStatus::NeedsSignIn);
-    assert_eq!(view.status_pill_label(), "Needs sign-in");
+    assert_eq!(view.status_text(), "Needs sign-in");
     assert_eq!(
         view.subtitle,
         "Needs sign-in at step 'Step work': Claude isn't signed in"
@@ -4831,7 +4831,7 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
                 && note.contains("Retry Step")),
         "{notes:?}"
     );
-    assert_eq!(view.status_pill_label(), "Frozen");
+    assert_eq!(view.status_text(), "Frozen");
 }
 
 // ---- Changes to the agents' settings, hooks or rules (BRUK-154) ------------------------------
@@ -4989,7 +4989,7 @@ fn a_step_that_changes_the_agents_settings_holds_the_run_before_its_next_agent_s
             assert_eq!(pending.change.files[0].diff.additions, 1, "{case}");
 
             assert_eq!(view.execution_state, RunExecutionState::SettingsChanged);
-            assert_eq!(view.status_pill_label(), "Agent settings changed", "{case}");
+            assert_eq!(view.status_text(), "Agent settings changed", "{case}");
             assert_eq!(
                 view.subtitle,
                 "Agent settings changed before step 'Step next': Claude changed the agents' settings in step 'Step change'"

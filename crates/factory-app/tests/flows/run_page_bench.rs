@@ -121,25 +121,32 @@ fn measure(view: WorkflowRunViewData) {
         app.wait_for("id:runs-row-1").unwrap();
         let start = Instant::now();
         app.press("id:runs-row-1").unwrap();
-        app.wait_for("id:wf-run-tabs").unwrap();
+        app.wait_for("id:rp-story-scroll").unwrap();
         paint.push(start.elapsed().as_micros());
-        for tab in ["id:wf-tab-diff", "id:wf-tab-output"] {
+        // Keep the same pair of pointer interactions as the old
+        // Diff and Output tabs. Activity opens at its newest row.
+        for control in ["id:rp-look", "id:rp-activity"] {
             let start = Instant::now();
-            app.press(tab).unwrap();
+            app.press(control).unwrap();
             events.push(start.elapsed().as_micros());
         }
-        for delta in [10.; 10].into_iter().chain([-10.; 10]) {
+        for delta in [-10.; 10].into_iter().chain([10.; 10]) {
             let start = Instant::now();
-            app.scroll("id:wf-run-detail-panel", px(delta)).unwrap();
+            app.scroll("id:rp-activity-list", px(delta)).unwrap();
             scroll.push(start.elapsed().as_micros());
         }
+        // Returning to the same run retains the detail screen. Make
+        // each warm opening comparable with the first opening.
+        app.press_key("mod+1").unwrap();
+        app.wait_for("id:rp-story-scroll").unwrap();
     }
+    eprintln!("Changes, Activity pairs (µs) {events:?}");
     let cold = paint.remove(0);
     paint.sort_unstable();
     events.sort_unstable();
     scroll.sort_unstable();
     println!(
-        "{name} (µs): cold {cold}, warm median {}, tab event median {} max {}, scroll median {} max {}",
+        "{name} (µs): cold {cold}, warm median {}, view event median {} max {}, scroll median {} max {}",
         paint[2],
         events[events.len() / 2],
         events.last().unwrap(),

@@ -1,4 +1,4 @@
-//! The run view: the run each workflow shows, its steps and tabs, and pausing, steering, stopping
+//! The run view: the run each workflow shows, its steps, and pausing, steering, stopping
 //! and approving it.
 
 use std::collections::BTreeMap;
@@ -34,8 +34,6 @@ pub(crate) struct RunViews {
     pub(crate) workflow_run_slots: BTreeMap<(String, String), String>,
     /// Unshown live views and simulated history, by run ID.
     pub(crate) background_run_views: BTreeMap<String, WorkflowRunViewData>,
-    pub(crate) workflow_run_selected_step: usize,
-    pub(crate) workflow_run_tab: RunDetailTab,
     pub(crate) workflow_run_inspector_visible: bool,
     /// Steps waiting for the user before their session opens (their agent couldn't start MCP
     /// servers they need, or didn't open the session in time), by run id and step index.
@@ -49,8 +47,7 @@ pub(crate) fn run_views() -> Signal<RunViews> {
 
 impl RunViews {
     /// Applies one of run `run_id`'s events to its view, and gives the view: its workflow's run
-    /// view (`run_key`) while that shows the run, else its view in the background. The open run
-    /// view's selected step follows the run.
+    /// view (`run_key`) while that shows the run, else its view in the background.
     pub(crate) fn apply_run_event(
         &mut self,
         run_key: &(String, String),
@@ -88,9 +85,6 @@ impl RunViews {
                 .or_insert_with(|| WorkflowRunViewData::empty(project, workflow))
         };
         apply_runner_event_to_view_data(view, event);
-        if shown && self.active_workflow_run_key == *run_key {
-            self.workflow_run_selected_step = view.active_step_index;
-        }
         view
     }
 
@@ -167,7 +161,7 @@ impl RunViews {
     /// still going keeps its own view (and its events keep going there) instead of sharing this
     /// one. Only a run someone started to watch (`open_run_view`) opens the run view on itself; a
     /// run started in the background, as the work queue starts them, leaves the run view that is
-    /// open, and its selected step and tab, where they are.
+    /// open, where it is.
     pub(crate) fn give_started_run_its_view(
         &mut self,
         shell: &mut Shell,
@@ -176,6 +170,19 @@ impl RunViews {
         view: WorkflowRunViewData,
         open_run_view: bool,
     ) {
+        // A queue dispatch must never replace a run someone is reading,
+        // even when both use the same workflow and the same step names.
+        if !open_run_view
+            && shell.active_view == ActiveView::WorkflowRun
+            && &self.active_workflow_run_key == run_key
+            && self
+                .workflow_run_slots
+                .get(run_key)
+                .is_some_and(|id| id != run_id)
+        {
+            self.background_run_views.insert(run_id.to_owned(), view);
+            return;
+        }
         if let Some(previous) = self
             .workflow_run_slots
             .insert(run_key.clone(), run_id.to_owned())
@@ -189,8 +196,6 @@ impl RunViews {
         self.workflow_runs_detail.insert(run_key.clone(), view);
         if open_run_view {
             self.active_workflow_run_key = run_key.clone();
-            self.workflow_run_selected_step = 0;
-            self.workflow_run_tab = RunDetailTab::Output;
             shell.active_view = ActiveView::WorkflowRun;
         }
     }
@@ -242,10 +247,7 @@ impl RunViews {
         if let Some(selection) = crate::run_page::selection() {
             crate::run_page::module_row(run, &selection).filter(|i| *i < run.steps.len())
         } else {
-            Some(
-                self.workflow_run_selected_step
-                    .min(run.steps.len().checked_sub(1)?),
-            )
+            Some(run.active_step_index.min(run.steps.len().checked_sub(1)?))
         }
     }
 
@@ -388,12 +390,7 @@ pub fn open_workflow_run_by_id(run_id: &str) {
                             (project_id, key)
                         }
                     };
-                    views.workflow_run_selected_step = views
-                        .workflow_runs_detail
-                        .get(&key)
-                        .map_or(0, |view| view.active_step_index);
                     views.active_workflow_run_key = key;
-                    views.workflow_run_tab = RunDetailTab::Output;
                     core.selected_project = Some(project_id);
                     shell.expanded_projects.insert(project_id);
                     shell.active_view = ActiveView::WorkflowRun;
@@ -450,38 +447,29 @@ pub fn active_workflow_run_key() -> (String, String) {
     run_views().with(|s| s.active_workflow_run_key.clone())
 }
 
-pub fn workflow_run_selected_step() -> usize {
-    run_views().with(|s| s.workflow_run_selected_step)
-}
-
 pub fn select_workflow_run_step(index: usize) {
-    core().with_untracked(|core| {
-        run_views().update(|run_views| {
-            let len = run_views.active_workflow_run_clone(core).steps.len();
-            if len > 0 {
-                run_views.workflow_run_selected_step = index.min(len - 1);
-            }
+    use crate::run_page::{Active, Selection, select};
+    use factory_workflows::run_description::{Description, StepKey};
+    if let Some(selected) = Active.with_untracked(|run| {
+        let step = run.steps.get(index)?;
+        Some(match Description::from_view(run).at_row(index) {
+            Some(v) => Selection::Visit(v.id.clone()),
+            None if step.node_path.is_empty() => Selection::Step(StepKey::Row(index)),
+            None => Selection::Step(StepKey::Path(step.node_path.clone())),
         })
-    });
-}
-
-/// The run view's tab: the one people chose, or *Output* while that is a module's tab that isn't
-/// in the tab bar (its module turned off, its `when` no longer holding).
-pub fn workflow_run_tab() -> RunDetailTab {
-    match run_views().with(|s| s.workflow_run_tab.clone()) {
-        RunDetailTab::Module(reference)
-            if !crate::module_views::module_run_tab_available(&reference) =>
-        {
-            RunDetailTab::Output
-        }
-        tab => tab,
+    }) {
+        select(Some(selected));
     }
 }
 
+/// Follow an explicit legacy link without changing the session's main view.
 pub fn set_workflow_run_tab(tab: RunDetailTab) {
-    run_views().update(|s| {
-        s.workflow_run_tab = tab;
-    });
+    use crate::run_page::{self as nav, Activity, Screen};
+    match tab {
+        RunDetailTab::Output => nav::open(Screen::Activity(Activity::All)),
+        RunDetailTab::Diff => nav::changes(),
+        RunDetailTab::Module(reference) => nav::open(Screen::Module(reference)),
+    }
 }
 
 pub fn workflow_run_inspector_visible() -> bool {
@@ -630,19 +618,13 @@ pub fn stop_workflow_run() {
     }
 }
 
-/// Steers the step the run view has selected. With several steps running at once (BRUK-175), the
-/// note goes to that one, which has to be one of them; otherwise to the one that runs.
-pub fn steer_workflow_run_step(instruction: &str) -> bool {
-    steer_to(None, instruction)
-}
-
-pub(crate) fn steer_to(picked: Option<usize>, instruction: &str) -> bool {
+/// Send only to the exact running row resolved from the chosen attempt.
+pub(crate) fn steer_to(step_index: usize, instruction: &str) -> bool {
     if let Some(id) = demo::shown_id() {
-        return demo::steer(&id, picked, instruction);
+        return demo::steer(&id, step_index, instruction);
     }
     let mut sent = false;
     let mut control = None;
-    let mut to_step = None;
     batch(|| {
         shell().update(|shell| {
             run_views().update(|run_views| {
@@ -651,26 +633,19 @@ pub(crate) fn steer_to(picked: Option<usize>, instruction: &str) -> bool {
                     .get(&run_views.active_workflow_run_key)
                     .cloned()
                     .zip(run_views.active_run().map(|run| run.control));
-                let step_index = picked.unwrap_or(run_views.workflow_run_selected_step);
                 let (project, workflow) = run_views.active_workflow_run_key.clone();
                 let run = run_views.ensure_workflow_run_mut(&project, &workflow);
-                let running = run.running_steps();
-                if running > 1 || picked.is_some() {
-                    let selected_runs = run
-                        .steps
-                        .get(step_index)
-                        .is_some_and(|step| step.status == RunStepStatus::Running);
-                    if !selected_runs {
-                        shell.status_message = Some(format!(
-                            "{running} steps are running: pick the one to steer"
-                        ));
-                        return;
-                    }
-                    to_step = Some(step_index);
+                if !run
+                    .steps
+                    .get(step_index)
+                    .is_some_and(|step| step.status == RunStepStatus::Running)
+                {
+                    shell.status_message = Some("Pick a running step to steer".into());
+                    return;
                 }
                 // A live runner records the redacted note when the agent
                 // accepts it. The fixture simulates its own transcript.
-                let result = if picked.is_some() && active_control.is_some() {
+                let result = if active_control.is_some() {
                     if instruction.trim().is_empty()
                         || run.execution_state.is_held()
                         || run.execution_state.is_terminal()
@@ -684,13 +659,7 @@ pub(crate) fn steer_to(picked: Option<usize>, instruction: &str) -> bool {
                 };
                 match result {
                     Ok(()) => {
-                        let target = to_step.or_else(|| {
-                            run.steps
-                                .iter()
-                                .position(|step| step.status == RunStepStatus::Running)
-                        });
-                        control = active_control.map(|(id, handle)| (id, handle, target));
-                        run_views.workflow_run_tab = RunDetailTab::Output;
+                        control = active_control;
                         shell.status_message = Some(format!(
                             "Sent steering instruction to step {}",
                             step_index + 1
@@ -704,16 +673,10 @@ pub(crate) fn steer_to(picked: Option<usize>, instruction: &str) -> bool {
             })
         })
     });
-    if let Some((id, handle, target)) = control {
-        let mut event = audit::request("steer", "step");
-        if let Some(index) = target {
-            event = event.field("step_index", index.to_string());
-        }
+    if let Some((id, handle)) = control {
+        let event = audit::request("steer", "step").field("step_index", step_index.to_string());
         audit::record(&id, event);
-        match to_step {
-            Some(step_index) => handle.push_steering_to(step_index, instruction.to_owned()),
-            None => handle.push_steering(instruction.to_owned()),
-        }
+        handle.push_steering_to(step_index, instruction.to_owned());
     }
     sent
 }
@@ -780,7 +743,7 @@ pub fn workflow_run_waiting_review_steps() -> Vec<usize> {
     })
 }
 
-/// Approves the selected step's review gate, or the only waiting gate when another step is selected.
+/// Approves the selected step's review gate, or the only one if no step was selected.
 pub fn approve_selected_workflow_run_review_gate() {
     let Ok(shown) = crate::review::displayed_gate() else {
         set_status_message("This step is no longer awaiting approval. Select a pending review.");
@@ -796,48 +759,14 @@ pub fn approve_selected_workflow_run_review_gate() {
         }
         return;
     }
-    let selected = workflow_run_selected_step();
-    let waiting = workflow_run_waiting_review_steps();
-    match waiting.as_slice() {
+    match workflow_run_waiting_review_steps().as_slice() {
         [] => {}
-        [only] => approve_workflow_run_review_gate(*only),
-        _ if waiting.contains(&selected) => approve_workflow_run_review_gate(selected),
-        _ => set_status_message("Several steps need approval. Pick the step to approve."),
-    }
-}
-
-/// Approves the review gate shown on the step's card.
-pub fn approve_workflow_run_review_gate(step_index: usize) {
-    decide_workflow_run_review_gate(step_index, None, None);
-}
-
-/// Answers the step's review gate with one of its own choices.
-pub fn choose_at_workflow_run_review_gate(step_index: usize, choice: &str) {
-    decide_workflow_run_review_gate(step_index, None, Some(choice));
-}
-
-pub fn decide_workflow_run_review_gate(
-    step_index: usize,
-    presented: Option<&str>,
-    choice: Option<&str>,
-) {
-    if let Some(id) = demo::shown_id() {
-        if choice.is_none() {
-            demo::review(&id, Some(step_index), presented, true, None);
+        [only] => {
+            if let Some(id) = crate::audit::active_run_id() {
+                crate::review::by_row(&id, *only, None, None);
+            }
         }
-        return;
-    }
-    let run = run_views().with_untracked(|views| {
-        views
-            .workflow_run_slots
-            .get(&views.active_workflow_run_key)
-            .cloned()
-            .or_else(|| {
-                held_runs().with_untracked(|h| views.shown_held_run(h).map(|r| r.saved.id.clone()))
-            })
-    });
-    if let Some(run) = run {
-        crate::review::by_row(&run, step_index, presented, choice);
+        _ => set_status_message("Several steps need approval. Pick the step to approve."),
     }
 }
 

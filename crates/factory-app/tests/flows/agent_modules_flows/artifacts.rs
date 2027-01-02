@@ -231,7 +231,8 @@ states:
     app.wait_for_within("id:wfo-row-report", WAIT).unwrap();
     app.press("id:wfo-row-report").unwrap();
     app.press("id:wfo-recent-run-1").unwrap();
-    app.press("id:wf-step-card-1").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.press("id:rp-route-stop-0").unwrap();
     app.wait_for_within(&label, WAIT).unwrap();
     let review = format!("role:button[Review retry… · {label}]");
     app.wait_for(&review).unwrap();

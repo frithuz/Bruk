@@ -3558,11 +3558,16 @@ states:
     }
 
     fn assert_checkout_held(events: &[RunnerEvent], reason: &str) {
+        use factory_workflows::run_facts::RunFact;
+
         assert!(
             matches!(events, [
                 RunnerEvent::RunStarted { branch_name, is_isolated_worktree: false, .. },
                 RunnerEvent::ChartStarted { .. },
+                RunnerEvent::Recorded { fact: context },
+                RunnerEvent::Recorded { fact: route },
                 RunnerEvent::RunHeld { report },
+                RunnerEvent::Recorded { fact: end },
                 RunnerEvent::RunFinished {
                     status: RunExecutionState::Frozen,
                     workflow_started: false,
@@ -3570,6 +3575,9 @@ states:
                     summary, ..
                 }
             ] if branch_name.is_empty()
+                && matches!(context.as_ref(), RunFact::ContextV1 { .. })
+                && matches!(route.as_ref(), RunFact::RouteV1 { .. })
+                && matches!(end.as_ref(), RunFact::SegmentEndV1 {status: RunExecutionState::Frozen, ..})
                 && report.resume.is_none()
                 && report.checkout_attempts == Some(4)
                 && summary.contains(reason)
@@ -4297,7 +4305,7 @@ states:
                 wait_ms: Some(30000),
             },
         );
-        assert_eq!(view.status_pill_label(), "Waiting 30 s");
+        assert_eq!(view.status_text(), "Waiting 30 s");
         assert!(
             view.footer_summary().ends_with(" \u{b7} Waiting 30 s"),
             "{}",
@@ -4312,7 +4320,7 @@ states:
         );
 
         apply(&mut view, RunnerEvent::MachineWaitOver);
-        assert_eq!(view.status_pill_label(), "Running");
+        assert_eq!(view.status_text(), "Running");
         assert!(
             view.footer_summary().ends_with(" \u{b7} Attempt 1 of 3"),
             "{}",
@@ -4326,9 +4334,9 @@ states:
                 wait_ms: Some(60000),
             },
         );
-        assert_eq!(view.status_pill_label(), "Waiting 1 min");
+        assert_eq!(view.status_text(), "Waiting 1 min");
         assert!(view.stop());
-        assert_eq!(view.status_pill_label(), "Stopped");
+        assert_eq!(view.status_text(), "Stopped");
         apply(
             &mut view,
             RunnerEvent::RunFinished {

@@ -284,7 +284,7 @@ fn a_new_agent_gives_chats_and_steps_what_its_preview_showed() {
     app.press("id:sidebar-workflows-1").unwrap();
     press_for(&mut app, "id:wfo-row-use-helper", "id:wfo-inspector-run");
     app.press("id:wfo-inspector-run").unwrap();
-    press_for(&mut app, "id:wfo-run-start", "id:wf-run-state-pill");
+    press_for(&mut app, "id:wfo-run-start", "id:rp-state");
     wait_for_run_saved(&mut app, 1, RunExecutionState::Succeeded);
     let step = instructions(&fake, 1);
     assert_eq!(step.matches(expected).count(), 1, "{step}");

@@ -31,24 +31,47 @@ pub fn with_list(
     .panes(list, detail, || true)
 }
 
+/// Keep a manually chosen width when the inspector remounts.
+pub fn session_width(initial: f32) -> Width {
+    Width {
+        initial,
+        remember: true,
+    }
+}
+
+pub struct Width {
+    initial: f32,
+    remember: bool,
+}
+
+impl From<f32> for Width {
+    fn from(initial: f32) -> Self {
+        Self {
+            initial,
+            remember: false,
+        }
+    }
+}
+
 /// A canvas that expands into the inspector's space while it is hidden.
 pub fn with_inspector(
     label: &'static str,
     content: impl IntoElement,
     inspector: impl IntoElement,
-    width: f32,
+    width: impl Into<Width>,
     min_content: f32,
     min_inspector: f32,
     visible: impl Fn() -> bool + 'static,
 ) -> View {
+    let width = width.into();
     Split {
         label,
-        width,
+        width: width.initial,
         min_left: min_content,
         min_right: min_inspector,
         inspector: true,
         axis: Axis::Horizontal,
-        remember: false,
+        remember: width.remember,
     }
     .panes(content, inspector, visible)
 }
@@ -76,9 +99,10 @@ pub fn stacked(
     .panes(upper, lower, || true)
 }
 
-/// The sizes of the splits that keep theirs for the session, by label.
+/// A responsive split can use the same label for a horizontal
+/// inspector and a stacked one. Keep the two dimensions independent.
 #[derive(Clone, Default)]
-struct Remembered(BTreeMap<&'static str, Points>);
+struct Remembered(BTreeMap<(&'static str, bool), Points>);
 
 #[derive(Clone, Copy)]
 struct Split {
@@ -100,20 +124,21 @@ impl Split {
         visible: impl Fn() -> bool + 'static,
     ) -> View {
         let label = self.label;
+        let vertical = self.axis == Axis::Vertical;
+        let key = (label, vertical);
         let start = self
             .remember
-            .then(|| global::<Remembered>().with_untracked(|sizes| sizes.0.get(label).copied()))
+            .then(|| global::<Remembered>().with_untracked(|sizes| sizes.0.get(&key).copied()))
             .flatten();
         let width = signal(start.unwrap_or(px(self.width)));
         if self.remember {
             effect(move || {
                 let size = width.get();
                 global::<Remembered>().update(|sizes| {
-                    sizes.0.insert(label, size);
+                    sizes.0.insert(key, size);
                 });
             });
         }
-        let vertical = self.axis == Axis::Vertical;
         let room = signal(0.0);
         let sized = |panel: nsh_base::ResizablePanelElement| {
             panel

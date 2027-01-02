@@ -26,8 +26,7 @@ use factory_types::{
     AgentProviderId, AppearanceMode, ClaudeModelOption, Project, ProjectId, ProjectSandboxMode,
 };
 use factory_workflows::{
-    BrukCatalog, DefinitionOrigin, RunDetailTab, RunExecutionState, WorkflowDef,
-    WorkflowRunViewData,
+    BrukCatalog, DefinitionOrigin, RunExecutionState, WorkflowDef, WorkflowRunViewData,
 };
 use nsh_core::element::{Runtime, create_root, effect};
 use tempfile::TempDir;
@@ -5559,11 +5558,8 @@ fn a_run_started_in_the_background_leaves_the_open_run_view_alone() {
     let fix = ("web".to_owned(), "Fix".to_owned());
     s.shell.active_view = ActiveView::WorkflowRun;
     s.run_views.active_workflow_run_key = review.clone();
-    s.run_views.workflow_run_selected_step = 2;
-    s.run_views.workflow_run_tab = RunDetailTab::Diff;
 
-    // The work queue starts a run of another workflow: the run view stays on what was open,
-    // at the step and tab it was at.
+    // The work queue starts a run of another workflow: the open run stays visible.
     let mut queued = WorkflowRunViewData::empty("web", "Fix");
     queued.run_number = 7;
     s.run_views.give_started_run_its_view(
@@ -5575,8 +5571,6 @@ fn a_run_started_in_the_background_leaves_the_open_run_view_alone() {
     );
     assert_eq!(s.shell.active_view, ActiveView::WorkflowRun);
     assert_eq!(s.run_views.active_workflow_run_key, review);
-    assert_eq!(s.run_views.workflow_run_selected_step, 2);
-    assert_eq!(s.run_views.workflow_run_tab, RunDetailTab::Diff);
     // The run still has its workflow's view, for when someone opens it.
     assert_eq!(
         s.run_views.workflow_run_slots.get(&fix).map(String::as_str),
@@ -5597,9 +5591,23 @@ fn a_run_started_in_the_background_leaves_the_open_run_view_alone() {
     );
     assert_eq!(s.shell.active_view, ActiveView::WorkflowRun);
     assert_eq!(s.run_views.active_workflow_run_key, fix);
-    assert_eq!(s.run_views.workflow_run_selected_step, 0);
-    assert_eq!(s.run_views.workflow_run_tab, RunDetailTab::Output);
     assert_eq!(s.run_views.active_workflow_run_clone(&s.core).run_number, 8);
+
+    // Another dispatch of the same workflow must not retarget an
+    // inspector, draft or review on the displayed run.
+    let mut concurrent = WorkflowRunViewData::empty("web", "Fix");
+    concurrent.run_number = 9;
+    s.run_views
+        .give_started_run_its_view(&mut s.shell, &fix, "same-workflow", concurrent, false);
+    assert_eq!(
+        s.run_views.workflow_run_slots[&fix],
+        "run-background-view-started"
+    );
+    assert_eq!(s.run_views.active_workflow_run_clone(&s.core).run_number, 8);
+    assert_eq!(
+        s.run_views.background_run_views["same-workflow"].run_number,
+        9
+    );
 }
 
 #[test]
