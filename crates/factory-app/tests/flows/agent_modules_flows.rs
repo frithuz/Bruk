@@ -11,6 +11,7 @@ mod agent_editor;
 mod artifacts;
 mod pending_settings;
 mod recovery;
+mod review_notes;
 mod version_pins;
 
 use std::{

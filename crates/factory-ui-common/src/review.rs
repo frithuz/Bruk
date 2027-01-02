@@ -1,12 +1,12 @@
 //! One set of controls for the specific review the operator is reading.
 use crate::controls::{button, input};
-use factory_store::review::{self, Target};
+use factory_store::review::{self, Target, drafts};
 use factory_ui_kit::palette;
 use factory_workflows::{
     GateAnswer,
     run_description::review::{Effect, OptionShown},
 };
-use nsh_core::{element::after_answer, prelude::*};
+use nsh_core::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Surface {
@@ -67,8 +67,30 @@ fn unseen(t: &Target) -> Option<AnyElement> {
 }
 
 pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElement {
-    let revise = signal(false);
+    let gate = t.gate.clone();
+    let revise = computed(move || drafts::reviewing(&gate));
+    let preview = computed({
+        let t = t.clone();
+        move || {
+            if revise.get() {
+                t.revision_preview()
+            } else {
+                None
+            }
+        }
+    });
+    let gate = t.gate.clone();
+    let count = computed(move || drafts::count(&gate));
+    let gate = t.gate.clone();
+    let problem = computed(move || drafts::problem(&gate));
     let note = element_ref();
+    note.on_focus_in(move || {
+        note.reveal(
+            RevealOptions::default()
+                .vertical(ScrollAlignment::Nearest)
+                .animated(false),
+        )
+    });
     let label = move || {
         if revise.get() {
             "What should change?"
@@ -121,8 +143,9 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                 .text_size(px(13.))
                 .text_color(palette::text_primary()),
         )
-        .child(unseen(&t))
         .child(field)
+        .child(unseen(&t))
+        .child(dynamic(move || problem.get().map(muted)))
         .child(dynamic(move || {
             let options = choices.get();
             if options.is_empty() {
@@ -135,12 +158,22 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                 if editing && !changes {
                     continue;
                 }
+                let checked = preview.get();
+                let show = checked.as_ref().unwrap_or(&option);
+                if changes && (show.effect == Effect::Revise || count.get() > 0) {
+                    buttons = buttons.child(muted(drafts::count_label(count.get())));
+                }
+                let ready =
+                    !editing || checked.as_ref().is_some_and(|p| p.effect == Effect::Revise);
+                if editing {
+                    buttons = buttons.child(revision(checked.as_ref()));
+                }
                 let OptionShown {
                     answer,
                     explanation,
                     label,
                     effect,
-                } = option;
+                } = show.clone();
                 let open = changes && effect == Effect::Revise && !editing;
                 let name = if editing {
                     "Send request".to_string()
@@ -158,7 +191,7 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                     .test_id(&test)
                     .accessibility_label(name.clone())
                     .accessibility_description(explanation.clone())
-                    .disabled(move || disabled.get() || (!changes && blocked.get()))
+                    .disabled(move || !ready || disabled.get() || (!changes && blocked.get()))
                     .disabled_style(|s| s.opacity(0.5))
                     .px(px(12.))
                     .py(px(8.))
@@ -189,10 +222,10 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                     )
                     .on_press(move || {
                         if open {
-                            revise.set(true);
-                            after_answer(move || {
-                                note.focus();
-                            });
+                            note.focus();
+                            drafts::show(&send, true);
+                        } else if let Some(checked) = &checked {
+                            review::send_preview(&send, checked);
                         } else {
                             review::submit(&send, answer.clone());
                         }
@@ -200,6 +233,7 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                 buttons = buttons.child(view().gap(px(5.)).child(muted(explanation)).child(b));
             }
             if revise.get() {
+                let cancel = t.clone();
                 buttons = buttons.child(
                     button()
                         .test_id("review-cancel")
@@ -212,7 +246,10 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                                 .text_size(px(13.))
                                 .text_color(palette::text_primary()),
                         )
-                        .on_press(move || revise.set(false)),
+                        .on_press(move || {
+                            note.focus();
+                            drafts::show(&cancel, false);
+                        }),
                 );
             }
             Some(buttons.into_element())
@@ -226,4 +263,31 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
             })
         }))
         .into_element()
+}
+
+fn revision(option: Option<&OptionShown>) -> AnyElement {
+    let Some(option) = option else {
+        return muted("Waiting for a checked preview…");
+    };
+    let GateAnswer::RequestChanges { note } = &option.answer else {
+        return view().into_element();
+    };
+    let mut preview = view()
+        .gap(px(6.))
+        .p(px(10.))
+        .min_w(px(0.))
+        .rounded(px(7.))
+        .bg(palette::control_bg())
+        .child(muted("What will be sent"))
+        .child(
+            text(note.clone().unwrap_or_else(|| "No note".into()))
+                .test_id("review-preview")
+                .text_size(px(13.))
+                .text_color(palette::text_primary())
+                .selectable(true),
+        );
+    if option.effect != Effect::Revise {
+        preview=preview.child(muted("This answer no longer requests a revision. Edit the note or cancel to choose another answer."));
+    }
+    preview.into_element()
 }

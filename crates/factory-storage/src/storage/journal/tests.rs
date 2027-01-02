@@ -826,3 +826,89 @@ fn audit_missing_or_modified_storage_cannot_be_repackaged_as_complete() {
     assert_eq!(signed.len(), 1);
     assert!(!String::from_utf8_lossy(&bytes).contains("SECRET"));
 }
+
+#[test]
+fn review_drafts_are_scrubbed_and_close_atomically_on_a_held_answer_or_stop() {
+    use factory_secrets::SecretRedactor;
+    use factory_workflows::run_description::review::{Draft, DraftKey};
+    for stopping in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profile.db");
+        let db = ProjectDatabase::open(&path).unwrap();
+        let project = db
+            .register_project("api", "/work/api", "main", "")
+            .unwrap()
+            .id;
+        let store =
+            JournalStore::new(Arc::new(Mutex::new(db)), project).with_initial(initial_run(project));
+        let session = launch();
+        let host = HostState::default();
+        let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+        let gate = session
+            .execution
+            .pending()
+            .iter()
+            .find_map(|w| w.gate_id())
+            .unwrap();
+        let key = DraftKey {
+            project,
+            run: "run".into(),
+            gate: gate.clone(),
+            seal: None,
+        };
+        let draft = Draft {
+            general: "original-secret later-secret".into(),
+            ..Default::default()
+        };
+        let redactor = SecretRedactor::from_raw_pairs([("KEY".into(), "original-secret".into())]);
+        {
+            let db = store.db.lock().unwrap();
+            assert!(db.save_review_draft(&key, &draft, &redactor).unwrap());
+            let invalid = DraftKey {
+                gate: "other".into(),
+                ..key.clone()
+            };
+            assert!(!db.save_review_draft(&invalid, &draft, &redactor).unwrap());
+            let loaded = db.review_drafts().unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].1.general, redactor.redact(&draft.general));
+            let scrub = SecretRedactor::from_raw_pairs([("NEXT".into(), "later-secret".into())]);
+            db.scrub_persisted_transcripts(&scrub).unwrap();
+        }
+        journal
+            .commit(&session, &host, Phase::Paused, &store, &events("paused"))
+            .unwrap();
+        let db = ProjectDatabase::open(&path).unwrap();
+        let loaded = db.review_drafts().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1.general, "[secret:KEY] [secret:NEXT]");
+        if stopping {
+            journal.stop_held(&store, &events("stopped")).unwrap();
+        } else {
+            let accepted = journal
+                .answering(
+                    &gate,
+                    &GateAnswer::Approve {
+                        note: Some("accepted".into()),
+                    },
+                )
+                .unwrap();
+            db.conn.execute_batch("CREATE TRIGGER fail_draft_cleanup BEFORE DELETE ON review_drafts BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+            assert!(store.commit(&accepted, &[]).is_err());
+            assert_eq!(db.review_drafts().unwrap().len(), 1);
+            db.conn
+                .execute_batch("DROP TRIGGER fail_draft_cleanup")
+                .unwrap();
+            store.commit(&accepted, &[]).unwrap();
+        }
+        assert!(!db.save_review_draft(&key, &draft, &redactor).unwrap());
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM review_drafts", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(db.review_drafts().unwrap().is_empty());
+    }
+}

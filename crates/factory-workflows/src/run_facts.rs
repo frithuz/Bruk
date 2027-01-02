@@ -250,6 +250,20 @@ impl RunFacts {
             }
             RunFact::ChangesV1 { update } => self.changes.apply(update),
             RunFact::RouteV1 { route } => {
+                // Resume alone is not evidence that a saved answer ran.
+                if !self.queued_reviews.is_empty() {
+                    for result in &route.outcomes {
+                        if let Some(gate) = self
+                            .tries
+                            .iter()
+                            .find(|t| t.id == result.attempt)
+                            .and_then(|t| steps.get(t.row))
+                            .and_then(|s| s.gate_id.as_ref())
+                        {
+                            self.queued_reviews.remove(gate);
+                        }
+                    }
+                }
                 self.route.taken.extend_from_slice(&route.taken);
                 self.route.outcomes.extend_from_slice(&route.outcomes);
                 self.route.frames.clone_from(&route.frames);

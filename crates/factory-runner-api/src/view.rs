@@ -579,7 +579,6 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             retried,
             ..
         } => {
-            view.facts.queued_reviews.clear();
             view.facts.run_error = None;
             view.facts.ended_ms = None;
             let (event, went_on) = if *retried {
@@ -610,6 +609,9 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             failed_step_index,
             ..
         } => {
+            if status.is_terminal() {
+                view.facts.queued_reviews.clear();
+            }
             if matches!(
                 status,
                 factory_workflows::RunExecutionState::Stopped

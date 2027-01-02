@@ -1,6 +1,9 @@
 //! Resolve only the first proven transition for an offered answer.
 //! A partial scope may rule a guard out, but never supplies a value
 //! the workflow has not yet recorded.
+mod draft;
+pub use draft::{Draft, DraftKey, Note, Section};
+
 use super::*;
 use crate::{
     GateAnswer,

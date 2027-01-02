@@ -244,12 +244,44 @@ impl Log {
                         } else if let Some(s) = r.steps.get(v.row) {
                             facts.extend(s.duration.clone());
                         }
-                        heading(
+                        let head = heading(
                             format!("{}, try {}", v.title, v.ordinal),
                             facts.join(" · "),
                             v.label(),
-                        )
-                        .into_element()
+                        );
+                        let answer = r
+                            .steps
+                            .get(v.row)
+                            .and_then(|s| s.gate_id.as_ref())
+                            .and_then(|id| r.facts.queued_reviews.get(id));
+                        let Some(answer) = answer else {
+                            return head.into_element();
+                        };
+                        let (choice, note) = match answer {
+                            factory_workflows::GateAnswer::Approve { note } => ("Approve", note),
+                            factory_workflows::GateAnswer::RequestChanges { note } => {
+                                ("Request changes", note)
+                            }
+                            factory_workflows::GateAnswer::Choice { id, note } => {
+                                (id.as_str(), note)
+                            }
+                        };
+                        view()
+                            .min_w(px(0.))
+                            .child(head)
+                            .child(
+                                view()
+                                    .p(px(14.))
+                                    .gap(px(5.))
+                                    .test_id("rp-saved-review")
+                                    .child(inspector::label("Saved for resume"))
+                                    .child(inspector::body(choice))
+                                    .child(
+                                        note.as_ref()
+                                            .map(|n| inspector::body(n.clone()).selectable(true)),
+                                    ),
+                            )
+                            .into_element()
                     })
                 })
             })

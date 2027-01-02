@@ -35,7 +35,7 @@ pub(crate) struct Inbox {
     pub(crate) inbox_always_allow_open: bool,
     pub(crate) inbox_always_allow_pattern: String,
     pub(crate) inbox_note_draft: String,
-    pub(crate) review_notes: std::collections::BTreeMap<String, String>,
+    pub(crate) review_notes: std::collections::BTreeMap<String, crate::review::drafts::Editor>,
     pub(crate) review_feedback: std::collections::BTreeMap<String, String>,
     pub(crate) sending_reviews: std::collections::BTreeSet<String>,
     pub(crate) inbox_question_choice: Option<String>,
@@ -55,7 +55,7 @@ impl Inbox {
             .inbox_selected_id
             .as_ref()
             .and_then(|id| self.review_notes.get(id))
-            .cloned()
+            .map(|e| e.draft.general.clone())
             .unwrap_or_default();
     }
 

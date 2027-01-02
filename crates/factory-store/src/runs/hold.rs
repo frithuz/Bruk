@@ -994,6 +994,7 @@ impl Inbox {
 
     /// Closes a gate as soon as its lane stops, including a gate parked by an earlier hold.
     pub(crate) fn settle_stopped_gate(&mut self, gate_id: &str) -> Option<String> {
+        self.review_notes.remove(gate_id);
         let answered = self.inbox.settle(gate_id, "Lane stopped", None)?;
         self.sync_inbox_selection_and_drafts();
         Some(answered.id)
@@ -1852,6 +1853,7 @@ fn end_saved_run(
             .map(|item| item.id.clone())
             .collect();
         for gate in gates {
+            s.inbox.review_notes.remove(&gate);
             if let Some(answered) =
                 s.inbox
                     .inbox

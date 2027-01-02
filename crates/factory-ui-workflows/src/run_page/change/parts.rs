@@ -85,6 +85,9 @@ pub(super) fn snapshot(ctx: Context, change: &Change, live: &[DiffFileChange]) -
     for (i, (part, mark)) in change.parts.iter().zip(marks).enumerate() {
         let key = format!("{}/{}/{}", mark.context, mark.section, mark.version);
         let (title, open) = seen::header(ctx, &key, i + 1, &part.title, mark);
+        let note = ctx
+            .gate
+            .with(|gate| gate.as_ref().map(|_| notes::Section::at(change, i)));
         let part = part.clone();
         let files = files[i].clone();
         let preview = part
@@ -109,7 +112,10 @@ pub(super) fn snapshot(ctx: Context, change: &Change, live: &[DiffFileChange]) -
                 .child(title)
                 .child(when(
                     move || open.get(),
-                    move || section(ctx, &key, &part, &preview, &files),
+                    move || {
+                        section(ctx, &key, &part, &preview, &files)
+                            .child(note.as_ref().map(|s| notes::editor(ctx, s.clone())))
+                    },
                 )),
         );
     }

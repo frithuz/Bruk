@@ -73,6 +73,31 @@ pub(super) fn RunWindow() -> impl IntoElement {
                 .shortcut("alt+mod+d")
                 .on_select(|| store::review_run_deletion("run-3").unwrap().delete()),
         );
+        commands.push(
+            MenuItem::new("Revert the working change")
+                .shortcut("alt+mod+e")
+                .on_select(|| {
+                    use factory_workflows::{
+                        changes::{Coverage, Update},
+                        run_facts::RunFact,
+                    };
+                    nav::replay(factory_runner::RunnerEvent::Recorded {
+                        fact: Box::new(RunFact::ChangesV1 {
+                            update: Box::new(Update {
+                                key: "reverted".into(),
+                                lane: None,
+                                files: vec![],
+                                coverage: Coverage::Complete,
+                                writers: vec![],
+                                attempts: Default::default(),
+                                patches: Default::default(),
+                                gate: None,
+                                merged: vec![],
+                            }),
+                        }),
+                    });
+                }),
+        );
         commands.push(find_menu_item(matches!(nav::screen(), Screen::Activity(_))));
         set_application_menu(vec![MenuItem::submenu("View", commands)]);
     });
@@ -709,7 +734,11 @@ pub(super) fn launch(dir: &TempDir, definition: &str) -> App {
         store::init_with_database_path(&path, factory_runner::LocalRunner);
         store::open_workflows_for_project(1);
         store::open_workflows_run_form("release");
-        assert!(store::start_run_from_form("release"));
+        assert!(
+            store::start_run_from_form("release"),
+            "{:?}",
+            store::status_message()
+        );
     })
 }
 

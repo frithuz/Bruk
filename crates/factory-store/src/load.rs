@@ -724,6 +724,25 @@ impl AppState {
         );
 
         let inbox_selected_id = inbox.default_selected_id();
+        let review_notes = if !demo_mode && db_path_change_pending.is_none() {
+            db.as_ref()
+                .and_then(|db| {
+                    read_db(db, ProjectDatabase::review_drafts)
+                        .inspect_err(
+                            |_| log::error!(target:"bruk::storage","db.review_drafts_unreadable"),
+                        )
+                        .ok()
+                })
+                .map(crate::review::drafts::restore)
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let inbox_note_draft = inbox_selected_id
+            .as_ref()
+            .and_then(|id| review_notes.get(id))
+            .map(|e| e.draft.general.clone())
+            .unwrap_or_default();
         let (inbox_edited_command, inbox_always_allow_pattern, inbox_question_choice) =
             draft_defaults_for_selection(&inbox, inbox_selected_id.as_deref());
         let selected_machine_id = machines_fleet.default_selected_id();
@@ -831,8 +850,8 @@ impl AppState {
                 inbox_edited_command,
                 inbox_always_allow_open: false,
                 inbox_always_allow_pattern,
-                inbox_note_draft: String::new(),
-                review_notes: Default::default(),
+                inbox_note_draft,
+                review_notes,
                 review_feedback: Default::default(),
                 sending_reviews: Default::default(),
                 inbox_question_choice,

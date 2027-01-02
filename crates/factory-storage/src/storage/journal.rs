@@ -261,6 +261,7 @@ impl ProjectDatabase {
             if let Some(hold) = hold {
                 self.save_workflow_run_hold(id,Some(hold))?;
             }
+            self.close_review_drafts(journal)?;
             self.record_artifact_attempts(project, prior.as_ref(), journal)?;
             self.insert_run_events(id, project, current_unix_millis(), events)?;
             self.confirm_output(id,project,events)?;
@@ -309,7 +310,10 @@ impl ProjectDatabase {
             if gate.contains(":gate:") {
                 return Err(StorageError::Journal("Missing run checkpoint".into()));
             }
-            return self.save_workflow_run_hold(id, Some(record));
+            return self.in_transaction(|| {
+                self.save_workflow_run_hold(id, Some(record))?;
+                self.remove_review_draft(id, gate)
+            });
         };
         let answer = record
             .resume

@@ -8,6 +8,7 @@ use factory_workflows::{
     run_description::change::{Change, DescriptionBy, Item, Part},
 };
 use std::collections::BTreeSet;
+mod notes;
 mod parts;
 mod seen;
 
@@ -134,6 +135,7 @@ fn previews(groups: &[(Option<String>, Vec<DiffFileChange>)]) -> View {
 
 #[derive(Clone, Copy)]
 struct Context {
+    page: Page,
     run: Stored<String>,
     gate: Stored<Option<String>>,
     bookmarks: store::review::bookmarks::Bookmarks,
@@ -141,6 +143,7 @@ struct Context {
 impl Context {
     fn new(page: Page, gate: Option<String>) -> Self {
         Self {
+            page,
             run: stored(page.id.get_untracked()),
             gate: stored(gate),
             bookmarks: store::review::bookmarks::Bookmarks::open(

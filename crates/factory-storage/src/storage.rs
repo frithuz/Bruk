@@ -50,6 +50,7 @@ mod delivery;
 pub use audit::AuditStatus;
 pub use delivery::AuditPreferences;
 mod bookmarks;
+mod drafts;
 pub mod durations;
 pub mod inspection;
 mod journal;
@@ -338,6 +339,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_output_retention,
     ProjectDatabase::keep_deleted_run_numbers,
     ProjectDatabase::keep_bookmarks,
+    ProjectDatabase::keep_review_drafts,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -2542,6 +2544,7 @@ impl ProjectDatabase {
         let mut scrubbed = self.scrub_tool_output(redactor)?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let res = (|| -> Result<(), StorageError> {
+            scrubbed += self.scrub_review_drafts(redactor)?;
             // 1. workflow_runs
             let runs: Vec<(String, String, String)> = {
                 let mut stmt = self

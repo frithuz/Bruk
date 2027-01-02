@@ -1957,7 +1957,10 @@ fn start_machine(
                 if is_finished {
                     let mut questions = Vec::new();
                     if matches!(&event, RunnerEvent::RunFinished { status, .. } if status.is_terminal()) {
-                        inbox().update(|s| close_notifications(s.close_questions(&run_id, None)));
+                        inbox().update(|s| {
+                            s.review_notes.retain(|gate,_|!super::hold::is_gate_of(gate,&run_id));
+                            close_notifications(s.close_questions(&run_id, None));
+                        });
                     } else {
                         inbox().update(|s| s.release_unsaved_answers(&run_id));
                     }

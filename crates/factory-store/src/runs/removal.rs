@@ -109,6 +109,9 @@ fn forget(db: &Mutex<ProjectDatabase>, deleted: &RunRemovalImpact) {
         s.held.failed.remove(id);
         s.held.interrupted.remove(id);
         s.held.runs.remove(id);
+        s.inbox
+            .review_notes
+            .retain(|gate, _| !super::hold::is_gate_of(gate, id));
         let views = &mut s.run_views;
         views.background_run_views.remove(id);
         views.run_start_gates.remove(id);

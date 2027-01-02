@@ -1,6 +1,7 @@
 //! A review answers one occurrence. The live and suspended paths share
 //! the same target, draft, choice validation, redaction and acknowledgement.
 pub mod bookmarks;
+pub mod drafts;
 use crate::{
     inbox::{conversations::redact_answers, inbox},
     jobs::run_in_background,
@@ -13,11 +14,12 @@ use crate::{
     shell::set_status_message,
     state::{core, runner},
 };
+pub use drafts::{draft, set_draft};
 use factory_runner_api::{GateDecision, ReviewFailure as Failure, RunHandle};
 use factory_workflows::{
     GateAnswer, RunStepStatus, WorkflowRunViewData,
     changes::ReviewSeal,
-    run_description::review::{self, OptionShown},
+    run_description::review::{self, Effect, OptionShown},
 };
 use std::sync::Arc;
 
@@ -93,23 +95,6 @@ pub fn target(gate: &str) -> Option<Target> {
     with_request(gate, |_, t| t)
 }
 
-pub fn draft(gate: &str) -> String {
-    inbox().with(|s| s.review_notes.get(gate).cloned().unwrap_or_default())
-}
-
-pub fn set_draft(gate: &str, note: String) {
-    inbox().update(|s| {
-        if s.sending_reviews.contains(gate) {
-            return;
-        }
-        if s.inbox_selected_id.as_deref() == Some(gate) {
-            s.inbox_note_draft = note.clone();
-        }
-        s.review_notes.insert(gate.into(), note);
-        s.review_feedback.remove(gate);
-    });
-}
-
 pub fn feedback(gate: &str) -> Option<String> {
     inbox().with(|s| s.review_feedback.get(gate).cloned())
 }
@@ -120,12 +105,26 @@ pub fn sending(gate: &str) -> bool {
 
 impl Target {
     pub fn options(&self) -> Vec<OptionShown> {
-        let note = draft(&self.gate);
+        self.options_for(&draft(&self.gate))
+    }
+
+    pub fn revision_preview(&self) -> Option<OptionShown> {
+        let text = drafts::preview(self)?;
+        self.options_for(&text)
+            .into_iter()
+            .find(|o| matches!(o.answer, GateAnswer::RequestChanges { .. }))
+    }
+
+    pub fn revises(&self) -> bool {
+        self.options().iter().any(|o| o.effect == Effect::Revise)
+    }
+
+    fn options_for(&self, note: &str) -> Vec<OptionShown> {
         with_request(&self.gate, |view, now| {
             if now != *self {
                 return vec![];
             }
-            review::options(view, self.row, &note)
+            review::options(view, self.row, note)
         })
         .unwrap_or_default()
     }
@@ -249,7 +248,32 @@ fn live(t: &Target) -> Result<RunHandle, Failure> {
     Ok(gate.control.clone())
 }
 
-pub fn submit(t: &Target, mut answer: GateAnswer) {
+pub fn submit(t: &Target, answer: GateAnswer) {
+    send(t, answer, Reply::Direct);
+}
+
+pub fn send_preview(t: &Target, preview: &OptionShown) {
+    if !drafts::reviewing(&t.gate)
+        || t.revision_preview().as_ref() != Some(preview)
+        || preview.effect != Effect::Revise
+    {
+        message(
+            &t.gate,
+            "The review changed. Check the latest preview before sending.",
+        );
+        return;
+    }
+    send(t, preview.answer.clone(), Reply::Revision);
+}
+
+#[derive(PartialEq)]
+enum Reply {
+    Direct,
+    Revision,
+    Discard,
+}
+
+fn send(t: &Target, mut answer: GateAnswer, reply: Reply) {
     let id = &t.gate;
     if sending(id) || inbox().with_untracked(|s| s.inbox.answered_by_id(id).is_some()) {
         reject(id, Failure::Duplicate);
@@ -273,9 +297,30 @@ pub fn submit(t: &Target, mut answer: GateAnswer) {
         reject(id, Failure::Unavailable);
         return;
     }
-    if !t.options().iter().any(|o| o.answer == answer) {
-        reject(id, Failure::Invalid);
-        return;
+    let revision = reply == Reply::Revision;
+    if !revision {
+        let Some(choice) = t.options().into_iter().find(|o| o.answer == answer) else {
+            reject(id, Failure::Invalid);
+            return;
+        };
+        if choice.effect == Effect::Revise {
+            drafts::show(t, true);
+            return;
+        }
+        if drafts::count(id) > 0 {
+            if matches!(answer, GateAnswer::Approve { .. }) {
+                if reply != Reply::Discard {
+                    drafts::discard_prompt(t.clone(), answer);
+                    return;
+                }
+            } else {
+                message(
+                    id,
+                    "This choice doesn’t request a revision. Remove your section notes first.",
+                );
+                return;
+            }
+        }
     }
     let control = if t.held {
         None
@@ -303,13 +348,20 @@ pub fn submit(t: &Target, mut answer: GateAnswer) {
         "Checking the original review",
         move || {
             if let Some(raw) = note_mut(&mut answer).take() {
+                let presented = revision.then(|| raw.clone());
                 let Some(mut safe) = redact_answers(&worker, check.project, vec![raw]) else {
                     return Ok(None);
                 };
                 if generation != worker.generation() {
                     return Ok(None);
                 }
-                *note_mut(&mut answer) = safe.pop();
+                let next = safe.pop();
+                // Never silently send a preview that no longer matches
+                // the redaction policy in effect at submission.
+                if revision && next != presented {
+                    return Ok(None);
+                }
+                *note_mut(&mut answer) = next;
             }
             let decision = GateDecision::from(&answer);
             if let Some(control) = control {
