@@ -90,7 +90,16 @@ pub(super) fn details(page: Page, i: usize, key: Memo<Option<EntryKey>>) -> AnyE
         page.description.with(|d| {
             page.run.with(|r| {
                 let e = d.entries.get(i)?.get(r)?;
-                (!matches!(e, Entry::ToolCall { .. })).then(|| e.record().map(|m| m.updated))
+                (!matches!(e, Entry::ToolCall { .. })).then(|| {
+                    (
+                        e.record().map(|m| m.updated),
+                        if let Entry::Subagent { run, .. } = e {
+                            Some(run.status)
+                        } else {
+                            None
+                        },
+                    )
+                })
             })
         })
     });
@@ -140,7 +149,9 @@ pub(super) fn details(page: Page, i: usize, key: Memo<Option<EntryKey>>) -> AnyE
                     Entry::Subagent { run, .. } => {
                         message(format!("{}\n{}", run.task, run.report), false)
                     }
-                    Entry::SubagentWait { wait, .. } => message(wait.lines().join("\n"), false),
+                    Entry::SubagentWait { wait, .. } => {
+                        message(children::reports(r, loc, wait), false)
+                    }
                 })
             })
         })

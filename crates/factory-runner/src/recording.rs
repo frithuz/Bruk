@@ -280,6 +280,8 @@ impl Recorder {
                 .copied()
         });
         let order = self.order(at);
+        let started = matches!(entry, StepTranscriptEntry::Subagent { run, .. }
+            if run.status == factory_types::SubagentStatus::Running);
         let record = entry
             .metadata()
             .get_or_insert_with(|| Box::new(EntryRecord::new(EntryId::new_v4())));
@@ -291,6 +293,9 @@ impl Recorder {
         if !replace {
             record.recorded_ms = at.unix_ms;
             record.initial = order;
+            if started {
+                record.started_ms = Some(at.unix_ms);
+            }
         }
         if let StepTranscriptEntry::Subagent { run, .. } = entry {
             self.parents

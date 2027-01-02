@@ -46,7 +46,9 @@ fn subagent_events_build_their_runs_and_count_toward_the_step_as_they_end() {
                 step_index: 0,
                 node_path: path("lead"),
                 entry: StepTranscriptEntry::Subagent {
-                    record: None,
+                    record: Some(Box::new(factory_workflows::transcript::EntryRecord::new(
+                        factory_workflows::transcript::EntryId::new_v4(),
+                    ))),
                     run: SubagentRun::started(id, "helper", "Helper", "A part.", queued),
                 },
             },
@@ -82,12 +84,17 @@ fn subagent_events_build_their_runs_and_count_toward_the_step_as_they_end() {
     apply(
         &mut view,
         RunnerEvent::SubagentRunning {
+            started_ms: Some(9876),
             step_index: 0,
             node_path: path("lead"),
             child_id: "helper-2".to_owned(),
         },
     );
     let step = &view.steps[0];
+    assert_eq!(
+        step.transcript.last().unwrap().record().unwrap().started_ms,
+        Some(9876)
+    );
     let helper = step.subagents().next().unwrap();
     assert_eq!(helper.status, SubagentStatus::Finished);
     assert_eq!(helper.report, "helper-1 done.");

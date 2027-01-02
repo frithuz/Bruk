@@ -710,6 +710,7 @@ impl<'a> StepTranscript<'a> {
             }
             ChildSignal::Started { child_id } => {
                 let _ = env.tx.send(RunnerEvent::SubagentRunning {
+                    started_ms: Some(env.tx.now().unix_ms),
                     step_index,
                     node_path: node_path.clone(),
                     child_id,

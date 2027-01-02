@@ -517,3 +517,123 @@ fn problems_include_nonzero_exits_running_is_separate_and_a_direct_entry_is_visi
     app.press("id:rp-back").unwrap();
     app.wait_for("Showing 1 of 6 entries").unwrap();
 }
+
+fn child(name: &str, entries: Vec<Entry>) -> Entry {
+    let mut run = factory_types::SubagentRun::started(name, "helper", name, "Check tests", false);
+    run.entries = entries;
+    Entry::Subagent { record: None, run }
+}
+
+#[test]
+fn an_offscreen_nested_call_is_open_focused_and_named_by_both_owners() {
+    for keyboard in [false, true] {
+        let mut run = in_progress();
+        let task = call("Unit tests", 2);
+        let mut transcript = (0..160)
+            .map(|i| tool(&format!("Setup {i}")))
+            .collect::<Vec<_>>();
+        transcript.insert(58, child("Dev", vec![child("Reader", vec![task])]));
+        run.steps[0].transcript = transcript;
+        let dir = setup(run);
+        let mut app = start(&dir);
+        if keyboard {
+            app.tab_to("id:rp-current-call");
+            app.press_key("space").unwrap();
+        } else {
+            app.press("id:rp-current-call").unwrap();
+        }
+        let preview = "id:rp-open-entry >> text:Unit tests";
+        app.wait_for(preview).unwrap();
+        let list = "id:rp-activity-list";
+        Layout::of(app.screen()).assert_inside("id:rp-log-entry >> text:Unit tests", list);
+        let selected = (0..app.screen().count("id:rp-log-entry").unwrap())
+            .map(|i| format!("id:rp-log-entry >> nth={i}"))
+            .find(|s| app.screen().accessibility_state(s).unwrap().expanded == Some(true))
+            .unwrap();
+        assert!(name(&app, &selected).contains("Dev (Dev) › Reader (Reader), Ran, Unit tests"));
+        if keyboard {
+            assert!(app.has_focus_ring(&selected));
+        }
+        app.press_key("space").unwrap();
+        app.settle();
+        assert!(!app.screen().matches(preview).unwrap());
+        app.press(&selected).unwrap();
+        app.wait_for(preview).unwrap();
+    }
+}
+
+#[test]
+fn wait_reports_keep_simultaneous_children_distinct_with_search_and_technical_links() {
+    use factory_types::{SubagentStatus, SubagentWait};
+    let mut run = in_progress();
+    let mut reader = child("Ada", vec![call("one", 1), call("three", 3)]);
+    let mut reviewer = child("Sam", vec![call("two", 2)]);
+    let Entry::Subagent { run: a, .. } = &mut reader else {
+        unreachable!()
+    };
+    let Entry::Subagent { run: b, .. } = &mut reviewer else {
+        unreachable!()
+    };
+    a.report = "No regressions".into();
+    a.status = SubagentStatus::Finished;
+    a.duration_ms = Some(3050);
+    let wait = Entry::SubagentWait {
+        record: None,
+        wait: SubagentWait {
+            reported: vec![a.to_ref()],
+            still_running: vec![b.to_ref()],
+            ..Default::default()
+        },
+    };
+    run.steps[0].transcript = vec![reader, reviewer, wait];
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.press("id:rp-technical").unwrap();
+    app.press("id:wf-inspector-subagent-Ada").unwrap();
+    app.wait_for("id:rp-open-entry >> text:Check tests\nNo regressions")
+        .unwrap();
+    assert!(name(&app, "id:rp-log-entry >> nth=0").contains("finished · 0:03 · 2 tool calls"));
+    app.press("id:rp-log-entry >> nth=5").unwrap();
+    app.wait_for("id:rp-log >> text:Reported: Ada (Ada) (finished)\nStill running: Sam (Sam) (running)\nAda (Ada)\nNo regressions")
+        .unwrap();
+    choose(&mut app, "id:rp-kind-filter", "Commands");
+    app.type_text("id:rp-find", "ada").unwrap();
+    app.wait_for("Showing 2 of 6 entries").unwrap();
+    for (n, word) in ["one", "three"].iter().enumerate() {
+        let row = format!("id:rp-log-entry >> nth={n}");
+        assert!(name(&app, &row).contains(&format!("Ada (Ada), Ran, {word}")));
+    }
+}
+
+#[test]
+fn child_status_names_keep_queue_time_separate_from_running_time() {
+    use factory_types::SubagentStatus::*;
+    let mut run = in_progress();
+    let cases = [Queued, Running, Finished, Failed, Stopped];
+    run.steps[0].transcript = cases
+        .iter()
+        .enumerate()
+        .map(|(i, &status)| {
+            let mut entry = child(&format!("Child {i}"), vec![]);
+            let Entry::Subagent { run, record } = &mut entry else {
+                unreachable!()
+            };
+            run.status = status;
+            *record = call("ignored", i as u64).metadata().take();
+            entry
+        })
+        .collect();
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.press_key("mod+4").unwrap();
+    app.wait_for("id:rp-log >> id:rp-elapsed").unwrap();
+    assert_eq!(app.screen().count("id:rp-log >> id:rp-elapsed").unwrap(), 1);
+    for (i, status) in cases.iter().enumerate() {
+        let row = format!("id:rp-log-entry >> nth={i}");
+        let words = name(&app, &row);
+        assert!(
+            words.contains(&format!("Check tests, {} · 0 tool calls", status.label())),
+            "{words}"
+        );
+    }
+}

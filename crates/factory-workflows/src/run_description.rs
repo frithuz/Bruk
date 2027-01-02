@@ -118,6 +118,8 @@ pub struct Location {
     pub visit: Option<usize>,
     pub row: usize,
     pub path: Vec<usize>,
+    /// Distinct calls made by this subagent, including its children.
+    pub child_calls: usize,
 }
 
 impl Location {
@@ -191,9 +193,12 @@ impl Description {
         let mut seen = HashSet::new();
         for (row, step) in view.steps.iter().enumerate() {
             let mut path = Vec::new();
+            let mut ancestors = Vec::<Option<usize>>::new();
             walk(&step.transcript, &mut path, &mut |path, entry| {
+                ancestors.truncate(path.len() - 1);
                 let key = if let Some(id) = entry.id() {
                     if !seen.insert(id) {
+                        ancestors.push(None);
                         return;
                     }
                     EntryKey::Recorded(id)
@@ -207,6 +212,9 @@ impl Description {
                     .copied();
                 if matches!(entry, Entry::ToolCall { .. }) {
                     description.calls += 1;
+                    for &parent in ancestors.iter().flatten() {
+                        description.entries[parent].child_calls += 1;
+                    }
                     if let Some(i) = visit {
                         description.visits[i].calls += 1;
                     }
@@ -216,7 +224,9 @@ impl Description {
                 {
                     description.visits[i].failure = entry.id();
                 }
+                ancestors.push(Some(description.entries.len()));
                 description.entries.push(Location {
+                    child_calls: 0,
                     key,
                     visit,
                     row,

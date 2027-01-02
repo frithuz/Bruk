@@ -101,6 +101,7 @@ struct Facts {
     calls: Vec<(EntryKey, String)>,
     all: Option<(Activity, usize)>,
     row: Option<usize>,
+    visit: Option<usize>,
 }
 
 impl Facts {
@@ -172,7 +173,7 @@ impl Facts {
                         {
                             calls.push((
                                 record.as_ref().map(|r| r.initial),
-                                &loc.key,
+                                loc,
                                 verb,
                                 target,
                                 status_text,
@@ -187,10 +188,13 @@ impl Facts {
                             .into_iter()
                             .rev()
                             .take(2)
-                            .map(|(_, key, verb, target, status)| {
+                            .map(|(_, loc, verb, target, status)| {
+                                let owner = super::activity::children::owner(r, loc);
                                 (
-                                    key.clone(),
-                                    format!("{verb} {target}  {status}").trim().to_owned(),
+                                    loc.key.clone(),
+                                    format!("{owner} {verb} {target}  {status}")
+                                        .trim()
+                                        .to_owned(),
                                 )
                             })
                             .collect();
@@ -243,6 +247,7 @@ impl Facts {
         }
     }
     fn fill_visit(&mut self, v: &Visit, d: &Description, r: &WorkflowRunViewData) {
+        self.visit = d.visits.iter().position(|at| at.id == v.id);
         self.status = v.label().into();
         self.good = self.status == "Done";
         self.problem = v.consequence.adverse
@@ -500,6 +505,13 @@ fn technical(page: Page, facts: Memo<Facts>) -> impl IntoElement {
                                 for raw in &facts.raw {
                                     col = col.child(body(raw.clone()).selectable(true))
                                 }
+                                if let Some(visit) = facts.visit
+                                    && let Some(children) = page
+                                        .description
+                                        .with(|d| super::activity::children::links(r, d, visit))
+                                {
+                                    col = col.child(children);
+                                }
                                 if let Some(i) = facts.row
                                     && let Some(step) = r.steps.get(i)
                                 {
@@ -544,9 +556,6 @@ fn technical(page: Page, facts: Memo<Facts>) -> impl IntoElement {
                                         || p.cost_micros > 0
                                     {
                                         col = col.child(legacy::inspector_progress_section(step));
-                                    }
-                                    if step.subagents().next().is_some() {
-                                        col = col.child(legacy::inspector_subagents_section(step))
                                     }
                                     if !step.inputs.is_empty() {
                                         col = col.child(legacy::inspector_inputs_section(step))

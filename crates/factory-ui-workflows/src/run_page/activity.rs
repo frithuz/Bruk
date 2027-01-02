@@ -5,6 +5,7 @@ use factory_workflows::run_description::{EntryKey, VisitId};
 use line::{Line, stamp};
 use rows::Row;
 
+pub(super) mod children;
 mod filters;
 mod find;
 mod line;
@@ -18,6 +19,7 @@ struct Log {
     filters: Memo<nav::Filters>,
     visible: Memo<usize>,
     list: ElementRef,
+    pending: Signal<Option<EntryKey>>,
     expanded: Signal<std::collections::BTreeSet<EntryKey>>,
 }
 
@@ -58,7 +60,18 @@ impl Log {
                 store::set_status_message(error)
             }
         });
+        let id = page.id.get_untracked();
+        let pending = match page.screen.get_untracked() {
+            Screen::Activity(Activity::Entry(key)) => Some(key),
+            _ => None,
+        };
+        let mut expanded = nav::recall(&id, |m| m.expanded.clone());
+        if let Some(key) = &pending {
+            expanded.insert(key.clone());
+            nav::remember(&id, |m| m.expanded.clone_from(&expanded));
+        }
         Self {
+            pending: signal(pending),
             page,
             rows,
             filters,
@@ -66,10 +79,17 @@ impl Log {
                 rows.with(|items| items.iter().filter(|r| matches!(r, Row::Entry(_))).count())
             }),
             list: element_ref(),
-            expanded: signal(nav::recall(&page.id.get_untracked(), |m| {
-                m.expanded.clone()
-            })),
+            expanded: signal(expanded),
         }
+    }
+    fn target(self, key: &EntryKey) -> Option<usize> {
+        self.page.description.with_untracked(|d| {
+            self.rows.with_untracked(|rows| {
+                rows.iter().position(
+            |row|matches!(row, Row::Entry(i) if d.entries.get(*i).is_some_and(|e| &e.key==key))
+        )
+            })
+        })
     }
     fn row(self, position: usize) -> Option<Row> {
         self.rows.with(|rows| rows.get(position).cloned())
@@ -261,8 +281,9 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
     let hit = computed(move || {
         log.filters.with(|f| {
             page.description.with(|d| {
-                page.run
-                    .with(|r| find::Hit::new(d.entries.get(i)?.get(r)?, &f.query))
+                page.run.with(|r| {
+                    line.with(|l| find::Hit::new(d.entries.get(i)?.get(r)?, &l.owner, &f.query))
+                })
             })
         })
     });
@@ -274,6 +295,16 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
                 .animated(false),
         )
     });
+    if let Some(to) = log.pending.get_untracked()
+        && key.get_untracked().as_ref() == Some(&to)
+    {
+        after_answer(move || {
+            if log.pending.get_untracked() == Some(to.clone()) && key.get_untracked() == Some(to) {
+                anchor.focus();
+                log.pending.set(None);
+            }
+        });
+    }
     let control = button()
         .element_ref(&anchor)
         .expanded(move || Some(open.get()))
@@ -312,7 +343,18 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
             view()
                 .min_w(px(0.))
                 .gap(px(4.))
+                .ml(px(line.with_untracked(|l| l.depth.min(3) as f32 * 12.)))
                 .accessibility_elements_hidden(true)
+                .child(when(
+                    move || line.with(|l| !l.owner.is_empty()),
+                    move || {
+                        text(move || line.with(|l| l.owner.clone()))
+                            .shrink_and_wrap()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_secondary())
+                    },
+                ))
                 .child(
                     view()
                         .min_w(px(0.))
@@ -444,11 +486,18 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
             more.set(false)
         }
     });
-    let rows = match newest.get_untracked() {
-        Some(i) if i + 2 < log.rows.with_untracked(|v| v.len()) => {
-            rows.initial_scroll_index(i.saturating_sub(2))
+    let rows = if let Some(i) = log
+        .pending
+        .with_untracked(|key| key.as_ref().and_then(|k| log.target(k)))
+    {
+        rows.initial_scroll_index(i.saturating_sub(1))
+    } else {
+        match newest.get_untracked() {
+            Some(i) if i + 2 < log.rows.with_untracked(|v| v.len()) => {
+                rows.initial_scroll_index(i.saturating_sub(2))
+            }
+            _ => rows.initial_scroll_at_end(),
         }
-        _ => rows.initial_scroll_at_end(),
     };
     view()
         .test_id("rp-log")

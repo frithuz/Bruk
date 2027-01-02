@@ -285,15 +285,23 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
         RunnerEvent::SubagentRunning {
             step_index,
             child_id,
+            started_ms,
             ..
         } => {
-            if let Some(run) = view
-                .steps
-                .get_mut(*step_index)
-                .and_then(|step| step.subagent_mut(child_id))
+            use factory_workflows::StepTranscriptEntry::Subagent;
+            if let Some(Subagent { run, record }) =
+                view.steps.get_mut(*step_index).and_then(|step| {
+                    step.transcript
+                        .iter_mut()
+                        .rev()
+                        .find(|e| matches!(e, Subagent { run, .. } if &run.child_id == child_id))
+                })
                 && run.status == SubagentStatus::Queued
             {
                 run.status = SubagentStatus::Running;
+                if let Some(record) = record {
+                    record.started_ms = *started_ms;
+                }
             }
         }
         RunnerEvent::SubagentTranscriptAppended {

@@ -13,6 +13,8 @@ pub(super) fn stamp(t: i64) -> Option<String> {
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(super) struct Line {
     pub time: String,
+    pub owner: String,
+    pub depth: usize,
     pub verb: &'static str,
     pub target: String,
     pub status: String,
@@ -51,7 +53,11 @@ fn action(tool: &str) -> &'static str {
 impl Line {
     pub fn new(r: &WorkflowRunViewData, loc: &Location) -> Option<Self> {
         let entry = loc.get(r)?;
-        let mut line = Self::default();
+        let mut line = Self {
+            owner: children::owner(r, loc),
+            depth: loc.path.len().saturating_sub(1),
+            ..Self::default()
+        };
         if let Some(m) = entry.record() {
             line.time = stamp(m.recorded_ms).unwrap_or_default();
             let mut notes = Vec::new();
@@ -150,8 +156,21 @@ impl Line {
                 )
             }
             Entry::Subagent { run, .. } => {
-                line.status = run.status.label().into();
-                ("Started", format!("{} — {}", run.label(), start(&run.task)))
+                use factory_types::SubagentStatus;
+                let n = loc.child_calls;
+                line.status = format!(
+                    "{} · {n} tool call{}",
+                    run.status_line(),
+                    if n == 1 { "" } else { "s" }
+                );
+                if run.status == SubagentStatus::Running {
+                    line.since = entry.record().and_then(|m| m.started_ms);
+                }
+                line.error = run.status == SubagentStatus::Failed;
+                (
+                    "Delegated",
+                    format!("{} — {}", run.label(), start(&run.task)),
+                )
             }
             Entry::SubagentWait { wait, .. } => ("Waited", wait.headline()),
         };
@@ -162,6 +181,7 @@ impl Line {
     pub fn sentence(&self) -> String {
         [
             self.time.as_str(),
+            &self.owner,
             self.verb,
             &self.target,
             &self.status,

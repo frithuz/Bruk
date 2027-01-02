@@ -60,7 +60,9 @@ pub fn matches(
             _ => false,
         },
     };
-    kind && (query.is_empty() || find(e, query).is_some())
+    kind && (query.is_empty()
+        || find(e, query).is_some()
+        || (loc.path.len() > 1 && children::owner(r, loc).to_lowercase().contains(query)))
 }
 
 fn find<'a>(e: &'a Entry, query: &str) -> Option<Cow<'a, str>> {
@@ -140,12 +142,12 @@ pub struct Hit {
 }
 
 impl Hit {
-    pub fn new(entry: &Entry, query: &str) -> Option<Self> {
+    pub fn new(entry: &Entry, owner: &str, query: &str) -> Option<Self> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return None;
         }
-        let field = find(entry, &q)?;
+        let field = find(entry, &q).unwrap_or(Cow::Borrowed(owner));
         let at = field.to_lowercase().find(&q)?;
         let range = original(&field, at..at + q.len());
         let left = &field[..range.start];

@@ -289,6 +289,8 @@ pub enum RunnerEvent {
         step_index: usize,
         node_path: NodePath,
         child_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_ms: Option<i64>,
     },
     /// A subagent of the step's agent did something: one of its replies, tool calls or notices,
     /// for its run in the step's transcript (BRUK-113).
