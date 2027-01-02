@@ -720,6 +720,11 @@ pub(super) fn requests(page: Page) -> impl IntoElement {
     let choices = computed(move || {
         page.description.with(|d| {
             page.run.with(|r| {
+                // The saved rows still describe the work before the interruption.
+                // None is a live job until recovery.
+                if r.execution_state == RunExecutionState::Interrupted {
+                    return vec![];
+                }
                 let mut buttons = vec![];
                 let mut requested = vec![];
                 for request in d.headline(r).requests {

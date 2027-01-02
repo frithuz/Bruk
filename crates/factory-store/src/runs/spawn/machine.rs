@@ -95,6 +95,7 @@ pub(crate) fn resume_recovered(
         number,
         &events,
     );
+    prepare_recovered_view(&mut view);
     let host = journal.checkpoint().host();
     view.accounts.clone_from(&host.accounts);
     let from_queue = queues().with_untracked(|queues| {
@@ -118,6 +119,29 @@ pub(crate) fn resume_recovered(
     let config = prepare(&launch, Some(journal))?;
     start_machine(launch, true, config, None);
     Ok(())
+}
+
+/// The old worker's requests survive in history. The new worker must verify
+/// each gate before it can accept an answer. Keep the gate ID, snapshot and
+/// draft together, and let ApprovalRequested restore the live prompt.
+fn prepare_recovered_view(view: &mut WorkflowRunViewData) {
+    for step in &mut view.steps {
+        if step.status == RunStepStatus::NeedsApproval {
+            if let Some(id) = &step.gate_id {
+                view.facts.route.requests.remove(id);
+            }
+            step.status = RunStepStatus::Queued;
+            step.next_callout = None;
+        }
+    }
+    // A crash can leave the last recorded state at the prompt itself.
+    if let Ok(recovered) = view
+        .execution_state
+        .after(RunStatusEvent::Interrupted)
+        .and_then(|state| state.after(RunStatusEvent::Recovered))
+    {
+        view.execution_state = recovered;
+    }
 }
 
 pub(super) fn prepare(launch: &RunLaunch, saved: Option<Journal>) -> Result<Launch, String> {
@@ -185,4 +209,60 @@ pub(super) fn prepare(launch: &RunLaunch, saved: Option<Journal>) -> Result<Laun
         task: launch.task.clone(),
         input_keys: launch.input_keys.clone(),
     })
+}
+
+#[test]
+fn a_replayed_gate_only_asks_for_an_answer_when_the_worker_reopens_it() {
+    use factory_runner_api::apply_runner_event_to_view_data;
+    use factory_workflows::{RunStepDetail, run_description::Description};
+
+    let mut view = WorkflowRunViewData::starting("checkout", "Approve", 1);
+    let gate = RunnerEvent::ApprovalRequested {
+        gate_id: "second".into(),
+        step_index: 1,
+        step_title: "Review".into(),
+        node_path: "review/gate".parse().unwrap(),
+        prompt: "Second approval".into(),
+        branch_name: "main".into(),
+        base_branch: "main".into(),
+        diff_summary: vec![],
+        choices: vec![],
+    };
+    view.steps = vec![
+        RunStepDetail {
+            status: RunStepStatus::Done,
+            gate_id: Some("first".into()),
+            ..Default::default()
+        },
+        RunStepDetail {
+            node_path: "review/gate".parse().unwrap(),
+            ..Default::default()
+        },
+    ];
+    apply_runner_event_to_view_data(&mut view, &gate);
+    view.facts
+        .route
+        .requests
+        .insert("second".into(), view.steps[1].node_path.clone());
+    assert_eq!(view.execution_state, RunExecutionState::NeedsApproval);
+
+    let mut interrupted = view.clone();
+    interrupted
+        .change_status(RunStatusEvent::Interrupted)
+        .unwrap();
+    prepare_recovered_view(&mut interrupted);
+    prepare_recovered_view(&mut view);
+    assert_eq!(view, interrupted);
+    let (headline, _) = Description::overview(&view);
+    assert!(headline.requests.is_empty());
+    assert_eq!(view.execution_state, RunExecutionState::Running);
+    assert_eq!(view.steps[0].status, RunStepStatus::Done);
+    assert_eq!(view.steps[1].gate_id.as_deref(), Some("second"));
+    assert!(view.steps[1].next_callout.is_none());
+
+    apply_runner_event_to_view_data(&mut view, &gate);
+    let (headline, _) = Description::overview(&view);
+    assert_eq!(headline.requests.len(), 1);
+    assert_eq!(headline.requests[0].id.as_deref(), Some("second"));
+    assert_eq!(view.execution_state, RunExecutionState::NeedsApproval);
 }

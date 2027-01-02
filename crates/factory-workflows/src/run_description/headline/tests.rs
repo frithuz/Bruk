@@ -119,6 +119,8 @@ fn simultaneous_requests_take_priority_and_survive_pause_without_becoming_work()
     assert_eq!(line.label, RunLabel::NeedsYou);
     assert!(line.text.contains("paused"));
     assert_eq!(line.requests.len(), 4);
+    view.execution_state = State::Interrupted;
+    assert!(headline(&view).requests.is_empty());
     view.execution_state = State::Stopped;
     assert!(headline(&view).requests.is_empty());
 }

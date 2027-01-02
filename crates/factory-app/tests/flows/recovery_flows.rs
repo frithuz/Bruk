@@ -552,6 +552,7 @@ fn recovery_actions_remain_in_reach_with_many_pending_gates() {
     let mut app = open_interrupted(&path);
     app.wait_until_idle().unwrap();
     let layout = Layout::of(app.screen());
+    assert!(!app.screen().matches("id:rp-requests").unwrap());
     let viewport = layout.edges("id:wf-recovery-operations");
     assert!(viewport.height() > 0.0 && viewport.height() <= 180.0);
     assert!(
@@ -693,6 +694,9 @@ fn recovery_restores_only_the_unanswered_gate_and_uses_the_frozen_closure() {
     app.wait_for("id:wf-recovery-banner").unwrap();
     app.press("id:wf-recovery-check").unwrap();
     app.wait_for("id:wf-recovery-continue").unwrap();
+    // The interrupted worker's request is still in history, but cannot be answered yet.
+    assert!(!app.screen().matches("id:rp-request").unwrap());
+    assert!(!app.screen().matches("id:wf-approve-gate-btn").unwrap());
     app.press("id:wf-recovery-continue").unwrap();
     // Wait for the restored worker. Only the still-open request can be answered.
     app.wait_for("id:rp-request >> nth=0 >> text:/Your review is needed/")

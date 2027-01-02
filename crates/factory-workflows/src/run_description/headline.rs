@@ -70,7 +70,9 @@ impl Description {
 
     fn requests(&self, view: &View) -> Vec<Request> {
         let mut result = vec![];
-        if view.execution_state.is_terminal() {
+        // An interrupted run has no worker to answer. Recover it first.
+        // A paused run can still accept an answer for its saved gate.
+        if view.execution_state.is_terminal() || view.execution_state == State::Interrupted {
             return result;
         }
         let mut recorded = BTreeSet::new();
