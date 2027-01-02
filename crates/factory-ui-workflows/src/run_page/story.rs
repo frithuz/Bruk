@@ -5,11 +5,13 @@ use chrono::{DateTime, Local};
 use factory_types::current_unix_millis;
 use factory_workflows::run_description::story::{Paragraph, Story};
 
+mod links;
+
 fn stamp(t: i64) -> Option<DateTime<Local>> {
     DateTime::from_timestamp_millis(t).map(|d| d.with_timezone(&Local))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Band {
     Past,
     Current,
@@ -70,6 +72,7 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
         page.description
             .with(|d| page.run.with(|r| d.story(r, now.get())))
     });
+    let reading = links::Reading::track(page, story);
     remembered_scroll(&page.id.get_untracked(), "story")
         .test_id("rp-story-scroll")
         .child(
@@ -79,13 +82,18 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
                 .pt(px(10.))
                 .pb(px(24.))
                 .gap(px(7.))
-                .child(section(page, story, Band::Past))
-                .child(section(page, story, Band::Current))
-                .child(section(page, story, Band::Next)),
+                .child(section(page, story, Band::Past, reading.clone()))
+                .child(section(page, story, Band::Current, reading.clone()))
+                .child(section(page, story, Band::Next, reading.clone())),
         )
 }
 
-fn section(page: Page, story: Memo<Story>, band: Band) -> impl IntoElement {
+fn section(
+    page: Page,
+    story: Memo<Story>,
+    band: Band,
+    reading: links::Reading,
+) -> impl IntoElement {
     let paragraph = computed(move || story.with(|s| band.paragraph(s).clone()));
     let note = computed(move || story.with(|s| band.note(s)));
     let current = band == Band::Current;
@@ -120,6 +128,10 @@ fn section(page: Page, story: Memo<Story>, band: Band) -> impl IntoElement {
             row.child(
                 view()
                     .min_w(px(0.))
+                    .element_ref(&reading.heading(band))
+                    .test_id(&format!("{}-heading", band.id()))
+                    .focusable(true)
+                    .focus_visible(factory_ui_common::controls::focus_ring)
                     .w(px(120.))
                     .gap(px(4.))
                     .pt(px(4.))
@@ -140,21 +152,7 @@ fn section(page: Page, story: Memo<Story>, band: Band) -> impl IntoElement {
                         },
                     )),
             )
-            .child(
-                view()
-                    .min_w(px(0.))
-                    .flex_shrink(1.)
-                    .flex_grow(1.)
-                    .basis(px(370.))
-                    .max_w(px(if current { 806. } else { 710. }))
-                    .child(
-                        text(move || paragraph.with(Paragraph::text))
-                            .text_size(px(if current { 23. } else { 20. }))
-                            .line_height(px(if current { 35. } else { 32. }))
-                            .shrink_and_wrap()
-                            .text_color(palette::text_primary()),
-                    ),
-            )
+            .child(links::paragraph(page, band, paragraph, reading.clone()))
         },
     )
 }

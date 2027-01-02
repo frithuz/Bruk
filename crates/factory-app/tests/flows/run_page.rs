@@ -791,3 +791,110 @@ fn story_draws_three_sections_from_one_snapshot_and_wraps_at_narrow_widths() {
     app.press_key("mod+1").unwrap();
     app.wait_for("id:rp-right-now").unwrap();
 }
+
+#[test]
+fn wrapped_story_link_is_one_stop_and_the_paragraph_reads_as_a_sentence() {
+    let mut run = story_fixture();
+    let card = run
+        .chart
+        .as_mut()
+        .unwrap()
+        .definitions
+        .values_mut()
+        .flat_map(|d| d.cards.iter_mut())
+        .find(|card| card.title == "Implement fix")
+        .unwrap();
+    card.story.doing =
+        Some("writing a fix for the account totals in the export and the refund history".into());
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    resize_window_holding(&mut app, "id:rp-page", Size::new(px(510.), px(960.)));
+    let link = "id:rp-right-now-step";
+    app.tab_to(link);
+    assert_eq!(app.screen().count(link).unwrap(), 1);
+    let layout = Layout::of(app.screen());
+    layout.assert_wraps("id:rp-right-now-step-words");
+    layout.assert_inside("id:rp-right-now-step-words", link);
+    layout.assert_within_sides(link, "id:rp-story-scroll");
+    let group = app
+        .screen()
+        .accessibility(Some("id:rp-right-now-paragraph"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        group.name.starts_with(
+            "Codex is writing a fix for the account totals in the export and the refund history."
+        ),
+        "{group:?}"
+    );
+    let node = app.screen().accessibility(Some(link)).unwrap().unwrap();
+    assert_eq!(node.role, Some(AccessibilityRole::Link));
+    assert_eq!(node.name, "Implement fix, Running, opens details");
+    app.press_key("enter").unwrap();
+    app.wait_for("id:rp-follow").unwrap();
+    assert!(app.screen().selected(link).unwrap());
+    let before = app.screen().id(link).unwrap();
+    run.facts.route.frames[1]
+        .counters
+        .insert("attempt".into(), 2);
+    refresh(&mut app, &dir, run);
+    assert_eq!(app.screen().id(link).unwrap(), before);
+    assert!(app.has_focus_ring(link));
+    app.press_key("space").unwrap();
+    assert!(app.screen().selected(link).unwrap());
+    app.tab_to("id:rp-next-step >> nth=0");
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-explanation >> text:Run tests").unwrap();
+    app.wait_for("id:rp-explanation >> text:After “Implement fix”")
+        .unwrap();
+}
+
+#[test]
+fn the_same_try_moves_into_history_without_losing_keyboard_focus() {
+    let mut run = story_fixture();
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    app.tab_to("id:rp-right-now-step");
+    app.press_key("space").unwrap();
+    let again = run.steps[1].clone();
+    run.steps[1].status = RunStepStatus::Done;
+    run.steps.push(RunStepDetail { number: 3, ..again });
+    run.active_step_index = 2;
+    refresh(&mut app, &dir, run);
+    let old = "id:rp-so-far-step >> nth=1";
+    app.wait_for(old).unwrap();
+    assert!(app.has_focus_ring(old));
+    assert!(app.screen().selected(old).unwrap());
+    assert!(!app.screen().selected("id:rp-right-now-step").unwrap());
+    app.wait_for("id:rp-try-0 >> text:Selected · Try 1 · Done")
+        .unwrap();
+}
+
+#[test]
+fn a_future_link_follows_its_visit_and_a_removed_link_returns_to_the_section() {
+    let mut run = story_fixture();
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    app.tab_to("id:rp-next-step >> nth=0");
+    app.press_key("space").unwrap();
+    run.steps[1].status = RunStepStatus::Done;
+    run.steps.push(RunStepDetail {
+        number: 3,
+        node_path: "fix/fix_loop/test/run_tests".parse().unwrap(),
+        title: "Run tests".into(),
+        step_kind: "shell_command".into(),
+        status: RunStepStatus::Running,
+        ..Default::default()
+    });
+    run.active_step_index = 2;
+    run.facts.route.frames[1].active = vec!["test".parse().unwrap()];
+    refresh(&mut app, &dir, run.clone());
+    let running = "id:rp-right-now-step";
+    app.wait_for(running).unwrap();
+    assert!(app.has_focus_ring(running));
+    assert!(app.screen().selected(running).unwrap());
+    run.execution_state = RunExecutionState::Interrupted;
+    refresh(&mut app, &dir, run);
+    assert!(!app.screen().matches(running).unwrap());
+    assert!(app.has_focus_ring("id:rp-right-now-heading"));
+}

@@ -66,6 +66,7 @@ fn chosen<'a>(
 ) -> Option<&'a Visit> {
     match selected {
         Some(Selection::Visit(id)) => d.visit(id),
+        Some(Selection::Upcoming(key, index)) => d.visits.get(*d.step(key)?.visits.get(*index)?),
         Some(Selection::Step(key)) => d.visits.get(*d.step(key)?.visits.last()?),
         Some(Selection::Gate(id)) => d.at_row(
             run.steps
@@ -110,7 +111,7 @@ impl Facts {
                 let mut facts = Self::default();
                 let visit = chosen(&selected, r, d);
                 let key = match &selected {
-                    Some(Selection::Step(key)) => Some(key),
+                    Some(Selection::Step(key) | Selection::Upcoming(key, _)) => Some(key),
                     _ => visit.map(|v| &d.steps[v.step].key),
                 };
                 if let Some(StepKey::Path(path)) = key {
@@ -123,6 +124,29 @@ impl Facts {
                         facts.raw.push(format!("Name in workflow · {}", card.title));
                         facts.status = "Not started".into();
                         facts.description.extend(card.description.clone());
+                        if visit.is_none() {
+                            if card.description.is_none()
+                                && let Some(words) = &card.story.next
+                            {
+                                facts.description.push(format!("What it does · {words}"));
+                            }
+                            if let Some(next) = d.upcoming.steps.iter().find(|n| n.path == *path) {
+                                if !next.required {
+                                    facts.status = "Possible next step".into()
+                                }
+                                facts.description.extend(next.after_join.clone());
+                                facts.description.extend(next.conditions.clone());
+                                if next.conditions.is_empty()
+                                    && next.after_join.is_none()
+                                    && let Some(active) =
+                                        d.at_row(r.active_step_index).filter(|v| live(v.status))
+                                    && !active.parallel
+                                    && next.lanes.is_empty()
+                                {
+                                    facts.description.push(format!("After “{}”", active.title));
+                                }
+                            }
+                        }
                         let (_, scope) = chart.scope(&owner);
                         facts.routes(card, path.id(), &scope.cards);
                     }

@@ -36,6 +36,9 @@ impl Main {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
     Step(StepKey),
+    /// The next visit after the specified number of recorded tries.
+    /// A future retry never opens the previous attempt's inspector.
+    Upcoming(StepKey, usize),
     Visit(VisitId),
     Gate(String),
 }
@@ -399,6 +402,11 @@ pub(crate) fn module_row(
             .iter()
             .position(|s| s.gate_id.as_ref() == Some(id)),
         Selection::Visit(id) => visit_row(view, id),
+        Selection::Upcoming(key, index) => {
+            let d = factory_workflows::run_description::Description::from_view(view);
+            let v = d.visits.get(*d.step(key)?.visits.get(*index)?)?;
+            visit_row(view, &v.id)
+        }
         Selection::Step(StepKey::Path(path)) => view
             .facts
             .tries

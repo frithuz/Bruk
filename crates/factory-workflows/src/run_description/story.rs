@@ -343,10 +343,13 @@ impl Description {
             p.stop();
             return p;
         }
+        let mut linked = std::collections::HashSet::new();
         for req in headline.requests {
             p.sentence();
             p.say(req.text);
-            if let Some(v) = req.row.and_then(|i| self.at_row(i)) {
+            if let Some(v) = req.row.and_then(|i| self.at_row(i))
+                && linked.insert(&v.id)
+            {
                 p.say(" for ");
                 p.step(v, quoted(&title(v)));
             }
@@ -354,6 +357,9 @@ impl Description {
         }
         let mut previous = None;
         for &v in visits {
+            if linked.contains(&v.id) {
+                continue;
+            }
             p.sentence();
             if previous.is_some_and(|prior| overlap(prior, v, r)) {
                 p.say("Meanwhile, ");
