@@ -127,6 +127,11 @@ pub struct RunFacts {
     pub sequence: u64,
     pub task: Option<String>,
     pub storage: Option<crate::output::StoragePause>,
+    /// Keep the notice attached to the original call after Resume.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub storage_resumed: std::collections::BTreeSet<crate::transcript::EntryId>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub partial_output: std::collections::BTreeSet<crate::transcript::EntryId>,
     pub tries: Vec<TryRecord>,
     pub route: crate::route::Route,
     pub changes: crate::changes::Changes,
@@ -206,8 +211,21 @@ impl RunFacts {
         let sequence = self.sequence;
         match fact {
             RunFact::ContextV1 { task } => self.task = Some(task.clone()),
-            RunFact::OutputV1 { .. } => {}
-            RunFact::StorageV1 { pause } => self.storage = *pause,
+            RunFact::OutputV1 { seal } => {
+                if !seal.complete {
+                    self.partial_output.insert(seal.entry);
+                }
+            }
+            RunFact::StorageV1 { pause } => {
+                if let Some(pause) = pause {
+                    if pause.reason == crate::output::Failure::Lost {
+                        self.partial_output.insert(pause.entry);
+                    }
+                } else if let Some(prior) = self.storage {
+                    self.storage_resumed.insert(prior.entry);
+                }
+                self.storage = *pause;
+            }
             RunFact::FinalMessageV1 { attempt, text } => {
                 if let Some(record) = self.tries.iter_mut().rev().find(|t| t.id == *attempt) {
                     record.final_message.get_or_insert_with(|| text.clone());

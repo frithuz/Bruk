@@ -18,6 +18,8 @@ use nsh_core::{
 };
 use tempfile::TempDir;
 
+mod activity;
+
 #[component]
 fn RunWindow() -> impl IntoElement {
     store::watch_window_for_module_views();

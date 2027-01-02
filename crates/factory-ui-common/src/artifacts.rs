@@ -11,7 +11,7 @@ pub use archive::archive;
 pub fn panel(source: Source, blocked: Signal<bool>) -> AnyElement {
     let prefix = match &source {
         Source::Gate(_) => "inbox",
-        Source::Step { .. } => "wf",
+        Source::Step { .. } | Source::Visit { .. } => "wf",
     };
     let loaded = signal_with(None, SignalEquals::Never);
     effect(move || {

@@ -42,12 +42,54 @@ pub enum Source {
         row: usize,
         gate: Option<String>,
     },
+    Visit {
+        run: String,
+        attempt: String,
+    },
     Gate(String),
+}
+
+/// Discover links without opening file bodies, including attempts
+/// that share the same transcript row after a manual retry.
+pub async fn activity_files(run: String) -> Result<Vec<(usize, String)>, &'static str> {
+    let Some(db) = database() else {
+        return Ok(Vec::new());
+    };
+    spawn_blocking_task(move || {
+        let db = db.lock().map_err(|_| UNAVAILABLE)?;
+        let Some(project) = db.project_for_run(&run).map_err(|_| UNAVAILABLE)? else {
+            return Ok(vec![]);
+        };
+        let versions = db
+            .artifact_versions(project, &run)
+            .map_err(|_| UNAVAILABLE)?;
+        let attempts = db
+            .artifact_attempts(project, &run)
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(attempts
+            .into_iter()
+            .filter_map(|a| {
+                let row = a.row?;
+                let files = a.review.as_ref().map_or_else(
+                    || {
+                        versions
+                            .iter()
+                            .any(|v| v.attempt == a.attempt && v.invocation == a.invocation)
+                    },
+                    |r| !r.required.is_empty(),
+                );
+                files.then_some((row, a.attempt))
+            })
+            .collect())
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
 }
 
 impl Source {
     fn includes(&self, attempt: &ArtifactAttempt) -> bool {
         match self {
+            Self::Visit { attempt: id, .. } => attempt.attempt == *id,
             Self::Step {
                 row, gate: None, ..
             } => attempt.row == Some(*row),
@@ -69,7 +111,7 @@ impl Source {
 
     fn rows(&self, db: Database) -> Result<Vec<Row>, &'static str> {
         let run = match self {
-            Self::Step { run, .. } => run.as_str(),
+            Self::Step { run, .. } | Self::Visit { run, .. } => run.as_str(),
             Self::Gate(id) => match id.rsplit_once(":gate:") {
                 Some((run, _)) => run,
                 None => return Ok(vec![]),
@@ -77,14 +119,14 @@ impl Source {
         };
         let (attempts, versions) = {
             let db = db.lock().map_err(|_| UNAVAILABLE)?;
-            let Some(saved) = db.get_workflow_run_by_id(run).map_err(|_| UNAVAILABLE)? else {
+            let Some(project) = db.project_for_run(run).map_err(|_| UNAVAILABLE)? else {
                 return Ok(vec![]);
             };
             let attempts = db
-                .artifact_attempts(saved.project_id, run)
+                .artifact_attempts(project, run)
                 .map_err(|_| UNAVAILABLE)?;
             let versions = db
-                .artifact_versions(saved.project_id, run)
+                .artifact_versions(project, run)
                 .map_err(|_| UNAVAILABLE)?;
             (attempts, versions)
         };

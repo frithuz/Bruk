@@ -1616,6 +1616,18 @@ impl ProjectDatabase {
         Ok(out)
     }
 
+    /// Resolve the owner without loading the transcript or final diff.
+    pub fn project_for_run(&self, id: &str) -> Result<Option<ProjectId>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT project_id FROM workflow_runs WHERE id=?1",
+                params![id],
+                |row| Ok(row.get::<_, i64>(0)? as ProjectId),
+            )
+            .optional()?)
+    }
+
     /// Header metadata without deserializing the displayed transcript twice.
     pub fn run_started_at(&self, id: &str) -> Result<Option<i64>, StorageError> {
         Ok(self

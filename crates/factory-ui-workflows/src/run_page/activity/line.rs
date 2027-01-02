@@ -1,0 +1,173 @@
+use super::*;
+use chrono::{DateTime, Local};
+use factory_workflows::{
+    StepTranscriptEntry as Entry, ToolStatusTone as Tone, output::Failure,
+    run_description::Location,
+};
+
+pub(super) fn stamp(t: i64) -> Option<String> {
+    DateTime::from_timestamp_millis(t)
+        .map(|time| time.with_timezone(&Local).format("%H:%M:%S").to_string())
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(super) struct Line {
+    pub time: String,
+    pub verb: &'static str,
+    pub target: String,
+    pub status: String,
+    pub note: String,
+    pub error: bool,
+    pub since: Option<i64>,
+}
+
+fn start(text: &str) -> String {
+    text.trim_start()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(240)
+        .collect()
+}
+
+fn action(tool: &str) -> &'static str {
+    match tool {
+        "Read" => "Read",
+        "Edit" | "Edited" => "Edited",
+        "Delete" => "Deleted",
+        "Move" => "Moved",
+        "Search" | "Searched" => "Searched",
+        "Run" | "Ran" => "Ran",
+        "Fetch" => "Fetched",
+        "Think" => "Thought",
+        "Switch mode" => "Switched mode",
+        _ => "Used",
+    }
+}
+
+impl Line {
+    pub fn new(r: &WorkflowRunViewData, loc: &Location) -> Option<Self> {
+        let entry = loc.get(r)?;
+        let mut line = Self::default();
+        if let Some(m) = entry.record() {
+            line.time = stamp(m.recorded_ms).unwrap_or_default();
+            let mut notes = Vec::new();
+            if let Some(pause) = r.facts.storage.filter(|pause| pause.entry == m.id) {
+                notes.push(match pause.reason {
+                    Failure::DiskFull => "Paused for storage. The disk is full.",
+                    Failure::Unavailable => "Paused for storage. Couldn’t save the output.",
+                    Failure::Lost => "Paused for storage. Some output was lost.",
+                });
+            }
+            if r.facts.storage_resumed.contains(&m.id) {
+                notes.push("Resumed after a storage pause.");
+            }
+            if r.facts.partial_output.contains(&m.id) {
+                notes.push("Incomplete capture.");
+            }
+            line.note = notes.join(" ");
+        }
+        let (verb, target) = match entry {
+            Entry::AgentTurn {
+                body,
+                attempt_banner,
+                ..
+            } => {
+                if let Some(b) = attempt_banner {
+                    line.status = b.summary.clone();
+                }
+                ("Said", start(body))
+            }
+            Entry::ToolCall {
+                verb,
+                target,
+                status_text,
+                status_tone,
+                ..
+            } => {
+                let code = entry.record().and_then(|m| m.exit_code);
+                line.error = *status_tone == Tone::Error || code.is_some_and(|c| c != 0);
+                line.status = if entry.running() {
+                    line.since = entry.record().and_then(|m| m.started_ms);
+                    "Running".into()
+                } else {
+                    match status_text.as_str() {
+                        "done" => "Done".into(),
+                        "failed" => "Failed".into(),
+                        "stopped" => "Stopped".into(),
+                        s => s.to_owned(),
+                    }
+                };
+                if let Some(code) = code {
+                    let code = format!("exit {code}");
+                    if !line.status.to_lowercase().contains(&code) {
+                        if !line.status.is_empty() {
+                            line.status.push_str(" · ");
+                        }
+                        line.status.push_str(&code);
+                    }
+                }
+                let action = action(verb);
+                let mut target = start(target);
+                if action == "Used"
+                    && verb != "Tool"
+                    && !verb.is_empty()
+                    && !target.starts_with(verb)
+                {
+                    target = format!("{verb} {target}");
+                }
+                (action, target)
+            }
+            Entry::UserSteering { message, .. } => ("You said", start(message)),
+            Entry::Notice { message, .. } => ("Notice", start(message)),
+            Entry::Failure { message, .. } => {
+                line.error = true;
+                ("Failed", start(message))
+            }
+            Entry::McpProblem { problem, .. } => {
+                line.error = true;
+                (
+                    "MCP problem",
+                    format!(
+                        "{} {}",
+                        problem.server.as_deref().unwrap_or("Server"),
+                        start(&problem.reason)
+                    ),
+                )
+            }
+            Entry::SecretProblem { problem, .. } => {
+                line.error = true;
+                (
+                    "Secret problem",
+                    format!(
+                        "{} {}",
+                        problem.secret_name.as_deref().unwrap_or("Secret"),
+                        start(&problem.reason)
+                    ),
+                )
+            }
+            Entry::Subagent { run, .. } => {
+                line.status = run.status.label().into();
+                ("Started", format!("{} — {}", run.label(), start(&run.task)))
+            }
+            Entry::SubagentWait { wait, .. } => ("Waited", wait.headline()),
+        };
+        line.verb = verb;
+        line.target = target;
+        Some(line)
+    }
+    pub fn sentence(&self) -> String {
+        [
+            self.time.as_str(),
+            self.verb,
+            &self.target,
+            &self.status,
+            &self.note,
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}

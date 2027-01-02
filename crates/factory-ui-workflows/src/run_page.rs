@@ -10,6 +10,7 @@ use factory_workflows::{RunExecutionState, WorkflowRunViewData, run_description:
 use nsh_core::{element::desktop::MenuItem, prelude::*};
 use std::sync::Arc;
 
+mod activity;
 mod header;
 mod inspector;
 mod latest;
@@ -151,6 +152,9 @@ fn content(page: Page) -> impl IntoElement {
             }
             if screen == Screen::Main(Main::Story) {
                 area = area.child(story::view_for_run(page));
+            }
+            if matches!(screen, Screen::Activity(_)) {
+                area = area.child(activity::panel(page));
             }
             if let Screen::Module(reference) = screen {
                 area = area.child(work::module(page, reference));

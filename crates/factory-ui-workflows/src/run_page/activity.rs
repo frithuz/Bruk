@@ -1,0 +1,401 @@
+//! Entry IDs and saved initial sequence numbers keep a changing
+//! transcript readable while parallel tries are producing output.
+use super::*;
+use factory_workflows::run_description::{EntryKey, VisitId};
+use line::{Line, stamp};
+use rows::Row;
+
+mod line;
+mod rows;
+
+#[derive(Clone, Copy)]
+struct Log {
+    page: Page,
+    rows: Memo<Arc<Vec<Row>>>,
+    list: ElementRef,
+}
+
+impl Log {
+    fn new(page: Page) -> Self {
+        let files = signal(Vec::new());
+        let unavailable = signal(None);
+        let fetch = signal(0u64);
+        effect(move || {
+            let revision = store::artifacts::revision();
+            let id = page.id.get();
+            fetch.set(revision);
+            spawn(async move {
+                let result = store::artifacts::activity_files(id).await;
+                if fetch.get_untracked() != revision {
+                    return;
+                }
+                match result {
+                    Ok(items) => {
+                        files.set(items);
+                        unavailable.set(None);
+                    }
+                    Err(message) => unavailable.set(Some(message)),
+                }
+            });
+        });
+        let rows = computed(move || {
+            page.description.with(|d| {
+                page.run
+                    .with(|r| files.with(|f| Arc::new(rows::build(r, d, f))))
+            })
+        });
+        effect(move || {
+            if let Some(error) = unavailable.get() {
+                store::set_status_message(error)
+            }
+        });
+        Self {
+            page,
+            rows,
+            list: element_ref(),
+        }
+    }
+    fn row(self, position: usize) -> Option<Row> {
+        self.rows.with(|rows| rows.get(position).cloned())
+    }
+    // A new call in an earlier parallel group can be a long way
+    // from the bottom of the list. Upcoming rows have no clock.
+    fn newest(self) -> Option<usize> {
+        self.rows.with(|rows| {
+            self.page.description.with(|d| {
+                self.page.run.with(|r| {
+                    let mut latest = None;
+                    let mut order = None;
+                    for (i, row) in rows.iter().enumerate() {
+                        let Row::Entry(entry) = row else { continue };
+                        let at = d.entries.get(*entry)?.get(r)?.record().map(|m| m.initial);
+                        if at.is_none() || at >= order {
+                            order = at;
+                            latest = Some(i);
+                        }
+                    }
+                    latest
+                })
+            })
+        })
+    }
+    fn show_newest(self) {
+        if let Some(i) = self.newest() {
+            self.list
+                .scroll_to_index(i as u32, Percentage(0.65), px(0.), false);
+        } else {
+            self.list.scroll_to_end(false);
+        }
+    }
+    fn render(self, row: Row) -> AnyElement {
+        let page = self.page;
+        match row {
+            Row::Entry(i) => entry(page, i).into_element(),
+            Row::Heading(i) => dynamic(move || {
+                page.description.with(|d| {
+                    page.run.with(|r| {
+                        let Some(v) = d.visits.get(i) else {
+                            return view().into_element();
+                        };
+                        let mut facts = Vec::new();
+                        facts.extend(v.actor.clone());
+                        if let Some(t) = v.record(r) {
+                            facts.extend(t.started_ms.and_then(stamp));
+                            if let Some(ms) = t.duration_ms {
+                                facts.push(format!("took {}", inspector::duration(ms)));
+                            }
+                        } else if let Some(s) = r.steps.get(v.row) {
+                            facts.extend(s.duration.clone());
+                        }
+                        heading(
+                            format!("{}, try {}", v.title, v.ordinal),
+                            facts.join(" · "),
+                            v.label(),
+                        )
+                        .into_element()
+                    })
+                })
+            })
+            .into_element(),
+            Row::Unassigned(row) => dynamic(move || {
+                page.run.with(|r| {
+                    let name = r
+                        .steps
+                        .get(row)
+                        .map_or_else(|| format!("Step {}", row + 1), |s| s.title.clone());
+                    heading(name, "Try not recorded".to_owned(), "")
+                })
+            })
+            .into_element(),
+            Row::Files(attempt) => files(page, attempt).into_element(),
+            Row::Future => heading("Still to come".to_owned(), String::new(), "").into_element(),
+            Row::Next(i) => dynamic(move || {
+                page.description.with(|d| {
+                    let Some(next) = d.upcoming.steps.get(i) else {
+                        return view().into_element();
+                    };
+                    let who = match next.src.as_str() {
+                        "bruk.gate" => "You",
+                        "bruk.shell" => "Machine",
+                        "bruk.agent" => "Agent",
+                        s if s.starts_with("bruk.") => "Bruk",
+                        _ => "Module",
+                    };
+                    let mut reasons = next.conditions.clone();
+                    reasons.extend(next.after_join.clone());
+                    if !next.required && reasons.is_empty() {
+                        reasons.push("Possible step".into());
+                    }
+                    view()
+                        .test_id("rp-still-to-come")
+                        .mx(px(16.))
+                        .py(px(9.))
+                        .gap(px(9.))
+                        .min_w(px(0.))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .child(inspector::label(next.title.clone()))
+                        .child(inspector::body(who))
+                        .child(inspector::body(reasons.join(" · ")))
+                        .into_element()
+                })
+            })
+            .into_element(),
+        }
+    }
+}
+
+fn heading(name: String, detail: String, status: &'static str) -> impl IntoElement {
+    let label = [name.as_str(), &detail, status]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    view()
+        .role(AccessibilityRole::Header)
+        .label(label)
+        .test_id("rp-log-heading")
+        .mx(px(14.))
+        .pt(px(14.))
+        .pb(px(8.))
+        .min_w(px(0.))
+        .border_b_1()
+        .border_color(palette::divider_color())
+        .child(
+            view()
+                .accessibility_elements_hidden(true)
+                .flex_row()
+                .flex_wrap()
+                .gap(px(9.))
+                .items_center()
+                .child(
+                    text(name)
+                        .shrink_and_wrap()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(inspector::body(detail))
+                .child(view().flex_grow(1.))
+                .child(inspector::label(status)),
+        )
+}
+
+fn files(page: Page, attempt: String) -> impl IntoElement {
+    let open = signal(false);
+    view()
+        .mx(px(16.))
+        .child(
+            inspector::link("Local files", move || open.set(!open.get()))
+                .expanded(move || Some(open.get()))
+                .test_id("rp-log-files"),
+        )
+        .child(when(
+            move || open.get(),
+            move || {
+                factory_ui_common::artifacts::panel(
+                    store::artifacts::Source::Visit {
+                        run: page.id.get_untracked(),
+                        attempt: attempt.clone(),
+                    },
+                    signal(false),
+                )
+            },
+        ))
+}
+
+fn entry(page: Page, i: usize) -> impl IntoElement {
+    let line = computed(move || {
+        page.description
+            .with(|d| page.run.with(|r| Line::new(r, d.entries.get(i)?)))
+            .unwrap_or_default()
+    });
+    let anchor = element_ref();
+    anchor.on_focus_in(move || {
+        anchor.reveal(
+            RevealOptions::default()
+                .vertical(ScrollAlignment::Nearest)
+                .animated(false),
+        )
+    });
+    button()
+        .element_ref(&anchor)
+        .test_id("rp-log-entry")
+        .accessibility_label(move || Some(SharedString::from(line.with(Line::sentence))))
+        .on_press(move || {
+            if let Some(id) = page
+                .description
+                .with(|d| d.visits.get(d.entries.get(i)?.visit?).map(|v| v.id.clone()))
+            {
+                nav::inspect(nav::Selection::Visit(id));
+            }
+        })
+        .min_w(px(0.))
+        .mx(px(14.))
+        .px(px(6.))
+        .py(px(10.))
+        .min_h(px(42.))
+        .border_b_1()
+        .border_color(palette::divider_color())
+        .hover(|s| s.bg(palette::sidebar_hover_bg()))
+        .child(
+            view()
+                .min_w(px(0.))
+                .gap(px(4.))
+                .accessibility_elements_hidden(true)
+                .child(
+                    view()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            text(move || line.with(|l| l.time.clone()))
+                                .w(px(66.))
+                                .text_size(px(13.))
+                                .text_color(palette::text_secondary()),
+                        )
+                        .child(
+                            text(move || line.with(|l| l.verb))
+                                .min_w(px(67.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(13.))
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            view()
+                                .min_w(px(0.))
+                                .flex_grow(1.)
+                                .flex_shrink(1.)
+                                .basis(px(115.))
+                                .child(
+                                    text(move || line.with(|l| l.target.clone()))
+                                        .shrink_and_truncate_middle()
+                                        .text_size(px(13.5))
+                                        .text_color(palette::text_primary()),
+                                ),
+                        )
+                        .child(
+                            text(move || line.with(|l| l.status.clone()))
+                                .shrink_and_wrap()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(13.))
+                                .text_color(move || {
+                                    if line.with(|l| l.error) {
+                                        palette::destructive_text()
+                                    } else {
+                                        palette::text_secondary()
+                                    }
+                                }),
+                        )
+                        .child(dynamic(move || line.with(|l| l.since).map(latest::elapsed)))
+                        .child(icons::chevron_right(palette::text_secondary())),
+                )
+                .child(when(
+                    move || line.with(|l| !l.note.is_empty()),
+                    move || {
+                        text(move || line.with(|l| l.note.clone()))
+                            .shrink_and_wrap()
+                            .text_size(px(13.))
+                            .text_color(palette::warning_text())
+                    },
+                )),
+        )
+}
+
+pub(super) fn panel(page: Page) -> impl IntoElement {
+    let log = Log::new(page);
+    let list_ref = log.list;
+    let following = signal(true);
+    let more = signal(false);
+    let newest = computed(move || log.newest());
+    let count = computed(move || page.description.with(|d| d.entries.len()));
+    let seen = signal(count.get_untracked());
+    effect(move || {
+        let n = count.get();
+        let old = seen.get_untracked();
+        seen.set(n);
+        if n > old {
+            if following.get_untracked() {
+                after_answer(move || log.show_newest());
+            } else {
+                more.set(true);
+            }
+        }
+    });
+    let rows = list(
+        move || log.rows.with(|rows| rows.len()),
+        move |at| {
+            let row = computed(move || log.row(at.index()));
+            dynamic(move || row.get().map(|item| log.render(item)))
+        },
+    )
+    .test_id("rp-activity-list")
+    .flex_1()
+    .min_w(px(0.))
+    .min_h(px(0.))
+    .element_ref(&list_ref)
+    .estimated_item_size(px(43.))
+    .key_at(move |i| {
+        page.description
+            .with(|d| log.rows.with(|items| items.get(i)?.key(d)))
+    })
+    .on_viewable_items_change(move |event: &ViewableItems| {
+        let end = newest
+            .get_untracked()
+            .is_some_and(|i| event.indices().contains(&i))
+            || event
+                .indices()
+                .contains(&log.rows.with_untracked(|v| v.len().saturating_sub(1)));
+        following.set(end);
+        if end {
+            more.set(false)
+        }
+    });
+    let rows = match newest.get_untracked() {
+        Some(i) if i + 2 < log.rows.with_untracked(|v| v.len()) => {
+            rows.initial_scroll_index(i.saturating_sub(2))
+        }
+        _ => rows.initial_scroll_at_end(),
+    };
+    view()
+        .test_id("rp-log")
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .child(rows)
+        .child(when(
+            move || more.get(),
+            move || {
+                inspector::link("Show new activity", move || {
+                    log.show_newest();
+                    more.set(false);
+                    following.set(true);
+                })
+                .ml(px(16.))
+                .test_id("rp-show-new")
+            },
+        ))
+}
