@@ -415,3 +415,105 @@ fn end_and_copy_include_the_last_line_of_twenty_megabytes() {
         20 * 1024 * 1024 + "first\n\nmiddle\n\nlast\n".len()
     );
 }
+
+fn choose(app: &mut App, field: &str, label: &str) {
+    app.press(field).unwrap();
+    let choice = format!("role:option[{label}]");
+    app.wait_for(&choice).unwrap();
+    app.press(&choice).unwrap();
+}
+
+fn filters_fixture() -> WorkflowRunViewData {
+    let mut run = in_progress();
+    let mut first = recorded_tool("cargo test", false);
+    if let Entry::ToolCall { output_lines, .. } = &mut first {
+        output_lines.push(factory_workflows::TerminalLine {
+            badge: None,
+            badge_tone: factory_workflows::TerminalBadgeTone::Info,
+            text: "Expected ΔPAYMENTS".to_owned(),
+            muted_suffix: None,
+        });
+    }
+    run.steps[0].transcript = vec![
+        first,
+        Entry::Notice {
+            message: "payments warning".into(),
+            record: None,
+        },
+        call("deploy", 3),
+    ];
+    let mut other = run.steps[0].clone();
+    other.title = "Ship".into();
+    other.number = 2;
+    other.node_path = "send/release".parse().unwrap();
+    other.transcript = vec![
+        tool("payments"),
+        Entry::UserSteering {
+            record: None,
+            message: "Ship payments".into(),
+        },
+    ];
+    run.steps.push(other);
+    let mut again = run.steps[0].clone();
+    again.transcript = vec![tool("VERIFY payments")];
+    again.number = 3;
+    run.steps.push(again);
+    run
+}
+#[test]
+fn filters_combine_across_tries_and_do_not_hide_calls_on_a_fresh_entry() {
+    let mut run = filters_fixture();
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    app.press_key("mod+4").unwrap();
+    app.wait_for("Showing 6 of 6 entries").unwrap();
+    app.press_key("mod+f").unwrap();
+    app.press_key("p").unwrap();
+    let input = "id:rp-find";
+    assert_eq!(app.screen().input_text(input).unwrap(), Some("p"));
+    app.type_text(input, "aymEnts").unwrap();
+    app.wait_for("Showing 5 of 6 entries").unwrap();
+    choose(&mut app, "id:rp-step-filter", "1 · Read the issue");
+    app.wait_for("Showing 3 of 6 entries").unwrap();
+    choose(&mut app, "id:rp-kind-filter", "Commands");
+    app.wait_for("Showing 2 of 6 entries").unwrap();
+    assert_eq!(app.screen().count("id:rp-log-heading").unwrap(), 2);
+    assert_eq!(app.screen().count("id:rp-search-hit").unwrap(), 2);
+    assert!(name(&app, "id:rp-log-entry >> nth=0").contains("Expected ΔPAYMENTS"));
+    assert!(name(&app, "id:rp-activity").contains("4 tool calls"));
+    run.steps[0].transcript.push(tool("unrelated"));
+    refresh(&mut app, &dir, run);
+    app.wait_for("Showing 2 of 7 entries").unwrap();
+    app.press("id:rp-activity").unwrap();
+    app.wait_for("Showing 7 of 7 entries").unwrap();
+    app.press("id:rp-back").unwrap();
+    app.wait_for("Showing 2 of 7 entries").unwrap();
+    assert_eq!(app.screen().input_text(input).unwrap(), Some("paymEnts"));
+    app.type_text(input, "missing").unwrap();
+    app.wait_for("No matching entries.").unwrap();
+    assert_eq!(app.screen().count("id:rp-log-heading").unwrap(), 0);
+    app.press("id:rp-clear-filters").unwrap();
+    app.wait_for("Showing 7 of 7 entries").unwrap();
+}
+
+#[test]
+fn problems_include_nonzero_exits_running_is_separate_and_a_direct_entry_is_visible() {
+    let dir = setup(filters_fixture());
+    let mut app = start(&dir);
+    app.press_key("mod+4").unwrap();
+    choose(&mut app, "id:rp-kind-filter", "Problems");
+    app.wait_for("Showing 2 of 6 entries").unwrap();
+    app.wait_for("id:rp-log >> text:cargo test").unwrap();
+    app.wait_for("id:rp-log >> text:payments warning").unwrap();
+    choose(&mut app, "id:rp-kind-filter", "Running now");
+    app.wait_for("Showing 1 of 6 entries").unwrap();
+    app.wait_for("id:rp-log >> text:deploy").unwrap();
+    choose(&mut app, "id:rp-kind-filter", "Messages");
+    app.wait_for("id:rp-log >> text:Ship payments").unwrap();
+    app.press("id:rp-latest >> role:button[Ran deploy  Running]")
+        .unwrap();
+    app.wait_for("id:rp-log >> text:deploy").unwrap();
+    app.wait_for("Showing 6 of 6 entries").unwrap();
+    app.press("id:rp-back").unwrap();
+    app.wait_for("Showing 1 of 6 entries").unwrap();
+}

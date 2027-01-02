@@ -5,6 +5,8 @@ use factory_workflows::run_description::{EntryKey, VisitId};
 use line::{Line, stamp};
 use rows::Row;
 
+mod filters;
+mod find;
 mod line;
 mod output;
 mod rows;
@@ -13,6 +15,8 @@ mod rows;
 struct Log {
     page: Page,
     rows: Memo<Arc<Vec<Row>>>,
+    filters: Memo<nav::Filters>,
+    visible: Memo<usize>,
     list: ElementRef,
     expanded: Signal<std::collections::BTreeSet<EntryKey>>,
 }
@@ -40,10 +44,13 @@ impl Log {
                 }
             });
         });
+        let filters = computed(nav::filters);
         let rows = computed(move || {
             page.description.with(|d| {
-                page.run
-                    .with(|r| files.with(|f| Arc::new(rows::build(r, d, f))))
+                page.run.with(|r| {
+                    files
+                        .with(|f| filters.with(|criteria| Arc::new(rows::build(r, d, f, criteria))))
+                })
             })
         });
         effect(move || {
@@ -54,6 +61,10 @@ impl Log {
         Self {
             page,
             rows,
+            filters,
+            visible: computed(move || {
+                rows.with(|items| items.iter().filter(|r| matches!(r, Row::Entry(_))).count())
+            }),
             list: element_ref(),
             expanded: signal(nav::recall(&page.id.get_untracked(), |m| {
                 m.expanded.clone()
@@ -247,6 +258,14 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
             .with(|d| page.run.with(|r| Line::new(r, d.entries.get(i)?)))
             .unwrap_or_default()
     });
+    let hit = computed(move || {
+        log.filters.with(|f| {
+            page.description.with(|d| {
+                page.run
+                    .with(|r| find::Hit::new(d.entries.get(i)?.get(r)?, &f.query))
+            })
+        })
+    });
     let anchor = element_ref();
     anchor.on_focus_in(move || {
         anchor.reveal(
@@ -259,7 +278,16 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
         .element_ref(&anchor)
         .expanded(move || Some(open.get()))
         .test_id("rp-log-entry")
-        .accessibility_label(move || Some(SharedString::from(line.with(Line::sentence))))
+        .accessibility_label(move || {
+            let mut label = line.with(Line::sentence);
+            if let Some(found) = hit.get() {
+                label.push_str(&format!(
+                    ", match — {}{}{}",
+                    found.before, found.value, found.after
+                ));
+            }
+            Some(SharedString::from(label))
+        })
         .on_press(move || {
             if let Some(key) = key.get() {
                 log.expanded.update(|expanded| {
@@ -340,6 +368,7 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
                             }
                         })),
                 )
+                .child(dynamic(move || hit.get().map(find::Hit::render)))
                 .child(when(
                     move || line.with(|l| !l.note.is_empty()),
                     move || {
@@ -362,13 +391,23 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
     let following = signal(true);
     let more = signal(false);
     let newest = computed(move || log.newest());
-    let count = computed(move || page.description.with(|d| d.entries.len()));
+    let count = log.visible;
     let seen = signal(count.get_untracked());
+    let previous = signal(log.filters.get_untracked());
     effect(move || {
         let n = count.get();
         let old = seen.get_untracked();
         seen.set(n);
-        if n > old {
+        let filters = log.filters.get();
+        if filters != previous.get_untracked() {
+            more.set(false);
+            if filters == nav::Filters::default() {
+                after_answer(move || log.show_newest());
+            } else {
+                after_answer(move || list_ref.scroll_to_offset(px(0.), false));
+            }
+            previous.set(filters);
+        } else if n > old {
             if following.get_untracked() {
                 after_answer(move || log.show_newest());
             } else {
@@ -416,6 +455,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
+        .child(filters::bar(log))
         .child(rows)
         .child(when(
             move || more.get(),

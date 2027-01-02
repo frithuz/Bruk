@@ -42,6 +42,47 @@ pub enum Selection {
     Visit(VisitId),
     Gate(String),
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Show {
+    #[default]
+    Everything,
+    Commands,
+    Edits,
+    Reads,
+    Messages,
+    Problems,
+    Running,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filters {
+    pub step: Option<StepKey>,
+    pub show: Show,
+    pub query: String,
+}
+impl Filters {
+    fn at(screen: &Screen) -> Self {
+        match screen {
+            Screen::Activity(Activity::Step(step)) => Self {
+                step: Some(step.clone()),
+                ..Self::default()
+            },
+            Screen::Activity(Activity::Running) => Self {
+                show: Show::Running,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+pub fn filters() -> Filters {
+    nav().with(|n| n.filters.clone())
+}
+pub fn filter(change: impl FnOnce(&mut Filters)) {
+    nav().update(|n| change(&mut n.filters));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activity {
     All,
@@ -85,7 +126,7 @@ pub struct Destination {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
-    Run(Destination, Option<Selection>),
+    Run(Destination, Option<Selection>, Box<Filters>),
     Inbox(String),
 }
 #[derive(Clone, Default)]
@@ -95,6 +136,7 @@ struct Navigation {
     history: Vec<Origin>,
     selected: BTreeMap<String, Selection>,
     find: u64,
+    filters: Filters,
 }
 impl Navigation {
     fn at(&self, id: &str) -> Destination {
@@ -108,8 +150,8 @@ impl Navigation {
             })
     }
     fn show(&mut self, from: Origin, to: Destination) {
-        if let Origin::Run(d, _) = &from {
-            if d == &to {
+        if let Origin::Run(d, ..) = &from {
+            if d == &to && self.filters == Filters::at(&to.screen) {
                 return;
             }
             if self.current.as_ref().is_some_and(|c| c.run != d.run) {
@@ -118,11 +160,16 @@ impl Navigation {
         } else {
             self.history.clear();
         }
+        self.filters = Filters::at(&to.screen);
         self.history.push(from);
         self.current = Some(to);
     }
     fn origin(&self, id: &str) -> Origin {
-        Origin::Run(self.at(id), self.selected.get(id).cloned())
+        Origin::Run(
+            self.at(id),
+            self.selected.get(id).cloned(),
+            Box::new(self.filters.clone()),
+        )
     }
     fn select(&mut self, id: String, what: Option<Selection>) {
         if let Some(selected) = what {
@@ -163,6 +210,7 @@ pub fn inspect(what: Selection) {
 
 pub fn switch(main: Main) {
     nav().update(|n| {
+        n.filters = Filters::default();
         n.main = main;
         n.current = None;
         n.history.clear();
@@ -200,6 +248,7 @@ pub fn follow(to: Destination, selection: Option<Selection>, inbox: Option<Strin
                 n.show(origin, to.clone());
             } else {
                 n.history.clear();
+                n.filters = Filters::at(&to.screen);
                 n.current = Some(to.clone());
             }
             n.select(to.run, selection);
@@ -216,7 +265,7 @@ pub fn return_label() -> String {
                 .is_some_and(|d| Some(&d.run) == run.as_ref())
         }) {
             Some(Origin::Inbox(_)) => "Back to Inbox".into(),
-            Some(Origin::Run(origin, _)) => format!("Back to {}", origin.screen.display()),
+            Some(Origin::Run(origin, ..)) => format!("Back to {}", origin.screen.display()),
             None => format!("Back to {}", n.main.label()),
         }
     })
@@ -229,10 +278,11 @@ pub fn back() {
                 nav().update(|n| {
                     n.history.clear();
                     n.current = None;
+                    n.filters = Filters::default();
                 });
                 crate::open_inbox_for_request(&id);
             }
-            Some(Origin::Run(dest, selected)) => {
+            Some(Origin::Run(dest, selected, filters)) => {
                 if reveal(&dest.run) {
                     if let Screen::Module(name) = &dest.screen {
                         crate::set_workflow_run_tab(factory_workflows::RunDetailTab::Module(
@@ -241,6 +291,7 @@ pub fn back() {
                     }
                     nav().update(|n| {
                         n.history.pop();
+                        n.filters = *filters;
                         n.select(dest.run.clone(), selected);
                         n.current = Some(dest);
                     });
@@ -295,7 +346,7 @@ pub(crate) fn forget(id: &str) {
             n.history.clear();
         }
         n.history
-            .retain(|o| !matches!(o,Origin::Run(dest,_) if dest.run==id));
+            .retain(|o| !matches!(o,Origin::Run(dest,..) if dest.run==id));
     });
 }
 

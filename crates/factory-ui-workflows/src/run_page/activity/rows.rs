@@ -64,6 +64,7 @@ pub(super) fn build(
     view: &WorkflowRunViewData,
     d: &Description,
     files: &[(usize, String)],
+    filters: &nav::Filters,
 ) -> Vec<Row> {
     let mut groups = (0..d.visits.len())
         .map(|i| Group::new(Row::Heading(i)))
@@ -108,12 +109,23 @@ pub(super) fn build(
     }
     recorded_spans(&mut groups, Group::first);
     let mut rows = Vec::with_capacity(groups.len() + d.entries.len() + files.len());
-    for group in groups {
+    let query = filters.query.trim().to_lowercase();
+    let filtered = filters != &nav::Filters::default();
+    for mut group in groups {
+        if filtered {
+            group
+                .entries
+                .retain(|&(_, i)| find::matches(filters, view, d, &d.entries[i], &query));
+            if group.entries.is_empty() {
+                continue;
+            }
+            group.files.clear();
+        }
         rows.push(group.header);
         rows.extend(group.entries.into_iter().map(|(_, i)| Row::Entry(i)));
         rows.extend(group.files);
     }
-    if !d.upcoming.steps.is_empty() {
+    if !filtered && !d.upcoming.steps.is_empty() {
         rows.push(Row::Future);
         rows.extend((0..d.upcoming.steps.len()).map(Row::Next));
     }
