@@ -111,7 +111,27 @@ struct Access {
     observed: std::cell::RefCell<Vec<(Vec<WorkId>, Vec<Value>)>>,
 }
 
+fn snapshot() -> factory_workflows::changes::ReviewSeal {
+    factory_workflows::changes::ReviewSeal {
+        key: "original".into(),
+        coverage: factory_workflows::changes::Coverage::Complete,
+        lane: None,
+    }
+}
+
 impl RecoveryAccess for Access {
+    fn verify_checkout(
+        &self,
+        _: &HostState,
+        seal: &factory_workflows::changes::ReviewSeal,
+    ) -> Result<(), String> {
+        if seal == &snapshot() {
+            Ok(())
+        } else {
+            Err("Checkout changed".into())
+        }
+    }
+
     fn observations(
         &self,
         _: &Session,
@@ -711,6 +731,7 @@ states:
             .find_map(Work::gate_id)
             .unwrap();
         let mut host = journal.checkpoint.host().clone();
+        host.review_seals.insert(gate.clone(), snapshot());
         host.gate_answers.insert(
             gate,
             GateAnswer::Approve {
@@ -966,4 +987,67 @@ states:
             .unwrap()
             .contains("private-old")
     );
+}
+
+#[test]
+fn a_queued_or_buffered_approval_cannot_inherit_a_new_checkout() {
+    let definition = r#"
+id: recover
+initial: review
+states:
+  review:
+    invoke: {id: review, src: bruk.gate, onDone: {target: done}}
+  done: {type: final}
+"#;
+    let registry = Registry::default();
+    let access = Access::default();
+    for buffered in [true, false] {
+        for recorded in [true, false] {
+            let (session, storage, mut journal) = start(definition);
+            let work = &session.execution.pending()[0];
+            let key = work.gate_id().unwrap();
+            let mut host = journal.checkpoint.host().clone();
+            if recorded {
+                host.review_seals.insert(
+                    key.clone(),
+                    factory_workflows::changes::ReviewSeal {
+                        key: "different".into(),
+                        ..snapshot()
+                    },
+                );
+            }
+            if buffered {
+                journal.undispatched(&work.id);
+                host.buffered.push((
+                    work.id.clone(),
+                    Ok(json!({"choice":"approve","exit_code":0})),
+                ));
+            } else {
+                host.gate_answers
+                    .insert(key, GateAnswer::Approve { note: None });
+            }
+            journal
+                .commit(&session, &host, Phase::Running, &storage, &[])
+                .unwrap();
+            let error = if buffered {
+                journal.recover(&registry, &access, &storage).unwrap();
+                journal
+                    .continue_run(&registry, &access, &storage)
+                    .err()
+                    .unwrap()
+            } else {
+                journal.recover(&registry, &access, &storage).unwrap_err()
+            };
+            assert!(
+                error.contains(if recorded {
+                    "Checkout changed"
+                } else {
+                    "Start a new run"
+                }),
+                "{error}"
+            );
+            let pending = storage.reload().checkpoint().restore(&registry).unwrap();
+            assert_eq!(pending.execution.pending()[0].id, work.id);
+        }
+    }
 }

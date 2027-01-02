@@ -200,7 +200,7 @@ pub(crate) struct LaneScope {
 /// The identity already committed by the coordinator. An issue source
 /// must still belong to the same module when the worker reserves it.
 pub(crate) struct StepDispatch {
-    pub(crate) review: Option<factory_workflows::changes::ReviewSeal>,
+    pub(crate) review: crate::changes::ReviewOrigin,
     pub(crate) id: factory_module_api::verification::OperationId,
     pub(crate) module: Option<factory_module_api::ModuleId>,
     pub(crate) files: artifacts::BoundFiles,

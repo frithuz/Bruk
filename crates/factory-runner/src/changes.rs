@@ -192,17 +192,26 @@ fn key(
     hex::encode(digest.finalize())
 }
 
+/// A legacy request may already have been displayed, but have no
+/// saved snapshot. Never turn the current checkout into its original.
+#[derive(Default, Clone)]
+pub(crate) enum ReviewOrigin {
+    #[default]
+    First,
+    Reopened(Option<ReviewSeal>),
+}
+
 pub(crate) struct Review {
-    pub seal: ReviewSeal,
+    pub seal: Option<ReviewSeal>,
     dir: PathBuf,
     base: Option<String>,
 }
 
 impl Review {
-    pub fn open(env: &StepEnv<'_>, gate: &str, original: Option<ReviewSeal>) -> Self {
+    pub fn open(env: &StepEnv<'_>, gate: &str, original: ReviewOrigin) -> Self {
         let seal = match original {
-            None => capture(env, Point::Review(gate)).1.expect("gate capture"),
-            Some(saved) => {
+            ReviewOrigin::First => capture(env, Point::Review(gate)).1,
+            ReviewOrigin::Reopened(saved) => {
                 // Keep newer work available without changing the request.
                 observe(env, Point::Reopened);
                 saved
@@ -221,7 +230,8 @@ impl Review {
         }
     }
     pub fn verify(&self) -> Result<(), ReviewFailure> {
-        verify(&self.dir, self.base.as_deref(), &self.seal)
+        let seal = self.seal.as_ref().ok_or(ReviewFailure::Unavailable)?;
+        verify(&self.dir, self.base.as_deref(), seal)
     }
 }
 

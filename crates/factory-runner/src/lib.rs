@@ -540,7 +540,7 @@ impl RunControlHandle {
             .cloned()
             .ok_or(ReviewFailure::Closed)?;
         if let Some(seal) = expected
-            && slot.checkout.as_ref().map(|c| &c.seal) != seal
+            && slot.checkout.as_ref().and_then(|c| c.seal.as_ref()) != seal
         {
             return Err(ReviewFailure::Stale);
         }

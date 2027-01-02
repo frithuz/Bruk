@@ -1481,3 +1481,82 @@ states:
     assert_eq!(final_.contributors.len(), 2);
     assert_eq!(final_.last, [rebuilt.facts.tries[2].id.clone()]);
 }
+
+#[test]
+fn a_reissued_legacy_gate_keeps_its_identity_and_never_refreshes_its_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+id: test
+initial: gate
+states:
+  gate:
+    invoke: {id: review, src: bruk.gate, onDone: {target: done}}
+  done: {type: final}
+"#;
+    let store = Arc::new(Memory::default());
+    let (req, launch) = launch_for(dir.path(), yaml, &store);
+    let (control, rx) = spawn(req, launch);
+    let gate = loop {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        {
+            control.pause();
+            break gate_id;
+        }
+    };
+    assert!(matches!(
+        rx.into_iter().last(),
+        Some(RunnerEvent::RunFinished {
+            status: RunExecutionState::Paused,
+            ..
+        })
+    ));
+    // An earlier release stored the waiting row and its occurrence,
+    // without a record of the exact files at the review boundary.
+    let mut journal = store.0.lock().unwrap().last().unwrap().clone();
+    let session = journal.checkpoint().restore(&Registry::default()).unwrap();
+    let mut host = journal.checkpoint().host().clone();
+    assert!(host.review_seals.remove(&gate).is_some());
+    journal
+        .commit(&session, &host, Phase::Paused, store.as_ref(), &[])
+        .unwrap();
+    let (req, mut launch) = launch_for(dir.path(), yaml, &store);
+    launch.journal = Some(journal);
+    let (control, rx) = spawn(req, launch);
+    loop {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        {
+            assert_eq!(gate, gate_id);
+            break;
+        }
+    }
+    assert_eq!(
+        control.submit_review(&gate, None, GateDecision::Approve { note: None }),
+        Err(ReviewFailure::Unavailable)
+    );
+    assert!(!control.resolve_gate(&gate, GateDecision::Approve { note: None }));
+    assert_eq!(
+        control.submit_review(&gate, None, GateDecision::RequestChanges { note: None }),
+        Ok(())
+    );
+    assert!(matches!(
+        rx.into_iter().last(),
+        Some(RunnerEvent::RunFinished {
+            status: RunExecutionState::Succeeded,
+            ..
+        })
+    ));
+    assert!(
+        store
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .checkpoint()
+            .host()
+            .review_seals
+            .is_empty()
+    );
+}

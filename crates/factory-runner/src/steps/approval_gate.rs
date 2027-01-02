@@ -90,7 +90,8 @@ fn run_approval_gate(
     });
     let original = input
         .machine
-        .and_then(|(_, dispatch)| dispatch.review.clone());
+        .map(|(_, dispatch)| dispatch.review.clone())
+        .unwrap_or_default();
     let checkout = crate::changes::Review::open(env, &gate_id, original);
     let answered = env
         .control

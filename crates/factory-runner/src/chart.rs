@@ -633,8 +633,20 @@ impl<'a> Driver<'a> {
         'a: 's,
     {
         let desc = self.session.execution.descriptor(&work.id)?.clone();
+        let gate = work.gate_id();
+        // Check before allocating the row. A resumed gate, including
+        // one restored by Recover Run, keeps its original occurrence.
+        let review = if let Some(key) = &gate
+            && (self.host.rows.values().any(|old| *old == work.id)
+                || self.host.gate_answers.contains_key(key)
+                || self.host.review_seals.contains_key(key))
+        {
+            crate::changes::ReviewOrigin::Reopened(self.host.review_seals.get(key).cloned())
+        } else {
+            crate::changes::ReviewOrigin::First
+        };
         let index = self.host.row(&work.id);
-        let gate = work.gate_id().is_some();
+        let gate = gate.is_some();
         let plan = self.plan(&work, &desc);
         let title = plan.title.clone();
         let _ = self.env.tx.send(RunnerEvent::StepStatusChanged {
@@ -752,9 +764,7 @@ impl<'a> Driver<'a> {
             env.request.access.note_dispatch(dispatch);
         }
         let operation = StepDispatch {
-            review: work
-                .gate_id()
-                .and_then(|gate| self.host.review_seals.get(&gate).cloned()),
+            review,
             id,
             module,
             files,

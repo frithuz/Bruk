@@ -201,12 +201,15 @@ impl Journal {
                     let key = work.gate_id().ok_or("Invalid gate identity")?;
                     let outcome = match self.checkpoint.host().gate_answers.get(&key) {
                         Some(answer) => {
-                            verify_gate(self.checkpoint.host(), work, access, store)?;
                             let Event::Completed(_, output) =
                                 work.answer_gate(&key, answer, &[])?
                             else {
                                 return Err("Invalid committed gate answer".into());
                             };
+                            let host = self.checkpoint.host();
+                            host.verify_deferred_review(work, &output, store, |seal| {
+                                access.verify_checkout(host, seal)
+                            })?;
                             Verification::Completed(output)
                         }
                         None => Verification::NeverExecuted,
@@ -313,7 +316,12 @@ impl Journal {
         // Results accepted before a pause retain their original order and
         // accounting. A winning transition can cancel a later result.
         for (id, result) in std::mem::take(&mut host.buffered) {
-            if pending(&session, &id).is_ok() {
+            if let Ok(work) = pending(&session, &id) {
+                if let Ok(output) = &result {
+                    host.verify_deferred_review(work, output, store, |seal| {
+                        access.verify_checkout(&host, seal)
+                    })?;
+                }
                 let event = session.execution.replay_result(id, result, store);
                 events.extend(replay(&mut session, &mut host, access, event)?);
             }
@@ -326,7 +334,9 @@ impl Journal {
                 Verification::NeverExecuted => continue,
                 Verification::Completed(value) => {
                     if let Ok(work) = pending(&session, &id) {
-                        verify_gate(&host, work, access, store)?;
+                        host.verify_deferred_review(work, value, store, |seal| {
+                            access.verify_checkout(&host, seal)
+                        })?;
                     }
                     let event =
                         session
@@ -408,30 +418,37 @@ impl Journal {
     }
 }
 
-/// Deliver one recorded completion while the updated interpreter state,
-/// history rows and host bookkeeping are still part of one transaction.
-fn verify_gate(
-    host: &HostState,
-    work: &Work,
-    access: &dyn RecoveryAccess,
-    store: &dyn Store,
-) -> Result<(), String> {
-    let Some(key) = work.gate_id() else {
-        return Ok(());
-    };
-    if let Some(answer) = host.gate_answers.get(&key)
-        && !matches!(answer, factory_workflows::GateAnswer::RequestChanges { .. })
-    {
+impl HostState {
+    /// A result buffered before a hold may have come directly from a
+    /// live worker. It need not also appear in the queued answers.
+    /// Check it again just before advancing the interpreter.
+    pub fn verify_deferred_review(
+        &self,
+        work: &Work,
+        output: &Value,
+        store: &dyn Store,
+        verify_checkout: impl FnOnce(&factory_workflows::changes::ReviewSeal) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(key) = work.gate_id() else {
+            return Ok(());
+        };
+        // A custom choice of the same name is still a custom choice.
+        if work.input["choices"].is_null() && output["choice"] == "request_changes" {
+            return Ok(());
+        }
         if work.review_id().is_some() && !store.verify_review(&work.id) {
             return Err("Cannot verify a required review file. Restore the original file or start a new run.".into());
         }
-        if let Some(seal) = host.review_seals.get(&key) {
-            access.verify_checkout(host, seal)?;
-        }
+        let seal = self
+            .review_seals
+            .get(&key)
+            .ok_or("The original review was not recorded. Start a new run for a fresh review.")?;
+        verify_checkout(seal)
     }
-    Ok(())
 }
 
+/// Deliver one recorded completion while the updated interpreter state,
+/// history rows and host bookkeeping are still part of one transaction.
 fn replay(
     session: &mut Session,
     host: &mut HostState,
