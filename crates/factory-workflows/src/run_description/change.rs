@@ -1,6 +1,9 @@
 //! One part per owning step of a single recorded snapshot. An earlier
 //! contributor is evidence about the history of the file, never a
 //! substitute for an unknown last writer.
+mod bookmark;
+pub use bookmark::{Bookmark, BookmarkStatus};
+
 use super::{Description, Entry, EntryKey, StepKey, View, VisitId};
 use crate::{
     NodePath,

@@ -493,11 +493,13 @@ pub fn remember(id: &str, f: impl FnOnce(&mut Memory)) {
     global::<Memories>().update(|m| f(m.0.entry(id.into()).or_default()));
 }
 pub(crate) fn reset() {
+    crate::review::bookmarks::reset();
     history::invalidate();
     nav().set(Navigation::default());
     global::<Memories>().set(Memories::default());
 }
 pub(crate) fn forget(id: &str) {
+    crate::review::bookmarks::forget(id);
     history::invalidate();
     global::<Memories>().update(|m| {
         m.0.remove(id);

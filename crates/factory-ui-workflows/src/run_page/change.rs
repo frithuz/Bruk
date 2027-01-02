@@ -9,6 +9,7 @@ use factory_workflows::{
 };
 use std::collections::BTreeSet;
 mod parts;
+mod seen;
 
 #[derive(Clone, PartialEq, Eq, Default)]
 struct Document {
@@ -135,12 +136,17 @@ fn previews(groups: &[(Option<String>, Vec<DiffFileChange>)]) -> View {
 struct Context {
     run: Stored<String>,
     gate: Stored<Option<String>>,
+    bookmarks: store::review::bookmarks::Bookmarks,
 }
 impl Context {
     fn new(page: Page, gate: Option<String>) -> Self {
         Self {
             run: stored(page.id.get_untracked()),
             gate: stored(gate),
+            bookmarks: store::review::bookmarks::Bookmarks::open(
+                nsh_core::element::untracked(store::selected_project_id).unwrap_or_default(),
+                &page.id.get_untracked(),
+            ),
         }
     }
 

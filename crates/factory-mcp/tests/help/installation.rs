@@ -21,7 +21,7 @@ fn installation(env: &Sandbox, wal: bool) -> Connection {
     }
     db.execute_batch(
         "
-        PRAGMA user_version=26;
+        PRAGMA user_version=27;
         CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT,root_path TEXT);
         CREATE TABLE project_settings(project_id INTEGER PRIMARY KEY,value_json TEXT);
         CREATE TABLE app_settings(key TEXT PRIMARY KEY,value_json TEXT);

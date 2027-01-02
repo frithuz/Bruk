@@ -1,5 +1,6 @@
 //! A review answers one occurrence. The live and suspended paths share
 //! the same target, draft, choice validation, redaction and acknowledgement.
+pub mod bookmarks;
 use crate::{
     inbox::{conversations::redact_answers, inbox},
     jobs::run_in_background,

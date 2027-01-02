@@ -38,6 +38,34 @@ fn muted(s: impl Into<String>) -> AnyElement {
         .into_element()
 }
 
+fn unseen(t: &Target) -> Option<AnyElement> {
+    let change = t.original()?;
+    if change.parts.is_empty() {
+        return None;
+    }
+    let marks = change
+        .parts
+        .iter()
+        .map(|p| p.bookmark(Some(&t.gate), change.lane.as_ref()))
+        .collect::<Vec<_>>();
+    let book = review::bookmarks::Bookmarks::open(t.project, &t.run);
+    Some(
+        text(move || match book.count(&marks) {
+            Some(seen) => {
+                let n = marks.len() - seen;
+                let unit = if n == 1 { "part" } else { "parts" };
+                format!("{n} {unit} unseen")
+            }
+            None if book.failed() => "Seen marks unavailable".to_string(),
+            None => "Loading Seen marks…".to_string(),
+        })
+        .test_id("review-unseen")
+        .text_size(px(13.))
+        .text_color(palette::text_secondary())
+        .into_element(),
+    )
+}
+
 pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElement {
     let revise = signal(false);
     let note = element_ref();
@@ -93,6 +121,7 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                 .text_size(px(13.))
                 .text_color(palette::text_primary()),
         )
+        .child(unseen(&t))
         .child(field)
         .child(dynamic(move || {
             let options = choices.get();

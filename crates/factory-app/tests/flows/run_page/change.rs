@@ -3,6 +3,7 @@ use factory_workflows::changes::{Coverage, File, Line, Patch, ReviewedFile, Snap
 use std::sync::Arc;
 
 mod patch;
+mod seen;
 
 fn edited(id: &str, path: &str, version: &str, points: &[u32]) -> (ReviewedFile, Patch) {
     let mut lines = vec![];
@@ -111,6 +112,10 @@ states:
     app.press("id:rp-look").unwrap();
     app.wait_for("id:rp-reviewed-version").unwrap();
     app.wait_for("text:report.txt").unwrap();
+    app.wait_for("id:rp-change-decision >> text:1 part unseen")
+        .unwrap();
+    app.wait_for("id:wf-inspector-panel >> text:1 part unseen")
+        .unwrap();
     app.tab_to("id:rp-change-command");
     app.press_key("space").unwrap();
     app.wait_for("id:rp-open-entry >> text:/echo done/ >> nth=0")

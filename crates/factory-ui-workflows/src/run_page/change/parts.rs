@@ -63,9 +63,55 @@ pub(super) fn snapshot(ctx: Context, change: &Change, live: &[DiffFileChange]) -
     if change.coverage == Coverage::Partial {
         snapshot = snapshot.child(inspector::body("Some changes couldn’t be read."));
     }
-    for (i, part) in change.parts.iter().enumerate() {
-        let key = format!("{:?}/{:?}", change.lane, part.path);
-        snapshot = snapshot.child(section(ctx, &key, i + 1, part, live, &files[i]));
+    let marks = change
+        .parts
+        .iter()
+        .map(|p| {
+            ctx.gate
+                .with(|gate| p.bookmark(gate.as_deref(), change.lane.as_ref()))
+        })
+        .collect::<Vec<_>>();
+    if !marks.is_empty() {
+        snapshot = snapshot.child(seen::summary(ctx, marks.clone()));
+    }
+    // Avoid guessing which patch belongs to a redacted name collision.
+    let mut previews = std::collections::BTreeMap::new();
+    for p in live.iter().filter(|p| !p.lines.is_empty()) {
+        previews
+            .entry(&p.path)
+            .and_modify(|saved| *saved = None)
+            .or_insert(Some(p));
+    }
+    for (i, (part, mark)) in change.parts.iter().zip(marks).enumerate() {
+        let key = format!("{}/{}/{}", mark.context, mark.section, mark.version);
+        let (title, open) = seen::header(ctx, &key, i + 1, &part.title, mark);
+        let part = part.clone();
+        let files = files[i].clone();
+        let preview = part
+            .files
+            .iter()
+            .map(|item| {
+                previews
+                    .get(&item.recorded.file.path)
+                    .copied()
+                    .flatten()
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        snapshot = snapshot.child(
+            view()
+                .test_id("rp-change-part")
+                .border_1()
+                .border_color(palette::border_color())
+                .rounded(px(11.))
+                .min_w(px(0.))
+                .bg(palette::card_bg())
+                .child(title)
+                .child(when(
+                    move || open.get(),
+                    move || section(ctx, &key, &part, &preview, &files),
+                )),
+        );
     }
     snapshot
 }
@@ -73,20 +119,14 @@ pub(super) fn snapshot(ctx: Context, change: &Change, live: &[DiffFileChange]) -
 fn section(
     ctx: Context,
     key: &str,
-    number: usize,
     part: &Part,
-    live: &[DiffFileChange],
+    previews: &[Option<DiffFileChange>],
     files: &[Signal<bool>],
 ) -> View {
-    let mut heading = view().p(px(14.)).gap(px(7.)).min_w(px(0.)).child(
-        text(format!("{number}. {}", part.title))
-            .test_id("rp-change-title")
-            .role(AccessibilityRole::Header)
-            .text_size(px(17.))
-            .text_color(palette::text_primary())
-            .font_weight(FontWeight::SEMIBOLD)
-            .shrink_and_wrap(),
-    );
+    let mut heading = view().px(px(14.)).gap(px(7.)).min_w(px(0.));
+    if part.description.is_some() || !part.commands.is_empty() {
+        heading = heading.pb(px(14.));
+    }
     if let Some(voice) = &part.description {
         heading = heading.child(message(ctx, key, voice));
     }
@@ -102,16 +142,9 @@ fn section(
             .element_ref(&anchor),
         );
     }
-    let mut body = view()
-        .test_id("rp-change-part")
-        .border_1()
-        .border_color(palette::border_color())
-        .rounded(px(11.))
-        .min_w(px(0.))
-        .bg(palette::card_bg())
-        .child(heading);
-    for (item, &open) in part.files.iter().zip(files) {
-        body = body.child(file(ctx, key, item, live, open));
+    let mut body = view().min_w(px(0.)).child(heading);
+    for ((item, &open), preview) in part.files.iter().zip(files).zip(previews) {
+        body = body.child(file(ctx, key, item, preview.clone(), open));
     }
     body
 }
@@ -201,7 +234,13 @@ fn toggle_all(ctx: Context, change: &Change, files: Vec<Signal<bool>>) -> impl I
         )
 }
 
-fn file(ctx: Context, key: &str, item: &Item, live: &[DiffFileChange], open: Signal<bool>) -> View {
+fn file(
+    ctx: Context,
+    key: &str,
+    item: &Item,
+    preview: Option<DiffFileChange>,
+    open: Signal<bool>,
+) -> View {
     let f = &item.recorded.file;
     let mut attribution = view().min_w(px(0.)).gap(px(4.)).px(px(14.));
     if !item.earlier.is_empty() {
@@ -228,13 +267,6 @@ fn file(ctx: Context, key: &str, item: &Item, live: &[DiffFileChange], open: Sig
         header: anchor("file"),
         more: anchor("more"),
     };
-    let mut previews = live
-        .iter()
-        .filter(|p| p.path == f.path && !p.lines.is_empty());
-    let preview = previews
-        .next()
-        .filter(|_| previews.next().is_none())
-        .cloned();
     diff::patch_card(f, item.patch.as_ref(), controls, attribution, preview)
         .test_id("rp-change-file")
 }

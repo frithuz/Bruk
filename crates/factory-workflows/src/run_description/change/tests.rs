@@ -196,3 +196,47 @@ fn kept_lanes_contribute_once_and_the_original_review_survives_the_merge() {
     assert!(read(&v, &v.facts.changes).parts.is_empty());
     assert_eq!(v.facts.changes.gates["gate"].files.len(), 1);
 }
+
+#[test]
+fn seen_depends_on_the_original_step_files_modes_and_attribution() {
+    use BookmarkStatus::*;
+    let mut v = View::default();
+    record(&mut v, "a", "one/step", "agent_task", None);
+    let s = &mut v.facts.changes;
+    s.apply(&update(vec![], &[]));
+    s.apply(&update(vec![file("a.rs", "a"), file("b.rs", "b")], &["a"]));
+    let mut p = read(&v, &v.facts.changes).parts.remove(0);
+    let saved = [p.bookmark(None, None)];
+    let status = |p: &Part| p.bookmark(None, None).status(&saved);
+    p.files.reverse();
+    p.title = "Renamed title".into();
+    assert_eq!(status(&p), Seen);
+    assert_eq!(p.bookmark(Some("gate"), None).status(&saved), Unseen);
+    assert_eq!(
+        p.bookmark(None, Some(&"lane".parse().unwrap()))
+            .status(&saved),
+        Unseen
+    );
+    for change in 0..9 {
+        let mut other = p.clone();
+        let first = &mut other.files[0].recorded;
+        match change {
+            0 => first.file.mode = Some("100755".into()),
+            1 => first.file.path = "c.rs".into(),
+            2 => first.file.renamed_from = Some("old.rs".into()),
+            3 => first.file.content = Some("new".into()),
+            4 => first.file.version = "new".into(),
+            5 => first.last.push("another".into()),
+            6 => first.contributors.push("b".into()),
+            7 => {
+                other.files.pop();
+            }
+            _ => other.path = Some("two/step".parse().unwrap()),
+        }
+        assert_eq!(status(&other), Changed, "{change}");
+    }
+    let version = p.bookmark(Some("gate"), None);
+    let saved = [version.clone()];
+    assert_eq!(version.status(&saved), Seen);
+    assert_eq!(p.bookmark(Some("second"), None).status(&saved), Unseen);
+}
