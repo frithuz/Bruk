@@ -133,7 +133,7 @@ pub fn workflow_run_view() -> impl IntoElement {
 
 /// Share recovery actions across all presentations. The actions stay
 /// alive while the selected step or the main view changes.
-pub(super) fn banners(collapsed: Signal<BTreeSet<String>>) -> View {
+pub(super) fn banners(collapsed: Signal<BTreeSet<String>>) -> impl IntoElement {
     let recovery = computed(store::active_recovery_banner);
     let held = computed(|| {
         store::active_held_run_banner().map(|banner| {
@@ -143,32 +143,42 @@ pub(super) fn banners(collapsed: Signal<BTreeSet<String>>) -> View {
     });
     let failed = computed(store::active_failed_run_banner);
     let storage = computed(|| store::run_page::Active.with(WorkflowRunViewData::output_warning));
-    view()
-        .min_w(px(0.))
-        .gap(px(10.))
-        .child(dynamic(move || {
-            storage.get().filter(|_| held.get().is_none()).map(|pause| {
-                view()
-                    .test_id("wf-output-pause")
-                    .gap(px(6.0))
-                    .items_start()
-                    .p(px(10.0))
-                    .bg(palette::pill_warning_bg())
-                    .child(
-                        text(pause)
-                            .text_color(palette::pill_warning_text())
-                            .selectable(true),
-                    )
-                    .child(output_cleanup_button())
-            })
-        }))
-        .child(dynamic(move || recovery.get().map(recovery_banner)))
-        .child(dynamic(move || {
-            held.get().map(|(banner, offers)| {
-                held_run_banner(banner, offers, collapsed, storage.get().is_some())
-            })
-        }))
-        .child(dynamic(move || failed.get().map(failed_run_banner)))
+    when(
+        move || {
+            storage.with(Option::is_some)
+                || recovery.with(Option::is_some)
+                || held.with(Option::is_some)
+                || failed.with(Option::is_some)
+        },
+        move || {
+            view()
+                .min_w(px(0.))
+                .gap(px(10.))
+                .child(dynamic(move || {
+                    storage.get().filter(|_| held.get().is_none()).map(|pause| {
+                        view()
+                            .test_id("wf-output-pause")
+                            .gap(px(6.0))
+                            .items_start()
+                            .p(px(10.0))
+                            .bg(palette::pill_warning_bg())
+                            .child(
+                                text(pause)
+                                    .text_color(palette::pill_warning_text())
+                                    .selectable(true),
+                            )
+                            .child(output_cleanup_button())
+                    })
+                }))
+                .child(dynamic(move || recovery.get().map(recovery_banner)))
+                .child(dynamic(move || {
+                    held.get().map(|(banner, offers)| {
+                        held_run_banner(banner, offers, collapsed, storage.get().is_some())
+                    })
+                }))
+                .child(dynamic(move || failed.get().map(failed_run_banner)))
+        },
+    )
 }
 
 /// The run's canvas (`wf-run-canvas`): its header, why it's held or why it failed, fixed above a

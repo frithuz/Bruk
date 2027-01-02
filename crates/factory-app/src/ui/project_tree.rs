@@ -162,7 +162,7 @@ pub(super) fn projects() -> impl IntoElement {
             } else if path.starts_with("workflow/") {
                 workflow(link, id, entry, data).into_element()
             } else {
-                destination_row(link, id, path, entry, active).into_element()
+                destination_row(link, id, path, entry).into_element()
             };
             view()
                 .mx(px(3.0))
@@ -215,15 +215,11 @@ fn project(link: View, id: ProjectId, name: SharedString) -> impl IntoElement {
 }
 
 /// Highlight the open page independently of the native tree's keyboard focus.
-fn destination_row(
-    link: View,
-    id: ProjectId,
-    path: &str,
-    entry: &TreeEntry,
-    page: Memo<Option<SharedString>>,
-) -> View {
+fn destination_row(link: View, id: ProjectId, path: &str, entry: &TreeEntry) -> View {
     let key = entry.id.clone();
-    let active = computed(move || page.with(|page| page.as_ref() == Some(&key)));
+    // The native tree can release a row after the sidebar that
+    // created it. Keep its subscription local to that row.
+    let active = computed(move || page().as_ref() == Some(&key));
     let icon_color = move || ink(active, palette::text_secondary());
     let (slug, icon) = match path {
         "workspace" => ("workspace", icons::dashboard(icon_color)),
