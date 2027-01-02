@@ -1,7 +1,16 @@
 use super::*;
 
 pub(super) const MIN: f32 = 104.;
-const LINE: f32 = 78.;
+fn line() -> f32 {
+    78. * nsh_core::element::font_scaling()
+        .multiplier(px(13.5))
+        .max(1.)
+}
+pub(super) fn min_width() -> f32 {
+    MIN * nsh_core::element::font_scaling()
+        .multiplier(px(13.5))
+        .max(1.)
+}
 
 #[derive(Clone, PartialEq)]
 struct Item {
@@ -97,7 +106,7 @@ pub(super) fn plot(board: Board, row: ReadSignal<Row>) -> View {
             row.with(|r| {
                 r.bars
                     .iter()
-                    .zip(r.place(axis, width, MIN))
+                    .zip(r.place(axis, width, min_width()))
                     .filter_map(|(b, p)| item(board, b, p, &r.actor))
                     .collect::<Vec<_>>()
             })
@@ -121,8 +130,9 @@ pub(super) fn plot(board: Board, row: ReadSignal<Row>) -> View {
         .role(AccessibilityRole::Cell)
         .w(move || px(board.columns.get().track))
         .min_h(move || {
-            px(bars
-                .with(|bars| (bars.iter().map(|b| b.at.line).max().unwrap_or(0) + 1) as f32 * LINE))
+            px(bars.with(|bars| {
+                (bars.iter().map(|b| b.at.line).max().unwrap_or(0) + 1) as f32 * line()
+            }))
         })
         .child(
             view()
@@ -204,9 +214,9 @@ fn button_for(board: Board, b: ReadSignal<Item>) -> impl IntoElement {
         .on_press(move || board.select(&visit))
         .absolute()
         .left(move || px(at().left + 1.))
-        .top(move || px(5. + at().line as f32 * LINE))
+        .top(move || px(5. + at().line as f32 * line()))
         .w(move || px(at().width - 2.))
-        .h(px(LINE - 10.))
+        .h(move || px(line() - 10.))
         .rounded(px(8.))
         .border_2()
         .border_color(move || {

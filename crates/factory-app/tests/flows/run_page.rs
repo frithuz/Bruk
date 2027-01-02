@@ -19,7 +19,7 @@ use nsh_core::{
 use tempfile::TempDir;
 
 pub(super) mod activity;
-mod change;
+pub(super) mod change;
 pub(super) mod inbox;
 pub(super) mod review;
 pub(super) mod route;
@@ -308,7 +308,7 @@ fn views_follow_the_session_but_preserve_each_runs_selection() {
     app.wait_for("id:fixture-find >> text:1").unwrap();
     app.press("id:rp-back").unwrap();
     app.press("id:fixture-other").unwrap();
-    app.wait_for("payments · Run #2").unwrap();
+    assert!(activity::name(&app, "id:rp-toolbar").ends_with("payments · Run #2"));
     selected(&app, "timeline");
     app.wait_for("id:fixture-selection >> text:None").unwrap();
     app.press_key("mod+2").unwrap();

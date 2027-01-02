@@ -37,6 +37,15 @@ const PROJECT_FILTER_MAX_WIDTH: f32 = 220.0;
 pub(crate) fn shell() -> impl IntoElement {
     static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let _boot_span = crate::boot_log::once_span("boot.ui.shell_first_build", &FIRST_BUILD);
+    shell_with(content_pane(), workflow_run_header_controls)
+}
+
+/// Let layout tests exercise a page with the actual sidebar, title
+/// bar and footer before switching the application's content router.
+pub fn shell_with<C: IntoElement + 'static>(
+    content: impl IntoElement,
+    controls: fn() -> C,
+) -> impl IntoElement {
     view()
         .flex_1()
         .bg(palette::canvas_bg())
@@ -46,7 +55,7 @@ pub(crate) fn shell() -> impl IntoElement {
         ))
         .child(when(
             || store::active_view() != ActiveView::WorkflowEditor,
-            top_header_bar,
+            move || top_header_bar(controls),
         ))
         .child(when(
             || store::manual_start_warning().is_some(),
@@ -70,7 +79,7 @@ pub(crate) fn shell() -> impl IntoElement {
                     },
                     sidebar,
                 ))
-                .child(content_pane()),
+                .child(content),
         )
         .child(when(
             || showing_run() || !store::module_statusbar_items().is_empty(),
@@ -109,7 +118,7 @@ fn module_shortcuts() -> impl IntoElement {
 /// controls and the modules' toolbar items on the right. In a window too narrow for both, the left
 /// gives up room and cuts the title and subtitle with an ellipsis, so the controls stay whole and
 /// in the window (BRUK-237).
-fn top_header_bar() -> impl IntoElement {
+fn top_header_bar<C: IntoElement + 'static>(controls: fn() -> C) -> impl IntoElement {
     nsh_base::title_bar()
         .test_id("app-header")
         .h(px(54.0))
@@ -201,7 +210,7 @@ fn top_header_bar() -> impl IntoElement {
                         ))
                         .child(when(
                             || store::active_view() == ActiveView::WorkflowRun,
-                            workflow_run_header_controls,
+                            controls,
                         ))
                         .child(module_chrome::module_toolbar_items()),
                 ),

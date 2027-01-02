@@ -24,11 +24,14 @@ pub(super) struct System {
 }
 
 impl System {
-    pub fn read(dark: bool) -> Self {
+    pub fn read(dark: bool, increased: bool) -> Self {
         #[cfg(target_os = "macos")]
-        if let Some(colors) = Self::appkit(dark) {
+        if let Some(colors) = Self::appkit(dark, increased) {
             return colors;
         }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = increased;
 
         // Headless builds without AppKit, or a color that can't be converted to sRGB.
         let pair = |light, night| Hsla::from(rgb(if dark { night } else { light }));
@@ -55,20 +58,23 @@ impl System {
     }
 
     #[cfg(target_os = "macos")]
-    fn appkit(dark: bool) -> Option<Self> {
+    fn appkit(dark: bool, increased: bool) -> Option<Self> {
         use block2::StackBlock;
         use nsh_core::prelude::Rgba;
         use objc2_app_kit::{
-            NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor, NSColorSpace,
+            NSAppearance, NSAppearanceNameAccessibilityHighContrastAqua,
+            NSAppearanceNameAccessibilityHighContrastDarkAqua, NSAppearanceNameAqua,
+            NSAppearanceNameDarkAqua, NSColor, NSColorSpace,
         };
         use std::cell::Cell;
 
-        // SAFETY: Both names are immutable AppKit constants.
+        // SAFETY: The names are immutable AppKit constants.
         let name = unsafe {
-            if dark {
-                NSAppearanceNameDarkAqua
-            } else {
-                NSAppearanceNameAqua
+            match (dark, increased) {
+                (true, true) => NSAppearanceNameAccessibilityHighContrastDarkAqua,
+                (false, true) => NSAppearanceNameAccessibilityHighContrastAqua,
+                (true, false) => NSAppearanceNameDarkAqua,
+                (false, false) => NSAppearanceNameAqua,
             }
         };
         let appearance = NSAppearance::appearanceNamed(name)?;

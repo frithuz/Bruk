@@ -200,12 +200,16 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                 };
                 let send = t.clone();
                 let primary = editing || i == 0;
+                let unavailable = move || !ready || disabled.get() || (!changes && blocked.get());
                 let b = button()
                     .test_id(&test)
                     .accessibility_label(name.clone())
                     .accessibility_description(explanation.clone())
-                    .disabled(move || !ready || disabled.get() || (!changes && blocked.get()))
-                    .disabled_style(|s| s.opacity(0.5))
+                    .disabled(unavailable)
+                    .disabled_style(|s| {
+                        s.bg(palette::segmented_track_bg())
+                            .border_color(palette::field_border())
+                    })
                     .px(px(12.))
                     .py(px(8.))
                     .min_w(px(0.))
@@ -218,19 +222,19 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
                         palette::control_bg()
                     })
                     .border_1()
-                    .border_color(if primary {
-                        palette::nav_active_bg()
-                    } else {
-                        palette::border_color()
-                    })
+                    .border_color(palette::field_border())
                     .child(
                         text(name)
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if primary {
-                                palette::nav_active_fg()
-                            } else {
-                                palette::text_primary()
+                            .text_color(move || {
+                                if unavailable() {
+                                    palette::text_muted()
+                                } else if primary {
+                                    palette::nav_active_fg()
+                                } else {
+                                    palette::text_primary()
+                                }
                             }),
                     )
                     .on_press(move || {

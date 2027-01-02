@@ -496,13 +496,11 @@ fn compare_by_id_and_return_to_the_same_scroll_selection_and_button() {
     app.tab_to(row);
     let top = Layout::of(app.screen()).edges(row).top;
     app.press_key("space").unwrap();
-    app.wait_for("id:rp-toolbar >> text:payments · Run #2")
-        .unwrap();
+    assert!(activity::name(&app, "id:rp-toolbar").ends_with("payments · Run #2"));
     selected(&app, "timeline");
     app.tab_to("id:rp-back");
     app.press_key("space").unwrap();
-    app.wait_for("id:rp-toolbar >> text:payments · Run #1")
-        .unwrap();
+    assert!(activity::name(&app, "id:rp-toolbar").ends_with("payments · Run #1"));
     assert!(app.screen().selected("id:rp-time-bar").unwrap());
     assert!(app.has_focus_ring(row));
     let after = Layout::of(app.screen()).edges(row).top;
@@ -524,14 +522,12 @@ fn a_finished_neighbor_leaves_the_list_and_focus_returns_to_timeline() {
     let mut app = comparing(&dir, None);
     app.tab_to("id:rp-other >> nth=2");
     app.press_key("space").unwrap();
-    app.wait_for("id:rp-toolbar >> text:payments · Run #2")
-        .unwrap();
+    assert!(activity::name(&app, "id:rp-toolbar").ends_with("payments · Run #2"));
     app.press("id:wf-header-stop").unwrap();
     app.wait_for("text:This run was stopped").unwrap();
     app.tab_to("id:rp-back");
     app.press_key("space").unwrap();
-    app.wait_for("id:rp-toolbar >> text:payments · Run #1")
-        .unwrap();
+    assert!(activity::name(&app, "id:rp-toolbar").ends_with("payments · Run #1"));
     assert!(app.has_focus_ring("id:rp-timeline"));
     assert!(
         !app.screen()

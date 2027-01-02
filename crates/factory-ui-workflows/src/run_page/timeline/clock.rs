@@ -85,8 +85,11 @@ fn ticks(a: &Axis, w: f32, tail: String) -> View {
                         .font_weight(FontWeight::SEMIBOLD),
                 ),
         );
-    let n = ((w - 310.) / 104.).floor() as i64;
-    let mut reserved = 137.;
+    let scale = nsh_core::element::font_scaling()
+        .multiplier(px(13.))
+        .max(1.);
+    let n = ((w / scale - 310.) / 104.).floor() as i64;
+    let mut reserved = 137. * scale;
     for i in 1..=n {
         let Some(t) = a
             .last
@@ -96,18 +99,21 @@ fn ticks(a: &Axis, w: f32, tail: String) -> View {
             continue;
         };
         let x = a.position(t, w);
-        if x < reserved + 46. || x > w - 230. || a.gaps.iter().any(|g| t >= g.from && t <= g.to) {
+        if x < reserved + 46. * scale
+            || x > w - 230. * scale
+            || a.gaps.iter().any(|g| t >= g.from && t <= g.to)
+        {
             continue;
         }
         label = label.child(
             view()
                 .absolute()
-                .left(px(x - 47.))
-                .w(px(94.))
+                .left(px(x - 47. * scale))
+                .w(px(94. * scale))
                 .top(px(4.))
                 .child(inspector::body(time(t, seconds)).text_center()),
         );
-        reserved = x + 48.;
+        reserved = x + 48. * scale;
     }
     header = header.child(label);
     if let (Some(mut date), Some(last)) = (
@@ -194,7 +200,7 @@ pub(super) fn notes(board: Board) -> impl IntoElement {
         let mut notes=vec![];
         if let Some(a)=&t.axis{
             let w=board.columns.get().track;
-            if t.rows.iter().any(|r|r.place(a,w,bars::MIN).iter().any(|p|p.minimum)){
+            if t.rows.iter().any(|r|r.place(a,w,bars::min_width()).iter().any(|p|p.minimum)){
                 notes.push("Bars marked * are widened for reading. The line inside marks the measured span.".to_owned());
             }
             for (i,g) in a.gaps.iter().enumerate(){

@@ -55,7 +55,8 @@ nsh-core.workspace = true
 futures.workspace = true
 libc.workspace = true
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSUserDefaults"] }
+objc2-app-kit = { workspace = true, features = ["NSAccessibility", "NSWorkspace"] }
+objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSNotification", "NSUserDefaults"] }
 
 [dev-dependencies]
 chrono.workspace = true

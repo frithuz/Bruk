@@ -92,15 +92,13 @@ fn the_oldest_review_opens_its_background_run_even_after_the_next_run_has_starte
     app.wait_for("id:inbox-detail-pane >> text:/Run #1/ >> nth=0")
         .unwrap();
     open_change(&mut app);
-    app.wait_for("id:rp-toolbar >> text:project · Run #1")
-        .unwrap();
+    assert!(activity::name(&app, "id:rp-toolbar").ends_with("project · Run #1"));
     app.press("id:change-approve").unwrap();
     review::result(&temp, &mut app);
     app.press_key("mod+i").unwrap();
     app.wait_for("id:review-row-1 >> text:/Run #2/").unwrap();
     open_change(&mut app);
-    app.wait_for("id:rp-toolbar >> text:project · Run #2")
-        .unwrap();
+    assert!(activity::name(&app, "id:rp-toolbar").ends_with("project · Run #2"));
     app.press_key("mod+enter").unwrap();
     wait_for_run_saved(&mut app, 2, RunExecutionState::Succeeded);
 }

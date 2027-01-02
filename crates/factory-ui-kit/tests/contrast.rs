@@ -48,12 +48,15 @@ fn system_and_module_themes_support_bright_dark_and_neutral_accents() {
             Some(AdaptiveColor::rgb(0x777777, 0x757575)),
             Some(AdaptiveColor::rgb(0xffffff, 0x000000)),
         ] {
-            let theme = Theme::new(provider, accent);
-            if let Some(accent) = accent {
-                assert_eq!(theme.color(nav_active_bg()), accent);
+            for increased in [false, true] {
+                let theme = Theme::with_contrast(provider, accent, increased);
+                if let Some(accent) = accent {
+                    assert_eq!(theme.color(nav_active_bg()), accent);
+                }
+                small_text_and_keyboard_focus_remain_visible(&theme);
+                selections_and_status_messages_have_readable_labels(&theme);
+                run_page(&theme, increased);
             }
-            small_text_and_keyboard_focus_remain_visible(&theme);
-            selections_and_status_messages_have_readable_labels(&theme);
         }
     }
 }
@@ -113,5 +116,50 @@ fn selections_and_status_messages_have_readable_labels(theme: &Theme) {
     ] {
         check(theme, ink, fill, 4.5);
         check(theme, ink, card_bg(), 4.5);
+    }
+}
+/// Every status can appear within a selected, hovered or highlighted
+/// step. Check the resolved text and focus ring in each context.
+fn run_page(theme: &Theme, increased: bool) {
+    for fill in [
+        canvas_bg(),
+        card_bg(),
+        control_bg(),
+        card_inset_bg(),
+        subtle_surface_bg(),
+        sidebar_hover_bg(),
+        card_selected_bg(),
+        segmented_track_bg(),
+        callout_amber_bg(),
+        status_running_bg(),
+        status_success_bg(),
+        status_warning_bg(),
+        status_error_bg(),
+        diff_add_bg(),
+        diff_del_bg(),
+    ] {
+        for ink in [
+            text_primary(),
+            text_secondary(),
+            text_muted(),
+            accent_text(),
+            link_blue(),
+            warning_text(),
+            success_text(),
+            destructive_text(),
+            diff_add_text(),
+            diff_del_text(),
+        ] {
+            check(theme, ink, fill, 4.5);
+        }
+        // Tracks use accent, primary and secondary. Measured spans,
+        // borders, selected stops and keyboard outlines use these roles.
+        for line in [field_border(), focus_ring(), card_selected_border()] {
+            check(theme, line, fill, 3.);
+        }
+        if increased {
+            check(theme, divider_color(), fill, 3.);
+            check(theme, border_color(), fill, 3.);
+        }
     }
 }

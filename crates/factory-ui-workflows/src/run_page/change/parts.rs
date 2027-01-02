@@ -20,13 +20,18 @@ pub(super) fn snapshot(ctx: Context, change: &Change, live: &[DiffFileChange]) -
         Coverage::Complete if change.files == 0 => "No files changed in this snapshot.".into(),
         _ => {
             let file = if change.files == 1 { "file" } else { "files" };
+            let line = if change.additions == 1 {
+                "line"
+            } else {
+                "lines"
+            };
             let suffix = if change.incomplete {
                 " · Counts incomplete"
             } else {
                 ""
             };
             format!(
-                "{} {file} · {} lines added · {} removed{suffix}",
+                "{} {file} · {} {line} added · {} removed{suffix}",
                 change.files, change.additions, change.deletions
             )
         }

@@ -6,6 +6,8 @@ pub(crate) use factory_store as store;
 pub(crate) use factory_updater as updater;
 
 mod commands;
+#[cfg(target_os = "macos")]
+mod contrast;
 #[cfg(bruk_dev)]
 pub mod self_host;
 mod sessions;
@@ -15,6 +17,8 @@ pub mod startup;
 pub use factory_types::Channel;
 mod menu;
 mod ui;
+#[doc(hidden)]
+pub use ui::shell_with;
 #[cfg(target_os = "macos")]
 mod upgrade;
 
@@ -60,7 +64,10 @@ pub fn App() -> impl IntoElement {
     }
     store::init_default(startup::take_launch(), factory_runner::LocalRunner);
     #[cfg(target_os = "macos")]
-    sidebar_size::watch();
+    {
+        sidebar_size::watch();
+        contrast::watch();
+    }
     #[cfg(bruk_dev)]
     self_host::mounted();
     let surface = app_surface();
@@ -210,7 +217,12 @@ fn app_surface() -> impl IntoElement {
             .map(|entry| entry.theme)
     });
     effect(move || {
-        let theme = ui::palette::Theme::new(provider.get().as_ref(), accent_color());
+        #[cfg(target_os = "macos")]
+        let increased = contrast::increased();
+        #[cfg(not(target_os = "macos"))]
+        let increased = false;
+        let theme =
+            ui::palette::Theme::with_contrast(provider.get().as_ref(), accent_color(), increased);
         theme.apply(tokens_for_appearance(&appearance.get()));
     });
 

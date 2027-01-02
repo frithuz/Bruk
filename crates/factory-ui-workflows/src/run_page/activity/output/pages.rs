@@ -48,7 +48,8 @@ impl Pages {
 
 #[derive(Clone, Copy)]
 pub(super) struct ResultView {
-    page: Page,
+    log: Log,
+    viewport: Signal<f32>,
     entry: EntryId,
     owner: Owner,
     list: ElementRef,
@@ -62,9 +63,10 @@ pub(super) struct ResultView {
     pub has_target: Signal<bool>,
 }
 impl ResultView {
-    pub fn new(page: Page, entry: EntryId) -> Self {
+    pub fn new(log: Log, entry: EntryId) -> Self {
         Self {
-            page,
+            log,
+            viewport: signal(264.),
             entry,
             owner: Owner::current(),
             list: element_ref(),
@@ -112,7 +114,7 @@ impl ResultView {
             return;
         };
         self.busy.set(true);
-        let run = self.page.id.get_untracked();
+        let run = self.log.page.id.get_untracked();
         let generation = self.generation.get_untracked();
         // The retry control vanishes as soon as loading starts.
         // Keep the request with the open result, not that button.
@@ -164,14 +166,7 @@ impl ResultView {
 
     fn keyboard(self, viewport: ElementRef) {
         let focused = signal(false);
-        viewport.on_focus_in(move || {
-            focused.set(true);
-            viewport.reveal(
-                RevealOptions::default()
-                    .vertical(ScrollAlignment::Nearest)
-                    .animated(false),
-            );
-        });
+        viewport.on_focus_in(move || focused.set(true));
         viewport.on_focus_out(move || focused.set(false));
         effect(move || {
             if !focused.get() {
@@ -196,12 +191,17 @@ impl ResultView {
                 });
             }
             for (key, by) in [
-                ("pagedown", 226.),
-                ("pageup", -226.),
+                ("pagedown", 1.),
+                ("pageup", -1.),
                 ("down", 36.),
                 ("up", -36.),
             ] {
                 on_key_with(key, options, move |_| {
+                    let by = if matches!(key, "pageup" | "pagedown") {
+                        by * (self.viewport.get_untracked() - 32.).max(12.)
+                    } else {
+                        by
+                    };
                     self.to_end.set(false);
                     self.list
                         .scroll_to_offset(px((self.offset.get_untracked() + by).max(0.)), false);
@@ -215,7 +215,7 @@ impl ResultView {
         when(
             move || count.get() > 0,
             move || {
-                let viewport = element_ref();
+                let viewport = self.log.keep_visible(element_ref());
                 self.keyboard(viewport);
                 let visible = signal(None::<(usize, usize)>);
                 // Recycled cells can each keep an old position while
@@ -261,7 +261,10 @@ impl ResultView {
                     .role(AccessibilityRole::Group)
                     .label("Saved output, use the arrow keys, Page Up, Page Down, Home or End")
                     .min_w(px(0.))
-                    .h(move || height.get())
+                    // Let the outer list reveal the whole focused viewport.
+                    // A fixed height here can hide the last lines at End.
+                    .h(move || px(height.get().0.min((self.log.height.get() - 8.).max(36.))))
+                    .on_layout(move |b: &Bounds<Points>| self.viewport.set(b.size.height.0))
                     .child(
                         list(
                             move || count.get(),

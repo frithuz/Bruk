@@ -212,7 +212,7 @@ fn table(board: Board) -> View {
                     .flex_wrap()
                     .min_w(px(0.))
                     .border_t_1()
-                    .border_color(palette::gridline_color())
+                    .border_color(palette::field_border())
                     .child(
                         view()
                             .role(AccessibilityRole::Cell)
@@ -229,7 +229,7 @@ fn table(board: Board) -> View {
         .child(ahead::new_actors(board))
         .child(history::inline(board))
         .border_b_1()
-        .border_color(palette::gridline_color())
+        .border_color(palette::field_border())
 }
 
 fn untimed(board: Board) -> impl IntoElement {

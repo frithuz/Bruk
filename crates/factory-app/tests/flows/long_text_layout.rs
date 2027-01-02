@@ -347,3 +347,198 @@ fn a_text_is_split_into_paragraphs_that_keep_the_blank_lines_before_them() {
     assert_eq!(paragraphs("One line"), ["One line"]);
     assert_eq!(paragraphs(""), [""]);
 }
+
+mod runs {
+    use super::*;
+    use crate::run_page::{self as fixture, activity, change, route};
+    use factory_store as store;
+    use factory_ui_workflows::run_page::{run_page_view, view_menu_items};
+    use factory_workflows::{
+        RunExecutionState, WorkflowRunViewData,
+        output::{Failure, StoragePause},
+    };
+    use nsh_core::element::desktop::{MenuItem, set_application_menu, window};
+    use tempfile::TempDir;
+
+    #[component]
+    fn RunFrame() -> impl IntoElement {
+        use factory_ui_kit::sidebar::SidebarSize;
+        global::<SidebarSize>().set(SidebarSize::Large);
+        factory_ui_kit::palette::Theme::default().apply(factory_app::tokens_for_appearance(
+            &store::appearance_settings(),
+        ));
+        let mut items = view_menu_items(true);
+        items.push(factory_ui_workflows::run_page::find_menu_item(true));
+        items.push(
+            MenuItem::new("Inspector")
+                .shortcut("alt+mod+i")
+                .on_select(store::toggle_workflow_run_inspector),
+        );
+        set_application_menu(vec![MenuItem::submenu("View", items)]);
+        window()
+            .id("layout")
+            .content(|| factory_app::shell_with(run_page_view(), view))
+    }
+
+    fn frame(run: WorkflowRunViewData, scale: f32) -> (TempDir, App) {
+        let dir = fixture::setup(run);
+        let app = saved(&dir, "run-1".into(), scale);
+        (dir, app)
+    }
+
+    fn saved(dir: &TempDir, run: String, scale: f32) -> App {
+        let file = dir.path().join("factory.db");
+        let mut app = start_window_with(
+            Root::new::<RunFrame>(|| ()),
+            move || {
+                store::init_with_database_path(&file, factory_runner::LocalRunner);
+                store::set_monospace_font_size(14);
+                store::open_workflow_run_by_id(&run);
+            },
+            move |config| {
+                config.environment.font_scale = scale;
+                config.environment.reduce_motion = true;
+            },
+        );
+        app.wait_for("id:rp-headline").unwrap();
+        app
+    }
+
+    fn busy() -> WorkflowRunViewData {
+        let mut run = change::edited_run();
+        run.execution_state = RunExecutionState::Running;
+        run.facts.ended_ms = None;
+        route::advance(
+            &mut run,
+            "verify/test",
+            "Watch for duplicate totals after a receipt is delivered twice",
+        );
+        let call = activity::call("Check for duplicates in payment receipts", 2);
+        run.facts.storage = Some(StoragePause {
+            entry: call.id().unwrap(),
+            step: 1,
+            reason: Failure::DiskFull,
+        });
+        run.steps[1].transcript.push(call);
+        run.facts.task =
+            Some("Verify the final invoice and retry after dropped payments. ".repeat(5));
+        run
+    }
+
+    fn resize(app: &mut App, w: f32, h: f32) {
+        resize_window_holding(app, "id:rp-page", Size::new(px(w), px(h)));
+        app.wait_until_idle().unwrap();
+    }
+
+    #[test]
+    fn every_view_has_reading_space_with_the_sidebar_inspector_banner_and_composer() {
+        for scale in [1., 1.35] {
+            let (_dir, mut app) = frame(busy(), scale);
+            for (width, height) in [(1360., 920.), (960., 640.)] {
+                resize(&mut app, width, height);
+                for (key, content) in [
+                    ("mod+1", "id:rp-story-scroll"),
+                    ("mod+2", "id:rp-route-scroll"),
+                    ("mod+3", "id:rp-timeline-scroll"),
+                    ("mod+4", "id:rp-activity-list"),
+                    ("mod+5", "id:rp-change-scroll"),
+                ] {
+                    app.press_key(key).unwrap();
+                    app.wait_for(content).unwrap();
+                    let l = Layout::of(app.screen());
+                    let page = l.edges("id:rp-page");
+                    let reading = l.edges(content);
+                    let heading = l.edges("id:rp-heading-scroll");
+                    let summary = l.edges("id:rp-summary-scroll");
+                    eprintln!(
+                        "{width}x{height} at {scale} · {content} · {reading:?}, heading {}, banner {}",
+                        heading.height(),
+                        summary.height()
+                    );
+                    assert!(l.edges("id:sidebar").right <= page.left);
+                    assert!(l.edges("id:app-footer").top >= page.bottom);
+                    assert!(l.edges("id:app-header").bottom <= page.top);
+                    assert!(l.edges("id:wf-inspector-panel").left >= reading.right);
+                    l.assert_inside(content, "id:rp-page");
+                    l.assert_inside("id:wf-run-steer-input", "id:rp-page");
+                    l.assert_within_sides("id:wf-output-pause", "id:rp-summary-scroll");
+                    l.assert_within_sides("id:rp-switcher", "id:rp-heading-scroll");
+                    assert!(
+                        reading.height() >= 64. && reading.width() >= 340.,
+                        "{key} {reading:?}"
+                    );
+                    if width == 960. {
+                        assert!(reading.width() < 560.);
+                        if key == "mod+4" {
+                            l.assert_one_line("id:rp-entry-time >> nth=0");
+                            app.tab_to("id:rp-filter-toggle");
+                            app.press_key("mod+f").unwrap();
+                            app.wait_for("id:rp-find").unwrap();
+                            app.press_key("c").unwrap();
+                            assert_eq!(app.screen().input_text("id:rp-find").unwrap(), Some("c"));
+                            let measured = Layout::of(app.screen());
+                            let open = measured.edges(content);
+                            eprintln!("{scale} with Find open · {open:?}");
+                            measured.assert_inside("id:rp-find", "id:rp-log-tools");
+                            assert!(open.height() >= 54., "{open:?}");
+                            app.tab_to("id:rp-log-entry >> nth=0");
+                            assert!(app.has_focus_ring("id:rp-log-entry >> nth=0"));
+                        }
+                    }
+                }
+                app.press_key("alt+mod+i").unwrap();
+                assert!(!app.screen().matches("id:wf-inspector-panel").unwrap());
+                app.press_key("alt+mod+i").unwrap();
+                app.wait_for("id:wf-inspector-panel").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_focused_command_result_and_its_last_line_fit_the_visible_list() {
+        let dir = TempDir::new().unwrap();
+        let (app, id) = activity::output_app(&dir, "seq 1 700; echo 'Final receipt'");
+        drop(app);
+        let mut app = saved(&dir, id, 1.35);
+        resize(&mut app, 960., 640.);
+        app.press_key("mod+4").unwrap();
+        app.tab_to("id:rp-log-entry");
+        app.press_key("space").unwrap();
+        app.wait_for("id:rp-output").unwrap();
+        app.tab_to("id:rp-output");
+        Layout::of(app.screen()).assert_inside("id:rp-output", "id:rp-activity-list");
+        for (width, height) in [(1360., 920.), (960., 640.)] {
+            resize(&mut app, width, height);
+            assert!(app.has_focus_ring("id:rp-output"));
+            app.press_key("end").unwrap();
+            app.wait_for("id:rp-result-pages >> text:/Final receipt/")
+                .unwrap();
+            let l = Layout::of(app.screen());
+            l.assert_inside("id:rp-output", "id:rp-activity-list");
+            let last = l.edges("id:rp-result-pages >> text:/Final receipt/");
+            let viewport = l.edges("id:rp-output");
+            assert!(
+                last.bottom <= viewport.bottom + 1. && last.bottom > viewport.top,
+                "{last:?} in {viewport:?}"
+            );
+            app.press_key("home").unwrap();
+            app.wait_for("id:rp-result-pages >> text:Command").unwrap();
+        }
+    }
+
+    #[test]
+    fn resizing_at_large_text_keeps_the_focused_map_stop_visible() {
+        let run = route::feature();
+        let stop = route::stop(&run, "red");
+        let (_dir, mut app) = frame(run, 1.35);
+        app.press_key("mod+2").unwrap();
+        app.tab_to(&stop);
+        for w in [960., 1360., 960.] {
+            resize(&mut app, w, 640.);
+            assert!(app.has_focus_ring(&stop));
+            let layout = Layout::of(app.screen());
+            layout.assert_inside(&stop, "id:rp-route-scroll");
+            layout.assert_inside(&format!("{stop} >> id:rp-route-marker"), &stop);
+        }
+    }
+}

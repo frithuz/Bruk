@@ -87,7 +87,7 @@ fn row(board: Board, r: ReadSignal<Other>) -> impl IntoElement {
         .test_id("rp-other")
         .element_ref(&anchor)
         .border_t_1()
-        .border_color(palette::gridline_color())
+        .border_color(palette::field_border())
         .py(px(8.))
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .on_press(move || others::open(&id))

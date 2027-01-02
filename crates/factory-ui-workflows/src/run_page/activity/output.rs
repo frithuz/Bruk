@@ -47,7 +47,7 @@ async fn write(value: CopyText, notice: Signal<String>) {
     notice.set(status.to_owned());
 }
 
-fn message(value: String, markdown: bool) -> AnyElement {
+fn message(log: Log, value: String, markdown: bool) -> AnyElement {
     let notice = signal(String::new());
     let copy = Arc::new(value.clone());
     let mut col = view()
@@ -63,7 +63,8 @@ fn message(value: String, markdown: bool) -> AnyElement {
                     }
                 });
             })
-            .test_id("rp-copy-message"),
+            .test_id("rp-copy-message")
+            .element_ref(&log.keep_visible(element_ref())),
         )
         .child(text(move || notice.get()).text_color(palette::text_secondary()));
     col = if markdown {
@@ -84,7 +85,8 @@ fn message(value: String, markdown: bool) -> AnyElement {
     col.into_element()
 }
 
-pub(super) fn details(page: Page, i: Address, key: Memo<Option<EntryKey>>) -> AnyElement {
+pub(super) fn details(log: Log, i: Address, key: Memo<Option<EntryKey>>) -> AnyElement {
+    let page = log.page;
     let run = page.id.get_untracked();
     let changed = computed(move || {
         page.description.with(|d| {
@@ -115,7 +117,7 @@ pub(super) fn details(page: Page, i: Address, key: Memo<Option<EntryKey>>) -> An
                     .get(loc.row)
                     .is_some_and(|s| s.step_kind == "shell_command");
                 Some(match e {
-                    Entry::ToolCall { .. } => tool(page, i, &run, e.id(), shell),
+                    Entry::ToolCall { .. } => tool(log, i, &run, e.id(), shell),
                     Entry::AgentTurn {
                         body,
                         attempt_banner,
@@ -127,11 +129,11 @@ pub(super) fn details(page: Page, i: Address, key: Memo<Option<EntryKey>>) -> An
                                 .child(inspector::label(b.summary.clone()))
                                 .child(inspector::body(b.details.clone()).selectable(true));
                         }
-                        col.child(message(body.clone(), true)).into_element()
+                        col.child(message(log, body.clone(), true)).into_element()
                     }
                     Entry::Notice { message: s, .. }
                     | Entry::Failure { message: s, .. }
-                    | Entry::UserSteering { message: s, .. } => message(s.clone(), false),
+                    | Entry::UserSteering { message: s, .. } => message(log, s.clone(), false),
                     Entry::McpProblem { problem, .. } => {
                         factory_ui_common::mcp::mcp_problem_banner(
                             problem.clone(),
@@ -147,10 +149,10 @@ pub(super) fn details(page: Page, i: Address, key: Memo<Option<EntryKey>>) -> An
                         .into_element()
                     }
                     Entry::Subagent { run, .. } => {
-                        message(format!("{}\n{}", run.task, run.report), false)
+                        message(log, format!("{}\n{}", run.task, run.report), false)
                     }
                     Entry::SubagentWait { wait, .. } => {
-                        message(children::reports(r, loc, wait), false)
+                        message(log, children::reports(r, loc, wait), false)
                     }
                 })
             })
@@ -239,7 +241,8 @@ fn tools(page: Page, i: Address) -> impl IntoElement {
     )
 }
 
-fn tool(page: Page, i: Address, run: &str, id: Option<EntryId>, command: bool) -> AnyElement {
+fn tool(log: Log, i: Address, run: &str, id: Option<EntryId>, command: bool) -> AnyElement {
+    let page = log.page;
     let col = view().min_w(px(0.)).gap(px(6.)).child(tools(page, i));
     let Some(id) = id else {
         return col
@@ -247,7 +250,7 @@ fn tool(page: Page, i: Address, run: &str, id: Option<EntryId>, command: bool) -
             .child(preview(page, i))
             .into_element();
     };
-    let result = pages::ResultView::new(page, id);
+    let result = pages::ResultView::new(log, id);
     let update = computed(move || {
         page.description.with(|d| {
             page.run.with(|r| {
@@ -287,6 +290,7 @@ fn tool(page: Page, i: Address, run: &str, id: Option<EntryId>, command: bool) -
                 }
             });
         })
+        .element_ref(&log.keep_visible(element_ref()))
         .test_id(if command {
             "rp-copy-command"
         } else {
@@ -313,6 +317,7 @@ fn tool(page: Page, i: Address, run: &str, id: Option<EntryId>, command: bool) -
                 move || {
                     inspector::link("Retry reading", move || result.reset())
                         .test_id("rp-read-again")
+                        .element_ref(&log.keep_visible(element_ref()))
                 },
             ))
             .child(

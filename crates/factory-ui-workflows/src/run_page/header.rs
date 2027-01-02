@@ -20,30 +20,11 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
         .flex_wrap()
         .items_center()
         .gap(px(10.))
-        .px(px(16.))
-        .py(px(9.))
+        .role(AccessibilityRole::Group)
+        .label(move || title.with(|(name, run)| format!("{name}, {run}")))
+        .py(px(6.))
         .border_b_1()
         .border_color(palette::divider_color())
-        .bg(palette::subtle_surface_bg())
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(130.))
-                .gap(px(1.))
-                .child(
-                    text(move || title.with(|t| t.0.clone()))
-                        .shrink_and_truncate()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    text(move || title.with(|t| t.1.clone()))
-                        .shrink_and_truncate()
-                        .text_size(px(12.))
-                        .text_color(palette::text_secondary()),
-                ),
-        )
         .child(switcher(page))
         .child(work::tabs(page, width))
         .child(
@@ -70,6 +51,7 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
                         .text_color(palette::text_secondary()),
                 ),
         )
+        .child(view().flex_grow(1.))
         .child(
             control()
                 .test_id("wf-header-pause")
@@ -81,12 +63,12 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
                         "Pause Run"
                     }))
                 })
-                .disabled(|| !store::active_workflow_run_state().can_pause() && !paused())
+                .disabled(pause_disabled)
                 .on_press(store::toggle_pause_workflow_run)
                 .child(
                     text(|| if paused() { "Resume" } else { "Pause" })
                         .text_size(px(13.))
-                        .text_color(palette::text_primary()),
+                        .text_color(|| action_color(pause_disabled())),
                 ),
         )
         .child(
@@ -97,11 +79,21 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
                 .disabled(|| store::active_workflow_run_state().is_terminal())
                 .on_press(store::stop_workflow_run)
                 .child(
-                    text("Stop")
-                        .text_size(px(13.))
-                        .text_color(palette::text_primary()),
+                    text("Stop").text_size(px(13.)).text_color(|| {
+                        action_color(store::active_workflow_run_state().is_terminal())
+                    }),
                 ),
         )
+}
+fn action_color(disabled: bool) -> palette::Color {
+    if disabled {
+        palette::text_muted()
+    } else {
+        palette::text_primary()
+    }
+}
+fn pause_disabled() -> bool {
+    !store::active_workflow_run_state().can_pause() && !paused()
 }
 fn paused() -> bool {
     store::active_workflow_run_state() == RunExecutionState::Paused
@@ -123,11 +115,14 @@ fn control() -> nsh_base::ButtonElement {
         .py(px(5.))
         .gap(px(5.))
         .border_1()
-        .border_color(palette::border_color())
+        .border_color(palette::field_border())
         .bg(palette::control_bg())
         .rounded(px(8.))
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .disabled_style(|s| s.opacity(0.55))
+        .disabled_style(|s| {
+            s.bg(palette::segmented_track_bg())
+                .border_color(palette::divider_color())
+        })
 }
 fn switcher(page: Page) -> impl IntoElement {
     let mut tabs = nsh_base::tabs()
@@ -157,8 +152,13 @@ fn switcher(page: Page) -> impl IntoElement {
                 .px(px(13.))
                 .py(px(6.))
                 .rounded(px(7.))
-                .style_when(chosen, |s| s.bg(palette::control_bg()))
-                .hover(|s| s.opacity(0.85))
+                .border_1()
+                .border_color(palette::transparent())
+                .style_when(chosen, |s| {
+                    s.bg(palette::control_bg())
+                        .border_color(palette::field_border())
+                })
+                .hover(|s| s.border_color(palette::field_border()))
                 .child(
                     text(main.label())
                         .text_size(px(13.))
@@ -227,43 +227,47 @@ pub(super) fn heading(page: Page) -> impl IntoElement {
         parts.join(" · ")
     });
     let expanded = signal(false);
-    scroll().max_h(relative(0.44)).min_w(px(0.)).child(
-        view()
-            .test_id("rp-heading")
-            .px(px(24.))
-            .pt(px(12.))
-            .gap(px(5.))
-            .min_w(px(0.))
-            .child(
-                text(move || headline.get())
-                    .test_id("rp-headline")
-                    .role(AccessibilityRole::Header)
-                    .shrink_and_wrap()
-                    .text_size(px(27.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(palette::text_primary()),
-            )
-            .child(when(
-                move || context.with(|s| !s.is_empty()),
-                move || {
-                    button()
-                        .test_id("rp-context")
-                        .element_ref(&focus("context"))
-                        .accessibility_label(move || Some(SharedString::from(context.get())))
-                        .on_press(move || expanded.update(|v| *v = !*v))
-                        .min_w(px(0.))
-                        .items_start()
-                        .child(
-                            text(move || context.get())
-                                .test_id("rp-context-text")
-                                .shrink_and_wrap()
-                                .number_of_lines(move || if expanded.get() { 0u32 } else { 2 })
-                                .text_size(px(13.5))
-                                .text_color(palette::text_secondary()),
-                        )
-                },
-            ))
-            .child(toolbar(page))
-            .child(latest::line(page)),
-    )
+    scroll()
+        .test_id("rp-heading-scroll")
+        .max_h(relative(0.44))
+        .min_w(px(0.))
+        .child(
+            view()
+                .test_id("rp-heading")
+                .px(px(24.))
+                .pt(px(12.))
+                .gap(px(5.))
+                .min_w(px(0.))
+                .child(
+                    text(move || headline.get())
+                        .test_id("rp-headline")
+                        .role(AccessibilityRole::Header)
+                        .shrink_and_wrap()
+                        .text_size(px(27.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(when(
+                    move || context.with(|s| !s.is_empty()),
+                    move || {
+                        button()
+                            .test_id("rp-context")
+                            .element_ref(&focus("context"))
+                            .accessibility_label(move || Some(SharedString::from(context.get())))
+                            .on_press(move || expanded.update(|v| *v = !*v))
+                            .min_w(px(0.))
+                            .items_start()
+                            .child(
+                                text(move || context.get())
+                                    .test_id("rp-context-text")
+                                    .shrink_and_wrap()
+                                    .number_of_lines(move || if expanded.get() { 0u32 } else { 2 })
+                                    .text_size(px(13.5))
+                                    .text_color(palette::text_secondary()),
+                            )
+                    },
+                ))
+                .child(toolbar(page))
+                .child(latest::line(page)),
+        )
 }

@@ -183,7 +183,9 @@ fn content(page: Page) -> impl IntoElement {
                 .min_w(px(0.))
                 .role(AccessibilityRole::TabPanel)
                 .label(move || title.get());
-            if linked || !matches!(screen, Screen::Main(_)) {
+            if !matches!(screen, Screen::Activity(_))
+                && (linked || !matches!(screen, Screen::Main(_)))
+            {
                 area = area.child(back_button());
             }
             if screen == Screen::Main(Main::Story) {
@@ -208,7 +210,7 @@ fn content(page: Page) -> impl IntoElement {
         }))
         .child(work::questions())
 }
-fn back_button() -> impl IntoElement {
+fn back_button() -> nsh_base::ButtonElement {
     button()
         .test_id("rp-back")
         .element_ref(&focus("back"))

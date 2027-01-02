@@ -528,7 +528,10 @@ impl Description {
                 && !p.text().contains(&rule.condition)
             {
                 p.sentence();
-                p.say(rule.condition.clone());
+                p.say(format!(
+                    "Another possible outcome is {}",
+                    quoted(&rule.condition)
+                ));
                 p.stop();
             }
         }

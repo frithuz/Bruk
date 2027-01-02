@@ -114,9 +114,21 @@ pub(super) fn build(
         rows.extend(group.entries.into_iter().map(|(_, i)| Row::Entry(i)));
         rows.extend(group.files);
     }
-    if !filtered && !d.upcoming.steps.is_empty() {
-        rows.push(Row::Future);
-        rows.extend((0..d.upcoming.steps.len()).map(Row::Next));
+    if !filtered {
+        // A failure target ends a route without dispatching a step.
+        // As in Story and Timeline, show only work that can run.
+        let mut future = d
+            .upcoming
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.src != "bruk.fail")
+            .map(|(i, _)| Row::Next(i))
+            .peekable();
+        if future.peek().is_some() {
+            rows.push(Row::Future);
+            rows.extend(future);
+        }
     }
     rows
 }

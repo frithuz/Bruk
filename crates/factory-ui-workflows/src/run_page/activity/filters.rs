@@ -86,18 +86,73 @@ fn kinds(log: Log) -> impl IntoElement {
     })
 }
 
-pub(super) fn bar(log: Log) -> impl IntoElement {
+fn text_count(log: Log) -> String {
+    let total = log.page.description.with(|d| d.entries.len());
+    let noun = if total == 1 { "entry" } else { "entries" };
+    format!("Showing {} of {total} {noun}", log.visible.get())
+}
+
+pub(super) fn summary(log: Log, choice: Signal<Option<bool>>, expanded: Memo<bool>) -> View {
+    let active = move || log.filters.with(|f| *f != Filters::default());
+    view()
+        .flex_row()
+        .flex_wrap()
+        .min_w(px(0.))
+        .gap(px(8.))
+        .items_center()
+        .child(
+            text(move || text_count(log))
+                .test_id("rp-entry-count")
+                .text_size(px(13.))
+                .text_color(palette::text_secondary()),
+        )
+        .child(
+            inspector::link("Filters", move || {
+                choice.set(Some(!expanded.get_untracked()))
+            })
+            .test_id("rp-filter-toggle")
+            .expanded(move || Some(expanded.get()))
+            .px(px(8.))
+            .py(px(7.))
+            .border_1()
+            .border_color(palette::field_border()),
+        )
+        .child(when(active, move || {
+            inspector::link("Clear filters", move || {
+                nav::filter(|f| *f = Filters::default());
+                nav::request_focus(nav::Focus::from(if expanded.get_untracked() {
+                    "find"
+                } else {
+                    "log-heading"
+                }));
+            })
+            .test_id("rp-clear-filters")
+        }))
+        .child(when(
+            move || log.visible.get() == 0 && active(),
+            move || inspector::label("No matching entries."),
+        ))
+}
+
+pub(super) fn bar(
+    log: Log,
+    choice: Signal<Option<bool>>,
+    expanded: Memo<bool>,
+) -> impl IntoElement {
     let find = in_view("find");
+    find.on_focus_in(move || reveal(find));
     let revision = computed(nav::find_revision);
     let initial = revision.get_untracked();
     effect(move || {
         if revision.get() != initial {
-            after_answer(move || find.focus());
+            choice.set(Some(true));
+            after_answer(move || {
+                find.focus();
+                find.set_accessibility_focus();
+                reveal(find);
+            });
         }
     });
-    let total = computed(move || log.page.description.with(|d| d.entries.len()));
-    let text_count = move || format!("Showing {} of {} entries", log.visible.get(), total.get());
-    let active = move || log.filters.with(|f| *f != Filters::default());
     // Results change immediately. Only the spoken count waits for
     // the last keystroke, even when the counts happen to be equal.
     let initial = log.filters.get_untracked();
@@ -112,71 +167,50 @@ pub(super) fn bar(log: Log) -> impl IntoElement {
             spawn(async move {
                 timer(std::time::Duration::from_millis(350)).await;
                 if revision.get_untracked() == expected {
-                    announce_for_accessibility(text_count());
+                    announce_for_accessibility(text_count(log));
                 }
             });
         }
     });
-    view()
-        .test_id("rp-filters")
-        .mx(px(14.))
-        .gap(px(5.))
-        .min_w(px(0.))
-        .child(
+    when(
+        move || expanded.get(),
+        move || {
             view()
+                .test_id("rp-filters")
+                .mx(px(14.))
+                .gap(px(5.))
                 .min_w(px(0.))
-                .flex_row()
-                .flex_wrap()
-                .gap(px(9.))
-                .child(field("Step", 140.).child(steps(log)))
-                .child(field("Show", 145.).child(kinds(log)))
                 .child(
-                    field("Find", 155.).child(
-                        input("Find in Activity")
-                            .element_ref(&find)
-                            .test_id("rp-find")
-                            .placeholder("File, command or text")
-                            .value(move || log.filters.with(|f| f.query.clone()))
-                            .on_change(|s: &str| nav::filter(|f| f.query = s.to_owned()))
-                            .h(px(28.))
-                            .min_w(px(0.))
-                            .px(px(8.))
-                            .bg(palette::control_bg())
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(palette::field_border())
-                            .text_size(px(13.))
-                            .text_color(palette::text_primary()),
-                    ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .min_w(px(0.))
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    text(text_count)
-                        .test_id("rp-entry-count")
-                        .text_size(px(13.))
-                        .text_color(palette::text_secondary()),
+                    view()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(9.))
+                        .child(field("Step", 124.).child(steps(log)))
+                        .child(field("Show", 134.).child(kinds(log)))
+                        .child(
+                            field("Find", 140.).child(
+                                input("Find in Activity")
+                                    .element_ref(&find)
+                                    .test_id("rp-find")
+                                    .placeholder("File, command or text")
+                                    .value(move || log.filters.with(|f| f.query.clone()))
+                                    .on_change(|s: &str| nav::filter(|f| f.query = s.to_owned()))
+                                    .h(px(28.))
+                                    .min_w(px(0.))
+                                    .px(px(8.))
+                                    .bg(palette::control_bg())
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(palette::field_border())
+                                    .text_size(px(13.))
+                                    .text_color(palette::text_primary()),
+                            ),
+                        ),
                 )
-                .child(when(active, move || {
-                    inspector::link("Clear filters", move || {
-                        nav::filter(|f| *f = Filters::default());
-                        find.focus();
-                    })
-                    .test_id("rp-clear-filters")
-                }))
-                .child(view().flex_grow(1.))
                 .child(inspector::body(
                     "Find searches previews. Full output isn’t searched.",
-                )),
-        )
-        .child(when(
-            move || log.visible.get() == 0 && active(),
-            move || inspector::label("No matching entries."),
-        ))
+                ))
+        },
+    )
 }

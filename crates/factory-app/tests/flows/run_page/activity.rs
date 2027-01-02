@@ -147,6 +147,11 @@ fn legacy_rows_leave_the_time_blank_and_show_whats_next_without_a_duration() {
     app.wait_for("id:rp-log >> text:Still to come").unwrap();
     app.wait_for("id:rp-still-to-come >> text:Run tests")
         .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:rp-still-to-come >> text:launch_error")
+            .unwrap()
+    );
     assert_eq!(
         name(&app, "id:rp-log-entry >> nth=0"),
         "Used, Catalog notes, finished"
@@ -205,7 +210,7 @@ fn live_activity_follows_the_latest_entry_in_an_earlier_group() {
         .assert_inside("id:rp-log >> text:Back in first", "id:rp-activity-list");
 }
 
-fn output_app(dir: &TempDir, command: &str) -> (App, String) {
+pub(crate) fn output_app(dir: &TempDir, command: &str) -> (App, String) {
     let workflow = format!(
         r#"id: release
 meta: {{bruk: {{name: Release}}}}

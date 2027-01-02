@@ -410,6 +410,7 @@ fn story_on_the_second_fix_matches_the_actual_check_and_active_counter() {
         "{s:?}"
     );
     assert!(s.next.text().contains("126 or 127"), "{s:?}");
+    assert!(s.next.text().contains("Another possible outcome"), "{s:?}");
     assert!(s.next.text().contains("Review"), "{s:?}");
     assert!(!s.past.text().contains("Meanwhile"));
     let mut no_counts = view.clone();

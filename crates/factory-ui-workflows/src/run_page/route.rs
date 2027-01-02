@@ -144,7 +144,13 @@ impl Board {
         nav::inspect(self.target(id));
     }
     fn metrics(self) -> Metrics {
-        Metrics::new(self.width.get().max(64) as f32)
+        let mut m = Metrics::new(self.width.get().max(64) as f32);
+        let scale = nsh_core::element::font_scaling()
+            .multiplier(px(15.))
+            .max(1.);
+        m.line *= scale;
+        m.em *= scale;
+        m
     }
 }
 

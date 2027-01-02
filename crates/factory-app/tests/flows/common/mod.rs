@@ -214,7 +214,16 @@ fn db_config(db_path: PathBuf, path_env: OsString) -> (EngineConfig, BrukHandedO
 
 /// Starts a custom window with the same test modules and work tracking as the full app.
 pub fn start_window(root: Root, setup: impl Fn() + Send + Sync + 'static) -> App {
+    start_window_with(root, setup, |_| {})
+}
+
+pub fn start_window_with(
+    root: Root,
+    setup: impl Fn() + Send + Sync + 'static,
+    configure: impl FnOnce(&mut EngineConfig),
+) -> App {
     let (mut config, work) = bruk_config(root);
+    configure(&mut config);
     let mut registry = Registry::new();
     registry.setup(setup);
     config.ui_sets.push(registry);

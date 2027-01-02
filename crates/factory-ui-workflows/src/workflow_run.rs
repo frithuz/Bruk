@@ -2772,6 +2772,8 @@ pub(super) fn composer(
     submit: impl Fn() + Copy + 'static,
     disabled: impl Fn() -> bool + 'static,
 ) -> impl IntoElement {
+    let unavailable =
+        computed(move || steer_draft.with(|text| text.trim().is_empty()) || disabled());
     view()
         .px(px(22.0))
         .pt(px(8.0))
@@ -2790,7 +2792,7 @@ pub(super) fn composer(
                 .py(px(5.0))
                 .rounded(px(10.0))
                 .border_1()
-                .border_color(palette::border_color())
+                .border_color(palette::field_border())
                 .bg(palette::card_bg())
                 .child(
                     input(label)
@@ -2808,21 +2810,24 @@ pub(super) fn composer(
                     button()
                         .test_id("wf-run-steer-send")
                         .accessibility_label("Send")
-                        .disabled(move || {
-                            steer_draft.with(|text| text.trim().is_empty()) || disabled()
-                        })
+                        .disabled(move || unavailable.get())
                         .on_press(submit)
                         .px(px(14.0))
                         .py(px(6.5))
                         .rounded(px(7.0))
                         .bg(palette::nav_active_bg())
-                        .active(|s| s.opacity(0.85))
-                        .disabled_style(|s| s.opacity(0.5))
+                        .disabled_style(|s| s.bg(palette::segmented_track_bg()))
                         .child(
                             text("Send")
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
+                                .text_color(move || {
+                                    if unavailable.get() {
+                                        palette::text_muted()
+                                    } else {
+                                        palette::nav_active_fg()
+                                    }
+                                }),
                         ),
                 ),
         )

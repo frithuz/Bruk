@@ -40,9 +40,28 @@ impl Default for Theme {
 impl Theme {
     /// A module can override the system accent independently in each appearance.
     pub fn new(provider: Option<&ThemeContribution>, accent: Option<AdaptiveColor>) -> Self {
+        Self::with_contrast(provider, accent, false)
+    }
+
+    /// Resolve both appearances using the current Increase Contrast setting.
+    pub fn with_contrast(
+        provider: Option<&ThemeContribution>,
+        accent: Option<AdaptiveColor>,
+        increased: bool,
+    ) -> Self {
         Self {
-            light: Palette::new(false, provider.map(|t| &t.light), accent.map(|c| c.light)),
-            dark: Palette::new(true, provider.map(|t| &t.dark), accent.map(|c| c.dark)),
+            light: Palette::new(
+                false,
+                provider.map(|t| &t.light),
+                accent.map(|c| c.light),
+                increased,
+            ),
+            dark: Palette::new(
+                true,
+                provider.map(|t| &t.dark),
+                accent.map(|c| c.dark),
+                increased,
+            ),
         }
     }
 
@@ -152,8 +171,13 @@ fn legible(ink: Hsla, background: Hsla, minimum: f32) -> Hsla {
 }
 
 impl Palette {
-    fn new(dark: bool, provider: Option<&ThemeColors>, accent: Option<Hsla>) -> Self {
-        let sys = System::read(dark);
+    fn new(
+        dark: bool,
+        provider: Option<&ThemeColors>,
+        accent: Option<Hsla>,
+        increased: bool,
+    ) -> Self {
+        let sys = System::read(dark, increased);
         let (canvas, surface, sidebar, label) = if let Some(p) = provider {
             (
                 color(p.background),
@@ -198,7 +222,15 @@ impl Palette {
         .into_iter()
         .min_by(|a, b| ink.contrast_ratio(*a).total_cmp(&ink.contrast_ratio(*b)))
         .unwrap();
-        let text = |c| legible(c, worst, 4.55);
+        let text = |c| legible(c, worst, if increased { 7.0 } else { 4.55 });
+        let stroke = |c| legible(c, worst, if increased { 4.55 } else { 3.05 });
+        let separator = |c| {
+            if increased {
+                legible(c, worst, 3.05)
+            } else {
+                c
+            }
+        };
         let muted = if provider.is_some() {
             label.opacity(0.55)
         } else {
@@ -212,9 +244,9 @@ impl Palette {
             subtle,
             hover,
             track,
-            border: surface.blend(sys.separator),
-            divider: surface.blend(sys.separator.opacity(0.7)),
-            field: legible(surface.blend(label.opacity(0.45)), worst, 3.05),
+            border: separator(surface.blend(sys.separator)),
+            divider: separator(surface.blend(sys.separator.opacity(0.7))),
+            field: stroke(surface.blend(label.opacity(0.45))),
             primary: legible(surface.blend(label), worst, 7.0),
             secondary: legible(surface.blend(label.opacity(0.85)), worst, 6.4),
             muted: text(surface.blend(muted)),
@@ -224,7 +256,7 @@ impl Palette {
             accent_text: text(accent),
             accent_muted: legible(accent.blend(on_accent.opacity(0.85)), accent, 4.55),
             accent_badge: legible(accent.blend(on_accent.opacity(0.12)), on_accent, 4.55),
-            focus: legible(accent, worst, 3.05),
+            focus: stroke(accent),
             link: text(sys.blue),
             warning: text(sys.orange),
             success: text(sys.green),

@@ -39,7 +39,7 @@ fn edited(id: &str, path: &str, version: &str, points: &[u32]) -> (ReviewedFile,
         Arc::new(lines),
     )
 }
-fn edited_run() -> WorkflowRunViewData {
+pub(crate) fn edited_run() -> WorkflowRunViewData {
     let mut r = fixture(1);
     r.facts.task = Some("Load saved totals".into());
     r.steps[0].step_kind = "agent_task".into();

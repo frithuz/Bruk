@@ -35,6 +35,7 @@ struct Log {
     filters: Memo<nav::Filters>,
     visible: Memo<usize>,
     list: ElementRef,
+    height: Signal<f32>,
     pending: Signal<Option<EntryKey>>,
     expanded: Signal<std::collections::BTreeSet<EntryKey>>,
 }
@@ -112,9 +113,48 @@ impl Log {
                 rows.with(|items| items.iter().filter(|r| matches!(r, Row::Entry(_))).count())
             }),
             list: element_ref(),
+            height: signal(264.),
             expanded: signal(expanded),
         }
     }
+    // Native reveal handles scroll views. A virtual list manages its
+    // own offsets, including when a child gains focus inside a tall row.
+    fn keep_visible(self, anchor: ElementRef) -> ElementRef {
+        let focused = signal(false);
+        anchor.on_focus_in(move || focused.set(true));
+        anchor.on_focus_out(move || focused.set(false));
+        effect(move || {
+            if !focused.get() {
+                return;
+            }
+            self.height.get();
+            spawn(async move {
+                let child = anchor.measure();
+                let list = self.list.measure();
+                let at = self.list.measure_scroll_position();
+                let (Some(child), Some(list), Some(at)) = (child.await, list.await, at.await)
+                else {
+                    return;
+                };
+                let start = child.page.y - list.page.y;
+                let delta = nsh_core::scroll::reveal_delta(
+                    start,
+                    start + child.frame.size.height,
+                    list.frame.size.height,
+                );
+                if focused.get_untracked() && delta.0.abs() >= 1. {
+                    self.list.scroll_to_index(
+                        at.index,
+                        Percentage(0.),
+                        px(-at.offset.0 - delta.0),
+                        false,
+                    );
+                }
+            });
+        });
+        anchor
+    }
+
     fn keyboard(self, anchor: ElementRef, entry: Option<Address>) {
         use nsh_core::element::{KeyOptions, on_key_with};
         let active = signal(false);
@@ -430,13 +470,7 @@ fn entry(log: Log, i: Address) -> impl IntoElement {
     let anchor = key
         .get_untracked()
         .map_or_else(element_ref, |key| in_view(nav::Focus::Entry(key)));
-    anchor.on_focus_in(move || {
-        anchor.reveal(
-            RevealOptions::default()
-                .vertical(ScrollAlignment::Nearest)
-                .animated(false),
-        )
-    });
+    log.keep_visible(anchor);
     log.keyboard(anchor, Some(i));
     effect(move || {
         let Some(to) = log.pending.get() else { return };
@@ -510,7 +544,10 @@ fn entry(log: Log, i: Address) -> impl IntoElement {
                         .items_center()
                         .child(
                             text(move || line.with(|l| l.time.clone()))
-                                .w(px(66.))
+                                .test_id("rp-entry-time")
+                                .tabular_nums()
+                                .min_w(px(66.))
+                                .flex_shrink_0()
                                 .text_size(px(13.))
                                 .text_color(palette::text_secondary()),
                         )
@@ -569,7 +606,7 @@ fn entry(log: Log, i: Address) -> impl IntoElement {
         );
     view().min_w(px(0.)).child(control).child(when(
         move || open.get(),
-        move || output::details(page, i, key),
+        move || output::details(log, i, key),
     ))
 }
 
@@ -671,6 +708,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
     .min_w(px(0.))
     .min_h(px(0.))
     .element_ref(&list_ref)
+    .on_layout(move |b: &Bounds<Points>| log.height.set(b.size.height.0))
     .estimated_item_size(px(43.))
     .key_at(move |i| {
         page.description
@@ -700,51 +738,69 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
     } else {
         match newest.get_untracked() {
             Some(i) if i + 2 < log.rows.with_untracked(|v| v.len()) => {
+                after_answer(move || log.show_newest());
                 rows.initial_scroll_index(i.saturating_sub(2))
             }
             _ => rows.initial_scroll_at_end(),
         }
     };
+    let tall = signal(true);
+    let controls = element_ref();
+    let inside = signal(false);
+    controls.on_focus_in(move || inside.set(true));
+    controls.on_focus_out(move || inside.set(false));
+    let choice = signal((nav::arrival().2 == Some(nav::Focus::from("find"))).then_some(true));
+    let expanded = computed(move || choice.get().unwrap_or_else(|| inside.get() || tall.get()));
+    let tools = filters::bar(log, choice, expanded);
     view()
         .test_id("rp-log")
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
+        .on_layout(move |b: &Bounds<Points>| tall.set(b.size.height.0 >= 300.))
         .child(
-            view()
-                .mx(px(14.))
+            scroll()
+                .test_id("rp-log-tools")
+                .max_h(relative(0.48))
                 .min_w(px(0.))
-                .gap(px(5.))
-                .flex_row()
-                .flex_wrap()
                 .child(
                     view()
-                        .role(AccessibilityRole::Header)
-                        .focusable(true)
-                        .element_ref(&heading)
-                        .focus(factory_ui_common::controls::focus_ring)
-                        .test_id("rp-activity-heading")
-                        .label("Activity")
-                        .child(inspector::label("Activity")),
+                        .min_w(px(0.))
+                        .mx(px(12.))
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(super::back_button().mx(px(0.)))
+                        .child(
+                            view()
+                                .role(AccessibilityRole::Header)
+                                .focusable(true)
+                                .element_ref(&heading)
+                                .focus(factory_ui_common::controls::focus_ring)
+                                .test_id("rp-activity-heading")
+                                .label("Activity")
+                                .child(inspector::label("Activity")),
+                        )
+                        .child(when(
+                            move || missing,
+                            || inspector::body("This entry is no longer available."),
+                        ))
+                        .child(filters::summary(log, choice, expanded))
+                        .child(when(
+                            move || more.get(),
+                            move || {
+                                inspector::link("Show new activity", move || {
+                                    log.show_newest();
+                                    heading.focus();
+                                    more.set(false);
+                                    following.set(true);
+                                })
+                                .test_id("rp-show-new")
+                            },
+                        )),
                 )
-                .child(when(
-                    move || missing,
-                    || inspector::body("This entry is no longer available."),
-                )),
+                .child(view().element_ref(&controls).min_w(px(0.)).child(tools)),
         )
-        .child(filters::bar(log))
         .child(rows)
-        .child(when(
-            move || more.get(),
-            move || {
-                inspector::link("Show new activity", move || {
-                    log.show_newest();
-                    heading.focus();
-                    more.set(false);
-                    following.set(true);
-                })
-                .ml(px(16.))
-                .test_id("rp-show-new")
-            },
-        ))
 }
