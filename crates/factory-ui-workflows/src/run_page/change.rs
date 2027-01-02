@@ -148,16 +148,21 @@ impl Context {
         self.gate.with(|g| format!("changes-{g:?}-{suffix}"))
     }
     fn expanded(self, key: &str) -> Signal<bool> {
+        self.toggle(key, false)
+    }
+    fn toggle(self, key: &str, default: bool) -> Signal<bool> {
         let key = self.key(key);
         let value = signal(
-            self.run
-                .with(|id| nav::recall(id, |m| m.folds.contains(&key))),
+            default
+                ^ self
+                    .run
+                    .with(|id| nav::recall(id, |m| m.folds.contains(&key))),
         );
         effect(move || {
             let open = value.get();
             self.run.with(|id| {
                 nav::remember(id, |m| {
-                    if open {
+                    if open != default {
                         m.folds.insert(key.clone());
                     } else {
                         m.folds.remove(&key);

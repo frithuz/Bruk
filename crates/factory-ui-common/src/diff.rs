@@ -9,6 +9,9 @@ use nsh_core::prelude::*;
 
 use crate::controls::button;
 
+mod patch;
+pub use patch::{PatchControls, closed_by_default, patch_card};
+
 /// `scope` distinguishes the same path in different worktrees or lanes.
 /// The disclosure stays mounted when this or another file is folded.
 pub fn diff_file_card(

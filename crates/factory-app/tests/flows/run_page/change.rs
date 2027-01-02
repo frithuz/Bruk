@@ -2,6 +2,8 @@ use super::*;
 use factory_workflows::changes::{Coverage, File, Line, Patch, ReviewedFile, Snapshot};
 use std::sync::Arc;
 
+mod patch;
+
 fn edited(id: &str, path: &str, version: &str, points: &[u32]) -> (ReviewedFile, Patch) {
     let mut lines = vec![];
     for &n in points {

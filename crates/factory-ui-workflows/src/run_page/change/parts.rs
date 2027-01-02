@@ -1,4 +1,5 @@
 use super::*;
+use factory_ui_common::diff::{self, PatchControls};
 
 pub(super) fn snapshot(ctx: Context, change: &Change, live: &[DiffFileChange]) -> View {
     let mut snapshot = view().min_w(px(0.)).gap(px(14.)).test_id("rp-snapshot");
@@ -30,18 +31,53 @@ pub(super) fn snapshot(ctx: Context, change: &Change, live: &[DiffFileChange]) -
             )
         }
     };
-    snapshot = snapshot.child(inspector::body(label).test_id("rp-change-totals"));
+    let files = change
+        .parts
+        .iter()
+        .map(|part| {
+            part.files
+                .iter()
+                .map(|item| {
+                    let f = &item.recorded.file;
+                    let key = format!("file-{:?}-{}", change.lane, f.version);
+                    ctx.toggle(&key, !diff::closed_by_default(&f.path))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut totals = view()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(8.))
+        .items_center()
+        .justify_between()
+        .child(inspector::body(label).test_id("rp-change-totals"));
+    if change.files > 0 {
+        totals = totals.child(toggle_all(
+            ctx,
+            change,
+            files.iter().flatten().copied().collect(),
+        ));
+    }
+    snapshot = snapshot.child(totals);
     if change.coverage == Coverage::Partial {
         snapshot = snapshot.child(inspector::body("Some changes couldn’t be read."));
     }
     for (i, part) in change.parts.iter().enumerate() {
         let key = format!("{:?}/{:?}", change.lane, part.path);
-        snapshot = snapshot.child(section(ctx, &key, i + 1, part, live));
+        snapshot = snapshot.child(section(ctx, &key, i + 1, part, live, &files[i]));
     }
     snapshot
 }
 
-fn section(ctx: Context, key: &str, number: usize, part: &Part, live: &[DiffFileChange]) -> View {
+fn section(
+    ctx: Context,
+    key: &str,
+    number: usize,
+    part: &Part,
+    live: &[DiffFileChange],
+    files: &[Signal<bool>],
+) -> View {
     let mut heading = view().p(px(14.)).gap(px(7.)).min_w(px(0.)).child(
         text(format!("{number}. {}", part.title))
             .test_id("rp-change-title")
@@ -74,8 +110,8 @@ fn section(ctx: Context, key: &str, number: usize, part: &Part, live: &[DiffFile
         .min_w(px(0.))
         .bg(palette::card_bg())
         .child(heading);
-    for item in &part.files {
-        body = body.child(file(item, live));
+    for (item, &open) in part.files.iter().zip(files) {
+        body = body.child(file(ctx, key, item, live, open));
     }
     body
 }
@@ -130,84 +166,75 @@ fn message(ctx: Context, key: &str, v: &DescriptionBy) -> View {
         ))
 }
 
-fn file(item: &Item, live: &[DiffFileChange]) -> View {
-    let f = &item.recorded.file;
-    let mut body = view()
-        .min_w(px(0.))
-        .test_id("rp-change-file")
-        .border_t_1()
-        .border_color(palette::divider_color());
-    let path = f.renamed_from.as_ref().map_or_else(
-        || f.path.clone(),
-        |old| format!("Renamed {old} → {}", f.path),
-    );
-    let mut header = view()
-        .gap(px(5.))
-        .min_w(px(0.))
-        .px(px(14.))
-        .py(px(8.))
-        .bg(palette::subtle_surface_bg())
+fn toggle_all(ctx: Context, change: &Change, files: Vec<Signal<bool>>) -> impl IntoElement + use<> {
+    let files = stored(files);
+    let closed = computed(move || files.with(|fs| fs.iter().all(|f| !f.get())));
+    let label = move || {
+        if closed.get() {
+            "Expand all"
+        } else {
+            "Collapse all"
+        }
+    };
+    let anchor = focus(ctx.key(&format!("toggle-all-{:?}", change.lane)).as_str());
+    anchor.on_focus_in(move || reveal(anchor));
+    button()
+        .test_id("rp-toggle-files")
+        .element_ref(&anchor)
+        .accessibility_label(move || Some(SharedString::from(format!("{} files", label()))))
+        .on_press(move || {
+            let show = closed.get_untracked();
+            files.with(|fs| {
+                for f in fs {
+                    f.set(show);
+                }
+            });
+        })
+        .rounded(px(5.))
+        .px(px(6.))
+        .py(px(4.))
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.))
-                .items_center()
-                .justify_between()
-                .child(inspector::label(path).app_class("font-mono"))
-                .child(inspector::body(if f.binary {
-                    "Binary file".into()
-                } else {
-                    format!("{} added · {} removed", f.additions, f.deletions)
-                })),
-        );
+            text(label)
+                .text_size(px(13.))
+                .text_color(palette::accent_text()),
+        )
+}
+
+fn file(ctx: Context, key: &str, item: &Item, live: &[DiffFileChange], open: Signal<bool>) -> View {
+    let f = &item.recorded.file;
+    let mut attribution = view().min_w(px(0.)).gap(px(4.)).px(px(14.));
     if !item.earlier.is_empty() {
-        header = header.child(inspector::body(format!(
+        attribution = attribution.py(px(6.)).child(inspector::body(format!(
             "Also changed by {}",
             item.earlier.join(", ")
         )));
     }
     if !item.possible.is_empty() {
-        header = header.child(inspector::body(format!(
+        attribution = attribution.py(px(6.)).child(inspector::body(format!(
             "The last change could be from any of these steps · {}",
             item.possible.join(", ")
         )));
     }
-    body = body.child(header);
-    if !f.complete_patch(item.patch.as_deref().map(Vec::as_slice)) {
-        body = body.child(
-            inspector::body("The complete patch isn’t available for this version.").p(px(10.)),
-        );
-        let mut previews = live
-            .iter()
-            .filter(|p| p.path == f.path && !p.lines.is_empty());
-        if let Some(preview) = previews.next()
-            && previews.next().is_none()
-        {
-            body = body
-                .child(
-                    inspector::body("Working copy preview · Recorded separately and may differ.")
-                        .px(px(10.)),
-                )
-                .child(factory_ui_common::diff::preview(preview));
-        }
-    } else if let Some(patch) = &item.patch {
-        let mut code = String::new();
-        for line in patch.iter() {
-            let prefix = if line.new.is_none() {
-                "−"
-            } else if line.old.is_none() {
-                "+"
-            } else {
-                " "
-            };
-            code.push_str(prefix);
-            code.push_str(line.text.trim_end_matches('\n'));
-            code.push('\n');
-        }
-        if !code.is_empty() {
-            body = body.child(inspector::body(code).app_class("font-mono").p(px(10.)));
-        }
-    }
-    body
+    let key = format!("{key}-{}", f.version);
+    let anchor = |name| {
+        let anchor = focus(ctx.key(&format!("{name}-{key}")).as_str());
+        anchor.on_focus_in(move || reveal(anchor));
+        anchor
+    };
+    let controls = PatchControls {
+        open,
+        all: ctx.expanded(&format!("full-{key}")),
+        header: anchor("file"),
+        more: anchor("more"),
+    };
+    let mut previews = live
+        .iter()
+        .filter(|p| p.path == f.path && !p.lines.is_empty());
+    let preview = previews
+        .next()
+        .filter(|_| previews.next().is_none())
+        .cloned();
+    diff::patch_card(f, item.patch.as_ref(), controls, attribution, preview)
+        .test_id("rp-change-file")
 }
