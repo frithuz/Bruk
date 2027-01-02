@@ -185,9 +185,11 @@ fn project_saved(
     if host.work_key != saved.work_key {
         return Err("The checkpoint belongs to a different work item.".into());
     }
-    let events = db
+    let history = db
         .list_run_events(id)
-        .map_err(|_| "Cannot read the saved history")?
+        .map_err(|_| "Cannot read the saved history")?;
+    let received = history.last().map(|event| event.at_ms);
+    let events = history
         .into_iter()
         .map(|event| {
             RunnerEvent::from_history_json(&event.event_json)
@@ -224,11 +226,23 @@ fn project_saved(
     };
     saved.status = status;
     saved.view.execution_state = status;
-    saved.finished_at = (status != RunExecutionState::Paused).then_some(
+    // Active time excludes pauses. Adding it to the start date can
+    // expire fresh output on the very first launch after a long hold.
+    // Older runners saved the finish event without a segment timestamp.
+    let ended = match events.last() {
+        Some(RunnerEvent::RunFinished { status: s, .. }) if *s == status => received,
+        _ => None,
+    };
+    saved.finished_at = if status == RunExecutionState::Paused {
+        None
+    } else {
         saved
-            .started_at
-            .saturating_add((saved.duration_ms / 1000) as i64),
-    );
+            .view
+            .facts
+            .ended_ms
+            .or(ended)
+            .map(|ms| ms.div_euclid(1000))
+    };
     saved.summary = events
         .iter()
         .rev()

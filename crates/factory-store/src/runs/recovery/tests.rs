@@ -42,6 +42,60 @@ fn other_desktop_tries_to_open_the_live_run() {
     }
 }
 
+fn publish_run(
+    project_id: factory_types::ProjectId,
+    host: &HostState,
+) -> (PersistedWorkflowRun, Session) {
+    let run = PersistedWorkflowRun {
+        id: "recovery-test-17".into(),
+        project_id,
+        project_name: "app".into(),
+        workflow_id: "publish".into(),
+        workflow_name: "Publish".into(),
+        run_number: 17,
+        status: RunExecutionState::Running,
+        provider: "local".into(),
+        work_key: host.work_key.clone(),
+        branch_name: String::new(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 0,
+        summary: String::new(),
+        view: WorkflowRunViewData::empty("app", "Publish"),
+        started_at: 5,
+        finished_at: None,
+    };
+    let definitions=DefinitionBundle::new().with_workflow("publish","id: publish\ninitial: report\nstates: {report: {invoke: {id: post, src: bruk.comment, input: {body: Done}}}}");
+    let catalog = Catalog::load(None, &definitions, &[], Registry::default());
+    let session = Session::start(
+        catalog.freeze("publish").unwrap(),
+        &catalog.registry,
+        run.id.clone(),
+        json!({}),
+        0,
+    )
+    .unwrap();
+    (run, session)
+}
+
+fn stopped(elapsed_ms: u64) -> String {
+    RunnerEvent::RunFinished {
+        workflow_started: false,
+        failed_step_index: None,
+        status: RunExecutionState::Stopped,
+        total_duration_ms: elapsed_ms,
+        total_tokens: 0,
+        total_cost_micros: 0,
+        cost_is_estimate: false,
+        estimated_cost_micros: 0,
+        cost_unreported: false,
+        summary: "Stopped".into(),
+        error: None,
+    }
+    .to_history_json()
+    .unwrap()
+}
+
 #[test]
 fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
     let temp = tempfile::tempdir().unwrap();
@@ -59,36 +113,8 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
         elapsed_ms: 64_999,
         ..Default::default()
     };
-    let run = PersistedWorkflowRun {
-        id: "recovery-test-17".into(),
-        project_id: project.id,
-        project_name: "app".into(),
-        workflow_id: "publish".into(),
-        workflow_name: "Publish".into(),
-        run_number: 17,
-        status: RunExecutionState::Running,
-        provider: "local".into(),
-        work_key: host.work_key.clone(),
-        branch_name: String::new(),
-        total_tokens: 0,
-        total_cost_micros: 0,
-        duration_ms: 0,
-        summary: String::new(),
-        view: WorkflowRunViewData::empty("app", "Publish"),
-        started_at: 5,
-        finished_at: None,
-    };
+    let (run, session) = publish_run(project.id, &host);
     let store = JournalStore::new(Arc::new(Mutex::new(db)), project.id).with_initial(run.clone());
-    let definitions=DefinitionBundle::new().with_workflow("publish","id: publish\ninitial: report\nstates: {report: {invoke: {id: post, src: bruk.comment, input: {body: Done}}}}");
-    let catalog = Catalog::load(None, &definitions, &[], Registry::default());
-    let session = Session::start(
-        catalog.freeze("publish").unwrap(),
-        &catalog.registry,
-        run.id.clone(),
-        json!({}),
-        0,
-    )
-    .unwrap();
     let workspace = profile.home().run_dir(&run.id);
     let worktree = workspace.join("worktree");
     fs::create_dir_all(&worktree).unwrap();
@@ -177,7 +203,10 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
     }
     let db = Arc::new(Mutex::new(ProjectDatabase::open_profile(profile).unwrap()));
     let store = JournalStore::new(Arc::clone(&db), project.id);
-    journal.stop_interrupted(&store, &[]).unwrap();
+    // A previous release recorded the finish event and its receipt time.
+    journal
+        .stop_interrupted(&store, &[stopped(host.elapsed_ms)])
+        .unwrap();
     let held = HeldRuns::load(Some(&db));
     assert!(held.interrupted.is_empty());
     let saved = db
@@ -188,7 +217,103 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
         .unwrap();
     assert_eq!(saved.status, RunExecutionState::Stopped);
     assert_eq!(saved.view.total_elapsed, "1:04");
-    assert!(saved.finished_at.is_some());
+    let receipt = db
+        .lock()
+        .unwrap()
+        .list_run_events(&run.id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(saved.finished_at, Some(receipt.at_ms.div_euclid(1000)));
+}
+
+#[test]
+fn a_stop_without_an_end_event_keeps_its_date_unknown() {
+    let db = ProjectDatabase::open_in_memory().unwrap();
+    let project = db.register_project("app", "/work/app", "main", "").unwrap();
+    let db = Arc::new(Mutex::new(db));
+    let host = HostState::default();
+    let (run, session) = publish_run(project.id, &host);
+    let store = JournalStore::new(db.clone(), project.id).with_initial(run.clone());
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    journal.stop_interrupted(&store, &[]).unwrap();
+    HeldRuns::load(Some(&db));
+    let saved = db
+        .lock()
+        .unwrap()
+        .get_workflow_run_by_id(&run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.status, RunExecutionState::Stopped);
+    assert_eq!(saved.finished_at, None);
+}
+
+#[test]
+fn recovery_counts_retention_from_the_recorded_stop_after_a_long_interruption() {
+    use factory_workflow_runtime::journal::Store;
+    use factory_workflows::{
+        output::{State, Stream, Writer},
+        run_facts::{Moment, RunFact},
+        transcript::EntryId,
+    };
+    const DAY: i64 = 86_400;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = ProjectDatabase::open(tmp.path().join("runs.db")).unwrap();
+    let checkout = tmp.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let project = db.register_project("app", checkout, "main", "").unwrap();
+    let db = Arc::new(Mutex::new(db));
+    let host = HostState {
+        elapsed_ms: 5_000,
+        ..Default::default()
+    };
+    let (run, session) = publish_run(project.id, &host);
+    let store = JournalStore::new(db.clone(), project.id).with_initial(run.clone());
+    let mut journal = Journal::start(&session, &host, &store, &[]).unwrap();
+    let entry = EntryId::new_v4();
+    let sink = store.output(&run.id).unwrap();
+    let id = run.id.clone();
+    let mut writer = Writer::new(entry, Default::default(), move |chunk| {
+        sink.write(&id, chunk).unwrap()
+    });
+    writer.push(Stream::Stdout, "retained");
+    let recorded = |fact| {
+        RunnerEvent::Recorded {
+            fact: Box::new(fact),
+        }
+        .to_history_json()
+        .unwrap()
+    };
+    let result = recorded(RunFact::OutputV1 {
+        seal: writer.finish(true),
+    });
+    let end = run.started_at + 40 * DAY;
+    let boundary = recorded(RunFact::SegmentEndV1 {
+        failure: None,
+        at: Moment {
+            unix_ms: end * 1000 + 999,
+            segment: 2,
+            tick_ms: 0,
+        },
+        status: RunExecutionState::Stopped,
+    });
+    // The journal committed before the desktop saved the final run.
+    journal
+        .stop_interrupted(&store, &[result, boundary, stopped(host.elapsed_ms)])
+        .unwrap();
+    HeldRuns::load(Some(&db));
+    let db = db.lock().unwrap();
+    let saved = db.get_workflow_run_by_id(&run.id).unwrap().unwrap();
+    assert_eq!(saved.finished_at, Some(end));
+    assert_eq!(db.sweep_tool_output(end + 30 * DAY - 1).unwrap(), 0);
+    let output = db.tool_output(project.id, &run.id, entry, None);
+    assert_eq!(output.state, State::Complete);
+    assert_eq!(output.parts[0].text, "retained");
+    assert_eq!(db.sweep_tool_output(end + 30 * DAY).unwrap(), 1);
+    assert_eq!(
+        db.tool_output(project.id, &run.id, entry, None).state,
+        State::Expired { days: 30 }
+    );
 }
 
 #[test]
