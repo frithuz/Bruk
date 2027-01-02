@@ -211,6 +211,14 @@ impl Providers<'_> {
 }
 
 impl RecoveryAccess for Providers<'_> {
+    fn verify_checkout(
+        &self,
+        host: &factory_workflow_runtime::checkpoint::HostState,
+        seal: &factory_workflows::changes::ReviewSeal,
+    ) -> Result<(), String> {
+        crate::changes::verify_saved(host,seal).map_err(|_|"Cannot verify the original review. Restore the reviewed checkout or start a new run for a fresh review.".to_owned())
+    }
+
     fn workflow_events(
         &self,
         journal: &factory_workflow_runtime::journal::Journal,

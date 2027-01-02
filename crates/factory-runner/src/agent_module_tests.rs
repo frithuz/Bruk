@@ -6230,12 +6230,20 @@ esac
                 }
             } else {
                 if builtin == "fix-issue" && isolated && gates == 2 {
-                    // The worktree changes between presentation and publication.
-                    fs::write(worktree.join("another.txt"), "extra").unwrap();
+                    let later = worktree.join("another.txt");
+                    fs::write(&later, "extra").unwrap();
+                    assert!(!control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+                    assert!(!calls.exists());
+                    fs::remove_file(later).unwrap();
                 }
                 GateDecision::Approve { note: None }
             };
             assert!(control.resolve_gate(gate_id, answer));
+            if builtin == "fix-issue" && isolated && gates == 2 {
+                // The review check is not a lock. Publication records
+                // the later checkout separately from what was approved.
+                fs::write(worktree.join("another.txt"), "extra").unwrap();
+            }
         }
         events.push(event.clone());
         if matches!(event, RunnerEvent::RunFinished { .. }) {

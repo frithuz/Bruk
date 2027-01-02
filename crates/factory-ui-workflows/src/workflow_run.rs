@@ -1788,7 +1788,7 @@ pub(super) fn review_gate_answers(
 /// again. Either way the run can be stopped.
 /// What one of a gate's choices keeps, for a gate that offers a parallel block's lanes (BRUK-178):
 /// the choice's label over the files its lane changed, each with how many lines it gained and lost.
-fn gate_choice_files(choice: &GateChoice) -> impl IntoElement + use<> {
+pub(super) fn gate_choice_files(choice: &GateChoice) -> impl IntoElement + use<> {
     let mut files = view()
         .test_id(&format!("wf-gate-choice-files-{}", choice.id))
         .gap(px(4.0))

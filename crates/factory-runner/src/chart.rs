@@ -27,6 +27,8 @@ mod retry;
 mod standalone;
 pub use factory_runner_api::{Launch, resume_info};
 pub use launch::spawn;
+#[cfg(test)]
+pub(crate) use standalone::save_answer;
 pub(super) use standalone::standalone;
 pub use standalone::standalone_journal;
 mod dispatch;
@@ -98,6 +100,20 @@ impl<'a> Driver<'a> {
                 }
             };
             match &mut event {
+                RunnerEvent::Recorded { fact } => {
+                    if let factory_workflows::run_facts::RunFact::ChangesV1 { update } =
+                        fact.as_ref()
+                        && let Some(id) = &update.gate
+                    {
+                        self.host.review_seals.entry(id.clone()).or_insert_with(|| {
+                            factory_workflows::changes::ReviewSeal {
+                                lane: update.lane.clone(),
+                                key: update.key.clone(),
+                                coverage: update.coverage,
+                            }
+                        });
+                    }
+                }
                 RunnerEvent::ChartStarted { diagram } => diagram.redact(&redact),
                 RunnerEvent::StepStarted { title, .. }
                 | RunnerEvent::StepSkipped { title, .. }
@@ -301,6 +317,7 @@ impl<'a> Driver<'a> {
             if let Some(gate) = gate {
                 self.env.control.forget_gate_decision(&gate);
                 self.host.gate_answers.remove(&gate);
+                self.host.review_seals.remove(&gate);
             }
             let _ = self.env.tx.send(history::stopped(index, id.path));
         }
@@ -735,6 +752,9 @@ impl<'a> Driver<'a> {
             env.request.access.note_dispatch(dispatch);
         }
         let operation = StepDispatch {
+            review: work
+                .gate_id()
+                .and_then(|gate| self.host.review_seals.get(&gate).cloned()),
             id,
             module,
             files,

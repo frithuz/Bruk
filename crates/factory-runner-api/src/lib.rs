@@ -21,6 +21,15 @@ pub use view::{apply_runner_event_to_view_data, run_view_from_history};
 
 /// Operations that require the local workflow engine.
 pub trait Runner: Send + Sync {
+    /// Recheck a suspended occurrence against its original checkout.
+    fn verify_checkout(
+        &self,
+        _host: &factory_workflow_runtime::checkpoint::HostState,
+        _seal: &factory_workflows::changes::ReviewSeal,
+    ) -> Result<(), ReviewFailure> {
+        Err(ReviewFailure::Unavailable)
+    }
+
     fn spawn(
         &self,
         request: WorkflowRunRequest,
@@ -61,6 +70,17 @@ pub trait Runner: Send + Sync {
     ) -> Result<std::fs::File, String>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewFailure {
+    Closed,
+    Duplicate,
+    Invalid,
+    Stale,
+    Unavailable,
+    Files,
+    Storage,
+}
+
 /// A run and its pending gates share one handle to the same worker.
 pub type RunHandle = Arc<dyn RunControl>;
 
@@ -75,6 +95,20 @@ pub trait RunControl: Send + Sync {
     fn is_paused(&self) -> bool;
     /// Returns false for a stale gate or a decision the gate doesn't offer.
     fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool;
+    /// Claims only this exact occurrence and checkout.
+    fn submit_review(
+        &self,
+        gate_id: &str,
+        seal: Option<&factory_workflows::changes::ReviewSeal>,
+        decision: GateDecision,
+    ) -> Result<(), ReviewFailure> {
+        if seal.is_some() {
+            return Err(ReviewFailure::Unavailable);
+        }
+        self.resolve_gate(gate_id, decision)
+            .then_some(())
+            .ok_or(ReviewFailure::Closed)
+    }
     /// Claims the round for submission. Only [`RunnerEvent::AnswersSaved`]
     /// confirms persistence. A segment can end before the claim is saved.
     fn answer_questions(&self, id: &str, answers: Vec<String>) -> bool;

@@ -1970,12 +1970,28 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
             lanes
         });
 
+    let is_demo = store::demo_mode();
+    let gate = req.id.clone();
+    let current = computed(move || store::review::target(&gate));
+    let controls = if is_demo {
+        answers.into_element()
+    } else {
+        dynamic(move || {
+            current.get().map(|t| {
+                factory_ui_common::review::controls(
+                    t,
+                    blocked,
+                    factory_ui_common::review::Surface::Inbox,
+                )
+            })
+        })
+        .into_element()
+    };
     let actions = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
         .gap(px(10.0))
-        .child(answers)
+        .flex_row()
+        .items_start()
+        .child(view().min_w(px(0.)).flex_1().child(controls))
         .child(
             button()
                 .test_id("inbox-stop-review-run")
@@ -2005,7 +2021,7 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
         .child(files)
         .child(lane_choices)
         .child(actions)
-        .child(note_to_agent_section(note_label, &req.note_placeholder))
+        .child(is_demo.then(|| note_to_agent_section(note_label, &req.note_placeholder)))
 }
 
 /// A file a review shows: its path, and how many lines it gained and lost. A path too long for

@@ -88,6 +88,10 @@ fn run_approval_gate(
             store.as_ref().is_some_and(|store| store.verify_review(&id))
         }) as crate::ReviewCheck)
     });
+    let original = input
+        .machine
+        .and_then(|(_, dispatch)| dispatch.review.clone());
+    let checkout = crate::changes::Review::open(env, &gate_id, original);
     let answered = env
         .control
         .open_review(
@@ -98,6 +102,7 @@ fn run_approval_gate(
                 .map(|choice| choice.id.clone())
                 .collect(),
             review,
+            Some(checkout),
         )
         .inspect_err(|error| {
             let _ = env.tx.send(RunnerEvent::StepStatusChanged {
@@ -120,7 +125,6 @@ fn run_approval_gate(
             .field("gate_id", &gate_id);
             audit.record(super::revision::capture(env, fact))?;
         }
-        crate::changes::observe(env, crate::changes::Point::Review(&gate_id));
         let _ = env.tx.send(RunnerEvent::ApprovalRequested {
             gate_id: gate_id.clone(),
             step_index,

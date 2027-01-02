@@ -371,6 +371,8 @@ states:
     app.wait_for("text:/\\+Private plan 2/").unwrap();
     fs::remove_file(&file).unwrap();
     app.press_key("mod+enter").unwrap();
+    app.wait_for("id:review-feedback >> text:/required file could not be verified/")
+        .unwrap();
     app.wait_for("File missing").unwrap();
     assert!(app.screen().matches("id:inbox-approve-review").unwrap());
     assert!(

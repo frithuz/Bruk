@@ -71,8 +71,11 @@ impl Store for JournalStore {
         let Ok(Some(journal)) = db.workflow_journal(self.project_id, &work.run_id) else {
             return false;
         };
-        journal.phase() == factory_workflow_runtime::journal::Phase::Running
-            && journal.issued().iter().any(|request| &request.work == work)
+        matches!(
+            journal.phase(),
+            factory_workflow_runtime::journal::Phase::Running
+                | factory_workflow_runtime::journal::Phase::Interrupted
+        ) && journal.issued().iter().any(|request| &request.work == work)
             && journal
                 .checkpoint()
                 .state()

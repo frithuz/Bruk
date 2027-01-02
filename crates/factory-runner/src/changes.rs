@@ -6,14 +6,15 @@ pub(crate) use text::TextChanges;
 
 use crate::{RunnerEvent, StepEnv};
 use checkout::Checkout;
+use factory_runner_api::ReviewFailure;
 use factory_workflows::{
-    changes::{Coverage, Delta, Update},
+    changes::{Coverage, Delta, ReviewSeal, Update},
     run_facts::RunFact,
 };
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -43,6 +44,7 @@ pub(crate) enum Point<'a> {
     Begin(&'a str, bool),
     Progress,
     Review(&'a str),
+    Reopened,
     End(&'a str),
     Merged(&'a [factory_workflows::NodePath]),
     Terminal,
@@ -50,10 +52,14 @@ pub(crate) enum Point<'a> {
 
 /// Returns whether an earlier nonempty preview should now be cleared.
 pub(crate) fn observe(env: &StepEnv<'_>, point: Point<'_>) -> bool {
+    capture(env, point).0
+}
+
+fn capture(env: &StepEnv<'_>, point: Point<'_>) -> (bool, Option<ReviewSeal>) {
     let mut all = env.tx.changes.0.lock().unwrap_or_else(|e| e.into_inner());
     let scope = all.entry(env.working_dir.clone()).or_default();
     if matches!(point, Point::Progress) && scope.active.is_empty() {
-        return false;
+        return (false, None);
     }
     let base = env
         .lane
@@ -66,23 +72,18 @@ pub(crate) fn observe(env: &StepEnv<'_>, point: Point<'_>) -> bool {
         base,
         &env.diff_base.scratch_index,
     ));
-    let retain = matches!(point, Point::Review(_) | Point::Terminal | Point::Merged(_))
-        || (env.lane.is_some() && matches!(point, Point::End(_)));
+    let retain = matches!(
+        point,
+        Point::Review(_) | Point::Reopened | Point::Terminal | Point::Merged(_)
+    ) || (env.lane.is_some() && matches!(point, Point::End(_)));
     let (files, mut patches) = now.changes(&env.redactor, retain);
     patches.retain(|id, _| scope.versions.insert(id.clone()));
     let clear = now.coverage == Coverage::Complete && files.is_empty() && scope.nonempty;
     if now.coverage == Coverage::Complete {
         scope.nonempty = !files.is_empty();
     }
-    let mut digest = Sha256::new();
-    if let Some(start) = base {
-        digest.update(start);
-    }
-    for file in &files {
-        digest.update(&file.version);
-    }
     let mut update = Update {
-        key: hex::encode(digest.finalize()),
+        key: key(&env.working_dir, base, files.iter().map(|f| &f.version)),
         lane: env.lane.as_ref().map(|lane| lane.block.child(&lane.lane)),
         coverage: now.coverage,
         files,
@@ -152,12 +153,119 @@ pub(crate) fn observe(env: &StepEnv<'_>, point: Point<'_>) -> bool {
         }
         _ => {}
     }
+    let seal = update.gate.as_ref().map(|_| ReviewSeal {
+        key: update.key.clone(),
+        lane: update.lane.clone(),
+        coverage: update.coverage,
+    });
     let _ = env.tx.send(RunnerEvent::Recorded {
         fact: Box::new(RunFact::ChangesV1 {
             update: Box::new(update),
         }),
     });
-    clear
+    (clear, seal)
+}
+
+fn outside_git(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir
+            .ancestors()
+            .all(|parent| matches!(parent.join(".git").try_exists(), Ok(false)))
+}
+
+fn key(
+    dir: &Path,
+    base: Option<&str>,
+    versions: impl IntoIterator<Item = impl AsRef<[u8]>>,
+) -> String {
+    let mut digest = Sha256::new();
+    if let Some(start) = base {
+        digest.update(start);
+    } else if outside_git(dir) {
+        // An ordinary folder has no Git delta to approve. The separately
+        // bound local review files are still mandatory.
+        digest.update(b"no git checkout");
+    }
+    for version in versions {
+        digest.update(version);
+    }
+    hex::encode(digest.finalize())
+}
+
+pub(crate) struct Review {
+    pub seal: ReviewSeal,
+    dir: PathBuf,
+    base: Option<String>,
+}
+
+impl Review {
+    pub fn open(env: &StepEnv<'_>, gate: &str, original: Option<ReviewSeal>) -> Self {
+        let seal = match original {
+            None => capture(env, Point::Review(gate)).1.expect("gate capture"),
+            Some(saved) => {
+                // Keep newer work available without changing the request.
+                observe(env, Point::Reopened);
+                saved
+            }
+        };
+        Self {
+            seal,
+            dir: env.working_dir.clone(),
+            base: env
+                .lane
+                .as_ref()
+                .map(|lane| &lane.start)
+                .or(env.diff_base.snapshot.as_ref())
+                .or(env.diff_base.commit.as_ref())
+                .cloned(),
+        }
+    }
+    pub fn verify(&self) -> Result<(), ReviewFailure> {
+        verify(&self.dir, self.base.as_deref(), &self.seal)
+    }
+}
+
+pub(crate) fn verify_saved(
+    host: &factory_workflow_runtime::checkpoint::HostState,
+    seal: &ReviewSeal,
+) -> Result<(), ReviewFailure> {
+    if let Some(path) = &seal.lane {
+        let copy = host
+            .lane_copies
+            .iter()
+            .find(|c| &c.block.child(&c.lane) == path)
+            .ok_or(ReviewFailure::Unavailable)?;
+        return verify(&copy.dir, Some(&copy.start), seal);
+    }
+    verify(
+        &host.working_dir,
+        host.diff_base_snapshot
+            .as_deref()
+            .or(host.diff_base_commit.as_deref()),
+        seal,
+    )
+}
+
+fn verify(dir: &Path, base: Option<&str>, seal: &ReviewSeal) -> Result<(), ReviewFailure> {
+    if seal.coverage != Coverage::Complete {
+        if base.is_none()
+            && outside_git(dir)
+            && seal.coverage == Coverage::Unavailable
+            && key(dir, None, std::iter::empty::<String>()) == seal.key
+        {
+            return Ok(());
+        }
+        return Err(ReviewFailure::Unavailable);
+    }
+    let scratch = tempfile::tempdir().map_err(|_| ReviewFailure::Storage)?;
+    let now = Checkout::capture(dir, base, &scratch.path().join("index"));
+    if now.coverage != Coverage::Complete {
+        return Err(ReviewFailure::Unavailable);
+    }
+    if key(dir, base, now.versions()) != seal.key {
+        return Err(ReviewFailure::Stale);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

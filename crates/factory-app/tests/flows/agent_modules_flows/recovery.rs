@@ -300,11 +300,27 @@ fn workflow_questions_survive_restart_and_answers_do_not_approve_review() {
     )
     .unwrap();
     app.press("id:inbox-request-changes").unwrap();
+    app.wait_for("What should change?").unwrap();
+    app.press("id:review-cancel").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:inbox-note-input").unwrap(),
+        Some("Include dates")
+    );
+    app.press("id:inbox-request-changes").unwrap();
+    app.press("id:review-send").unwrap();
     app.wait_for_within("Revised draft", WAIT).unwrap();
+    app.paste(
+        "id:inbox-note-input",
+        &nsh_core::PasteEvent::new(format!("Ready {REPLY_SECRET}")),
+    )
+    .unwrap();
     app.press("id:inbox-approve-review").unwrap();
     let id = wait_for_run_saved(&mut app, 1, factory_core::RunExecutionState::Succeeded);
     let db = ProjectDatabase::open(&path).unwrap();
     let run = db.get_workflow_run_by_id(&id).unwrap().unwrap();
+    let stored = serde_json::to_string(&run.view).unwrap();
+    assert!(!stored.contains(REPLY_SECRET));
+    assert!(stored.contains("Ready [secret:REPLY_TOKEN]"));
     assert_eq!(run.view.usage.tokens, 4 * 120);
     assert_eq!(run.view.usage.spent_micros, 4 * 500);
     assert_eq!(run.view.steps[0].progress.tokens_used, 3 * 120);

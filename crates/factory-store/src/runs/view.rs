@@ -4,9 +4,7 @@
 use std::collections::BTreeMap;
 
 use factory_module_api::commands::SelectedStep;
-use factory_runner_api::{
-    GateDecision, RunnerEvent, apply_runner_event_to_view_data, approval_gate_id,
-};
+use factory_runner_api::{GateDecision, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, WorkflowRunSummary};
 use factory_types::{AgentProviderId, ProjectId};
 use factory_workflows::{
@@ -16,7 +14,6 @@ use factory_workflows::{
 use nsh_core::prelude::*;
 
 use crate::demo::runs as demo;
-use crate::inbox::inbox;
 use crate::runs::audit;
 use crate::runs::hold::{held_runs, open_held_run, stop_held_run};
 use crate::runs::registry::{ActiveRun, runner_registry};
@@ -776,6 +773,20 @@ pub fn workflow_run_waiting_review_steps() -> Vec<usize> {
 
 /// Approves the selected step's review gate, or the only waiting gate when another step is selected.
 pub fn approve_selected_workflow_run_review_gate() {
+    let Ok(shown) = crate::review::displayed_gate() else {
+        set_status_message("This step is no longer awaiting approval. Select a pending review.");
+        return;
+    };
+    if let Some(id) = shown {
+        if let Some(t) = crate::review::target(&id)
+            .filter(|t| crate::audit::active_run_id().as_ref() == Some(&t.run))
+        {
+            crate::review::by_row(&t.run, t.row, Some(&id), None);
+        } else {
+            crate::review::reject(&id, factory_runner_api::ReviewFailure::Closed);
+        }
+        return;
+    }
     let selected = workflow_run_selected_step();
     let waiting = workflow_run_waiting_review_steps();
     match waiting.as_slice() {
@@ -807,111 +818,17 @@ pub fn decide_workflow_run_review_gate(
         }
         return;
     }
-    batch(|| {
-        run_views().update(|views| {
-            let key = views.active_workflow_run_key.clone();
-            let run_id = views.workflow_run_slots.get(&key).cloned().or_else(|| {
-                held_runs().with_untracked(|held| {
-                    views.shown_held_run(held).map(|run| run.saved.id.clone())
-                })
-            });
-            let (project, workflow) = key;
-            let run = views.ensure_workflow_run_mut(&project, &workflow);
-            let Some(step) = run.steps.get(step_index) else {
-                return;
-            };
-            if run.execution_state.is_terminal() || step.status != RunStepStatus::NeedsApproval || presented.is_some_and(|id| step.gate_id.as_deref()!=Some(id)) {
-                return;
-            }
-            let run_no = run.run_number;
-            let label = match choice {
-                Some(choice) => {
-                    let Some(offered) = step.gate_choices.iter().find(|c| c.id == choice) else {
-                        return;
-                    };
-                    Some(offered.label.clone())
-                }
-                None if step.gate_choices.is_empty() => None,
-                None => {
-                    set_status_message(format!(
-                        "Run #{run_no}'s review gate offers its own choices: pick one of them"
-                    ));
-                    return;
-                }
-            };
-            let kept = run.execution_state.is_held();
-            if let Some(id) = run_id.as_deref() {
-                if !answer_review_gate(id, step_index, step.gate_id.as_deref(), choice) {
-                    return;
-                }
-            } else {
-                return;
-            }
-            log::info!(
-                target: "bruk::workflow",
-                "workflow.run.approve_gate run_id={} run_number={run_no} step_index={step_index} custom={}",
-                run_id.as_deref().unwrap_or("demo"), choice.is_some()
-            );
-            set_status_message(review_gate_answered(run_no, label.as_deref(), kept));
-        })
+    let run = run_views().with_untracked(|views| {
+        views
+            .workflow_run_slots
+            .get(&views.active_workflow_run_key)
+            .cloned()
+            .or_else(|| {
+                held_runs().with_untracked(|h| views.shown_held_run(h).map(|r| r.saved.id.clone()))
+            })
     });
-}
-
-/// Answers the approval gate step `step_index` of run `run_id` waits at with its own choice
-/// `choice`, or Approve: through its runner, or kept for a held run to take as it goes on
-/// (BRUK-175). The gate's Inbox item is answered with it. False when the runner turned it down.
-fn answer_review_gate(
-    run_id: &str,
-    step_index: usize,
-    presented: Option<&str>,
-    choice: Option<&str>,
-) -> bool {
-    let gate_id = runner_registry()
-        .lock()
-        .ok()
-        .and_then(|reg| reg.review_gate_for(run_id, step_index))
-        .or_else(|| {
-            held_runs()
-                .with_untracked(|held| held.runs.get(run_id).map(|run| run.gate_id(step_index)))
-        })
-        .unwrap_or_else(|| approval_gate_id(run_id, step_index));
-    let decision = match choice {
-        Some(id) => GateDecision::Choice {
-            id: id.to_owned(),
-            note: None,
-        },
-        None => GateDecision::Approve { note: None },
-    };
-    if presented.is_some_and(|id| id != gate_id) || !resolve_runner_gate_by_id(&gate_id, decision) {
-        crate::artifacts::refresh();
-        set_status_message(crate::artifacts::REJECTED);
-        return false;
-    }
-    inbox().update(|inbox| {
-        let answered = match choice {
-            Some(choice) => inbox.inbox.choose_review(&gate_id, choice, None),
-            None => inbox.inbox.approve_review(&gate_id, None),
-        };
-        if let Some(answered) = answered {
-            crate::identity::close_notification(answered.id);
-            inbox.sync_inbox_selection_and_drafts();
-        }
-    });
-    true
-}
-
-/// What the status line says once run `run_no`'s review gate was answered with its choice
-/// `label`, or approved; `kept` for a held run, which goes on with it when resumed.
-fn review_gate_answered(run_no: u32, label: Option<&str>, kept: bool) -> String {
-    match label {
-        Some(label) if kept => format!(
-            "Chose \"{label}\" at the review gate for run #{run_no}: it goes on with it when you resume it"
-        ),
-        None if kept => format!(
-            "Approved review gate for run #{run_no}: it goes on from there when you resume it"
-        ),
-        Some(label) => format!("Chose \"{label}\" at the review gate for run #{run_no}"),
-        None => format!("Approved review gate for run #{run_no}"),
+    if let Some(run) = run {
+        crate::review::by_row(&run, step_index, presented, choice);
     }
 }
 
@@ -924,7 +841,7 @@ pub(crate) fn approve_run_review_gate(
     run_no: u32,
     step_index: usize,
     offers_choices: bool,
-    kept: bool,
+    _kept: bool,
 ) {
     if crate::demo_mode() {
         return demo::review(run_id, Some(step_index), None, true, None);
@@ -935,16 +852,7 @@ pub(crate) fn approve_run_review_gate(
         ));
         return;
     }
-    batch(|| {
-        if !answer_review_gate(run_id, step_index, None, None) {
-            return;
-        }
-        log::info!(
-            target: "bruk::workflow",
-            "workflow.run.approve_gate run_id={run_id} run_number={run_no} step_index={step_index} custom=false"
-        );
-        set_status_message(review_gate_answered(run_no, None, kept));
-    });
+    crate::review::by_row(run_id, step_index, None, None);
 }
 
 pub fn edit_active_workflow() {

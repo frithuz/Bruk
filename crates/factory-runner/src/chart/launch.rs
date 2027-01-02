@@ -175,10 +175,12 @@ fn execute(
                 // checkpoint transaction. A stale run view cannot supply
                 // or replace a decision for the same occurrence.
                 for (gate, answer) in &resume.gate_answers {
-                    if session.execution.history().iter().any(|visit| {
-                        visit.work.review_id().is_some()
-                            && visit.work.gate_id().as_ref() == Some(gate)
-                    }) && host.gate_answers.get(gate) != Some(answer)
+                    if (host.review_seals.contains_key(gate)
+                        || session.execution.history().iter().any(|visit| {
+                            visit.work.review_id().is_some()
+                                && visit.work.gate_id().as_ref() == Some(gate)
+                        }))
+                        && host.gate_answers.get(gate) != Some(answer)
                     {
                         return Err("The saved file review has changed".into());
                     }

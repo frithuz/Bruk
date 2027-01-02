@@ -36,6 +36,17 @@ pub fn standalone_journal(request: &WorkflowRunRequest) -> Option<Journal> {
         .cloned()
 }
 
+#[cfg(test)]
+pub(crate) fn save_answer(request: &WorkflowRunRequest, key: &str, answer: &GateAnswer) {
+    let next = standalone_journal(request)
+        .unwrap()
+        .answering(key, answer)
+        .unwrap();
+    Local((request.runtime_root(), request.run_id.clone()))
+        .commit(&next, &[])
+        .unwrap();
+}
+
 pub(crate) fn standalone(
     request: WorkflowRunRequest,
     control: RunControlHandle,

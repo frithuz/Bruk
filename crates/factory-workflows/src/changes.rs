@@ -65,6 +65,25 @@ pub struct Line {
     pub text: String,
 }
 
+/// Identity of the checkout when the worker first opened this occurrence.
+/// File versions include both paths, modes and content identities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSeal {
+    pub key: String,
+    pub coverage: Coverage,
+    pub lane: Option<NodePath>,
+}
+
+impl Snapshot {
+    pub fn seal(&self) -> ReviewSeal {
+        ReviewSeal {
+            key: self.key.clone(),
+            coverage: self.coverage,
+            lane: self.lane.clone(),
+        }
+    }
+}
+
 pub type Patch = Arc<Vec<Line>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

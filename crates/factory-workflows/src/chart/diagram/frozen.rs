@@ -89,6 +89,13 @@ impl Diagram {
     pub fn redact(&mut self, redact: &impl Fn(&str) -> String) {
         for card in &mut self.cards {
             card.title = redact(&card.title);
+            for id in card
+                .invocations
+                .iter_mut()
+                .filter_map(|c| c.revise.as_mut())
+            {
+                *id = redact(id);
+            }
             for s in [
                 &mut card.part,
                 &mut card.story.doing,

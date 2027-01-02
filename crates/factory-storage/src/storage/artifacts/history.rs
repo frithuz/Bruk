@@ -52,6 +52,30 @@ pub struct ArtifactReview {
 }
 
 impl ProjectDatabase {
+    /// Check the same pins at the start of a suspended submission and
+    /// again when its journal revision is committed.
+    pub fn check_held_review_files(
+        &self,
+        project: ProjectId,
+        journal: &Journal,
+        gate: &str,
+    ) -> Result<(), StorageError> {
+        let visit = journal
+            .checkpoint()
+            .state()
+            .snapshot
+            .history()
+            .iter()
+            .find(|v| v.ended_ms.is_none() && v.work.gate_id().as_deref() == Some(gate))
+            .filter(|_| journal.phase().is_held())
+            .ok_or_else(|| StorageError::Journal("This review is closed".into()))?;
+        if visit.work.review_id().is_some() {
+            self.verify_review_files(project, visit)
+                .map_err(|_| StorageError::ReviewFiles)?;
+        }
+        Ok(())
+    }
+
     /// Dispatch already resolved the producer through the machine's visible
     /// scope. Re-open only those pins, using the sealed checkpoint rather
     /// than a version supplied by the UI or the latest output for a name.
@@ -191,11 +215,8 @@ impl ProjectDatabase {
                 {
                     // This transaction is also the acceptance boundary for
                     // an answer made while the worker was suspended.
-                    self.verify_review_files(project, visit).map_err(|_| {
-                        StorageError::Journal(
-                            "A file required for review could not be verified".into(),
-                        )
-                    })?;
+                    self.verify_review_files(project, visit)
+                        .map_err(|_| StorageError::ReviewFiles)?;
                 }
                 let value = match &visit.result {
                     VisitResult::Completed(value) => Some(value),

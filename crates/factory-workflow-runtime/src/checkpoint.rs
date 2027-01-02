@@ -98,6 +98,9 @@ pub struct HostState {
     pub workflow_logs: Option<Box<WorkflowLogs>>,
     pub usage: RunUsage,
     pub pending_settings: Vec<StepSettingsChange>,
+    /// A pending review keeps its original identity through every reissue.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_seals: BTreeMap<String, factory_workflows::changes::ReviewSeal>,
     pub gate_answers: BTreeMap<String, GateAnswer>,
     pub held_reason: Option<RunExecutionState>,
     /// Accepted while suspended. Their attempts may not be issued again.
@@ -183,7 +186,7 @@ impl HostState {
                 return Err("Invalid deferred workflow result".into());
             }
         }
-        for gate in self.gate_answers.keys() {
+        for gate in self.gate_answers.keys().chain(self.review_seals.keys()) {
             if !visits
                 .history()
                 .iter()

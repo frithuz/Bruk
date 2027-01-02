@@ -22,7 +22,7 @@ mod retention;
 pub use retention::{CleanupPreview, preview_cleanup};
 pub(crate) use retention::{database, sweep_on_startup};
 const UNAVAILABLE: &str = "Cannot read local files. Check storage and refresh.";
-pub(crate) const REJECTED: &str = "Review not accepted. The gate changed or a required file could not be verified. Refresh the review.";
+pub(crate) const REJECTED: &str = "A required file could not be verified. Restore the original file or start a new run for a fresh review.";
 
 #[derive(Clone, Default)]
 struct Refresh(u64);

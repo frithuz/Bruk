@@ -58,12 +58,13 @@ pub use lanes::{conflicts_left, keep_lane_version, remove_lane_copies};
 use steps::{RunUsageTotals, Step, StepEnv, StepInput, StepOutput, StepResult};
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
-use factory_runner_api::held_as;
 pub use factory_runner_api::{
     AgentHold, GateDecision, LANE_COPY_PREFIX, PlannedStepSummary, RUN_WORKTREE_DIR, RunAccess,
     RunHoldReport, RunIssueSource, RunRetryReport, RunnerEvent, WorkflowRunRequest,
     apply_runner_event_to_view_data, approval_gate_id, run_view_from_history,
 };
+use factory_runner_api::{ReviewFailure, held_as};
+use factory_workflows::changes::ReviewSeal;
 pub use local::LocalRunner;
 
 /// The file in a run's runtime directory that holds the scratch git index its diffs are taken
@@ -113,7 +114,9 @@ pub enum RunnerError {
     /// waits again, as the same step, once the run goes on.
     #[error("the run was held while this gate waited")]
     HeldAtGate,
-    #[error("The files for the saved review could not be verified")]
+    #[error(
+        "The saved review could not be verified. Restore the reviewed files or start a new run for a fresh review."
+    )]
     UnverifiedReview,
     #[error("The original agent conversation could not be reopened. {0} Start a new workflow run.")]
     ConversationLost(String),
@@ -210,37 +213,46 @@ struct TestHooks {
 pub use factory_modules::SubagentSettings;
 
 /// A gate waiting for a decision: an approval gate, or an agent step asking what to do.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct GateSlot {
     decision: Option<GateDecision>,
-    /// The ids of the choices the gate offers in place of Approve and Request Changes
-    /// (BRUK-171); empty for a gate that offers those two.
     choices: Vec<String>,
     review: Option<ReviewCheck>,
+    checkout: Option<Arc<changes::Review>>,
+    occurrence: Arc<()>,
 }
 
 type ReviewCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl GateSlot {
-    /// Whether the gate takes `decision`: a gate with choices takes one of them, any other gate
-    /// Approve and Request Changes, and every gate Stop (and `StartWithout`, which stops the run
-    /// anywhere but at a step waiting for MCP servers).
-    fn offers(&self, decision: &GateDecision) -> bool {
-        if matches!(
-            decision,
-            GateDecision::Approve { .. } | GateDecision::Choice { .. }
-        ) && let Some(verify) = &self.review
-            && !verify()
-        {
-            return false;
+    fn validate(&self, decision: &GateDecision) -> Result<(), ReviewFailure> {
+        if self.decision.is_some() {
+            return Err(ReviewFailure::Duplicate);
         }
-        match decision {
+        let offered = match decision {
             GateDecision::Approve { .. } | GateDecision::RequestChanges { .. } => {
                 self.choices.is_empty()
             }
             GateDecision::Choice { id, .. } => self.choices.contains(id),
             GateDecision::Stop | GateDecision::StartWithout { .. } => true,
+        };
+        if !offered {
+            return Err(ReviewFailure::Invalid);
         }
+        // Request Changes only comments on the original snapshot. It
+        // must remain available if a required file cannot be opened.
+        if matches!(
+            decision,
+            GateDecision::Approve { .. } | GateDecision::Choice { .. }
+        ) {
+            if self.review.as_ref().is_some_and(|verify| !verify()) {
+                return Err(ReviewFailure::Files);
+            }
+            if let Some(review) = &self.checkout {
+                review.verify()?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -499,16 +511,51 @@ impl RunControlHandle {
     /// it waits at now. It is ignored, too, when the gate doesn't offer it (BRUK-171): a choice
     /// the gate doesn't have, or Approve or Request Changes at a gate with choices of its own.
     pub fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool {
-        let mut gates = self.shared.gates.lock().expect("gate mutex poisoned");
-        let Some(gate) = gates.open.get_mut(gate_id) else {
-            return false;
-        };
-        if gate.decision.is_some() || !gate.offers(&decision) {
-            return false;
+        self.claim_gate(gate_id, None, decision).is_ok()
+    }
+
+    fn submit_review(
+        &self,
+        gate_id: &str,
+        seal: Option<&ReviewSeal>,
+        decision: GateDecision,
+    ) -> Result<(), ReviewFailure> {
+        if decision.answer().is_none() {
+            return Err(ReviewFailure::Invalid);
+        }
+        self.claim_gate(gate_id, Some(seal), decision)
+    }
+
+    fn claim_gate(
+        &self,
+        gate_id: &str,
+        expected: Option<Option<&ReviewSeal>>,
+        decision: GateDecision,
+    ) -> Result<(), ReviewFailure> {
+        // No registry or gate locks during storage or checkout I/O.
+        let gates = || self.shared.gates.lock().expect("gate mutex poisoned");
+        let slot = gates()
+            .open
+            .get(gate_id)
+            .cloned()
+            .ok_or(ReviewFailure::Closed)?;
+        if let Some(seal) = expected
+            && slot.checkout.as_ref().map(|c| &c.seal) != seal
+        {
+            return Err(ReviewFailure::Stale);
+        }
+        slot.validate(&decision)?;
+        let mut guard = gates();
+        let gate = guard.open.get_mut(gate_id).ok_or(ReviewFailure::Closed)?;
+        if !Arc::ptr_eq(&slot.occurrence, &gate.occurrence) || self.is_stopped() {
+            return Err(ReviewFailure::Closed);
+        }
+        if gate.decision.is_some() {
+            return Err(ReviewFailure::Duplicate);
         }
         gate.decision = Some(decision);
         self.shared.gate_cv.notify_all();
-        true
+        Ok(())
     }
 
     /// Keeps `decision` for the gate `gate_id`, given while the run was held there (BRUK-175), for
@@ -658,7 +705,7 @@ impl RunControlHandle {
     /// Approve and Request Changes (BRUK-171); none offers those two. A decision given while the
     /// run was held at the gate ([`Self::keep_gate_decision`]) decides it at once.
     fn open_gate_offering(&self, gate_id: &str, choices: Vec<String>) {
-        self.open_review(gate_id, choices, None)
+        self.open_review(gate_id, choices, None, None)
             .expect("a gate without files has no saved review to verify");
     }
 
@@ -667,17 +714,25 @@ impl RunControlHandle {
         gate_id: &str,
         choices: Vec<String>,
         review: Option<ReviewCheck>,
+        checkout: Option<changes::Review>,
     ) -> Result<bool, RunnerError> {
-        let mut gates = self.shared.gates.lock().expect("gate mutex poisoned");
         let mut gate = GateSlot {
-            decision: None,
             choices,
             review,
+            checkout: checkout.map(Arc::new),
+            ..GateSlot::default()
         };
-        if let Some(kept) = gates.kept.remove(gate_id) {
-            if gate.offers(&kept) {
+        let kept = self
+            .shared
+            .gates
+            .lock()
+            .expect("gate mutex poisoned")
+            .kept
+            .remove(gate_id);
+        if let Some(kept) = kept {
+            if gate.validate(&kept).is_ok() {
                 gate.decision = Some(kept);
-            } else if gate.review.is_some() {
+            } else if gate.review.is_some() || gate.checkout.is_some() {
                 // The journal already accepted this occurrence's answer.
                 // A failed recheck cannot open it for a second decision.
                 return Err(RunnerError::UnverifiedReview);
@@ -687,6 +742,7 @@ impl RunControlHandle {
         if !decided && let Some((_, step)) = &self.step {
             step.waiting.store(true, Ordering::SeqCst);
         }
+        let mut gates = self.shared.gates.lock().expect("gate mutex poisoned");
         gates.open.insert(gate_id.to_owned(), gate);
         *self.opened.lock().expect("gate mutex poisoned") = Some(gate_id.to_owned());
         Ok(decided)
@@ -1938,12 +1994,56 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_request_changes_survives_a_failed_required_file_check() {
+        let c = RunControlHandle::new();
+        c.open_review("a", vec![], Some(Arc::new(|| false)), None)
+            .unwrap();
+        assert_eq!(
+            c.submit_review("a", None, GateDecision::Approve { note: None }),
+            Err(ReviewFailure::Files)
+        );
+        assert_eq!(
+            c.submit_review("a", None, GateDecision::RequestChanges { note: None }),
+            Ok(())
+        );
+        assert_eq!(
+            c.submit_review("a", None, GateDecision::RequestChanges { note: None }),
+            Err(ReviewFailure::Duplicate)
+        );
+        assert!(matches!(
+            c.wait_for_gate(),
+            GateDecision::RequestChanges { note: None }
+        ));
+        c.open_review("b", vec!["reject".into()], Some(Arc::new(|| false)), None)
+            .unwrap();
+        assert_eq!(
+            c.submit_review("a", None, GateDecision::RequestChanges { note: None }),
+            Err(ReviewFailure::Closed)
+        );
+        assert_eq!(
+            c.submit_review(
+                "b",
+                None,
+                GateDecision::Choice {
+                    id: "reject".into(),
+                    note: None
+                }
+            ),
+            Err(ReviewFailure::Files)
+        );
+        assert_eq!(
+            c.submit_review("b", None, GateDecision::RequestChanges { note: None }),
+            Err(ReviewFailure::Invalid)
+        );
+    }
+
+    #[test]
     fn a_failed_recheck_never_reopens_an_answered_file_review() {
         let control = RunControlHandle::new();
         let id = "run:gate:review";
         control.keep_gate_decision(id, GateDecision::Approve { note: None });
         assert!(matches!(
-            control.open_review(id, vec![], Some(Arc::new(|| false))),
+            control.open_review(id, vec![], Some(Arc::new(|| false)), None),
             Err(RunnerError::UnverifiedReview)
         ));
         assert!(control.open_gates().is_empty());

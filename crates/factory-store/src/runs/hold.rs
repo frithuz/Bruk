@@ -1150,9 +1150,13 @@ pub(crate) fn is_gate_of(gate_id: &str, run_id: &str) -> bool {
 /// Keeps `decision`, given at the approval gate `gate_id` of a run held while that gate waited
 /// (BRUK-175), for the gate to take as it opens again when the run goes on; Stop, and what only a
 /// live run takes, aren't kept. Returns whether it was.
-pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> bool {
+pub(crate) fn keep_held_gate_answer(
+    gate_id: &str,
+    decision: &GateDecision,
+) -> Result<(), factory_runner_api::ReviewFailure> {
+    use factory_runner_api::ReviewFailure as Failure;
     let Some(answer) = decision.answer() else {
-        return false;
+        return Err(Failure::Invalid);
     };
     let candidate = held_runs().with_untracked(|held| {
         let run = held
@@ -1171,20 +1175,21 @@ pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> b
         Some((run.saved.project_id, run.saved.id.clone(), record))
     });
     let Some((project, run_id, record)) = candidate else {
-        return false;
+        return Err(Failure::Closed);
     };
     let db = core().with_untracked(|core| core.db.clone());
     if let Some(db) = db {
-        let Ok(db) = db.lock() else { return false };
-        if db
-            .save_held_gate_answer(project, &run_id, gate_id, &record)
-            .is_err()
-        {
+        let db = db.lock().map_err(|_| Failure::Storage)?;
+        if let Err(error) = db.save_held_gate_answer(project, &run_id, gate_id, &record) {
             log::error!(target:"bruk::storage","db.save_held_gate_answer_failed run_id={run_id}");
-            return false;
+            return Err(match error {
+                factory_storage::StorageError::ReviewFiles => Failure::Files,
+                factory_storage::StorageError::Journal(_) => Failure::Closed,
+                _ => Failure::Storage,
+            });
         }
     } else if gate_id.contains(":gate:") {
-        return false;
+        return Err(Failure::Storage);
     }
     held_runs().update(|held| {
         if let Some(run) = held.runs.get_mut(&run_id) {
@@ -1196,7 +1201,7 @@ pub(crate) fn keep_held_gate_answer(gate_id: &str, decision: &GateDecision) -> b
         target: "bruk::workflow",
         "workflow.run.held_gate_answer_kept run_id={run_id} gate_id={gate_id}"
     );
-    true
+    Ok(())
 }
 
 /// Files the Inbox items of the runs held when Bruk opened.

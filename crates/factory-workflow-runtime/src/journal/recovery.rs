@@ -21,6 +21,14 @@ pub trait RecoveryEvents {
 /// No dispatch capability. Implementations check current permissions and
 /// resolve the original provider before performing a read-only receipt lookup.
 pub trait RecoveryAccess {
+    fn verify_checkout(
+        &self,
+        _host: &HostState,
+        _seal: &factory_workflows::changes::ReviewSeal,
+    ) -> Result<(), String> {
+        Err("Cannot verify the original review checkout".into())
+    }
+
     fn workflow_events(&self, _journal: &Journal) -> Option<Box<dyn RecoveryEvents>> {
         None
     }
@@ -193,6 +201,7 @@ impl Journal {
                     let key = work.gate_id().ok_or("Invalid gate identity")?;
                     let outcome = match self.checkpoint.host().gate_answers.get(&key) {
                         Some(answer) => {
+                            verify_gate(self.checkpoint.host(), work, access, store)?;
                             let Event::Completed(_, output) =
                                 work.answer_gate(&key, answer, &[])?
                             else {
@@ -316,6 +325,9 @@ impl Journal {
             let event = match &evidence.outcome {
                 Verification::NeverExecuted => continue,
                 Verification::Completed(value) => {
+                    if let Ok(work) = pending(&session, &id) {
+                        verify_gate(&host, work, access, store)?;
+                    }
                     let event =
                         session
                             .execution
@@ -398,6 +410,28 @@ impl Journal {
 
 /// Deliver one recorded completion while the updated interpreter state,
 /// history rows and host bookkeeping are still part of one transaction.
+fn verify_gate(
+    host: &HostState,
+    work: &Work,
+    access: &dyn RecoveryAccess,
+    store: &dyn Store,
+) -> Result<(), String> {
+    let Some(key) = work.gate_id() else {
+        return Ok(());
+    };
+    if let Some(answer) = host.gate_answers.get(&key)
+        && !matches!(answer, factory_workflows::GateAnswer::RequestChanges { .. })
+    {
+        if work.review_id().is_some() && !store.verify_review(&work.id) {
+            return Err("Cannot verify a required review file. Restore the original file or start a new run.".into());
+        }
+        if let Some(seal) = host.review_seals.get(&key) {
+            access.verify_checkout(host, seal)?;
+        }
+    }
+    Ok(())
+}
+
 fn replay(
     session: &mut Session,
     host: &mut HostState,
@@ -423,6 +457,7 @@ fn replay(
         }
         if let Some(gate) = gate {
             host.gate_answers.remove(&gate);
+            host.review_seals.remove(&gate);
         }
         withdrawn.push(id);
     }

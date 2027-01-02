@@ -1270,7 +1270,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// Makes `dir` a repository on `main` with one commit of a README.
-fn init_repo(dir: &Path) {
+pub(super) fn init_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("README.md"), "demo\n").unwrap();
     git(dir, &["init", "-b", "main"]);
@@ -2823,11 +2823,8 @@ states:
 
     app.press("id:wf-step-card-2").unwrap();
     app.press("id:wf-gate-choice-ship").unwrap();
-    app.wait_for_within(
-        "Chose \"Ship it\" at the review gate for run #1: it goes on with it when you resume it",
-        WAIT,
-    )
-    .unwrap();
+    app.wait_for_within("Saved for resume · Run #1 · Second", WAIT)
+        .unwrap();
     assert!(!app.screen().matches("id:wf-gate-choice-ship").unwrap());
     let db = ProjectDatabase::open(&db_path).unwrap();
     let held = db.list_held_workflow_runs().unwrap();
@@ -2863,11 +2860,8 @@ states:
     );
     // The selected step is already answered. The shortcut can approve the remaining gate.
     app.press_key("mod+enter").unwrap();
-    app.wait_for_within(
-        "Approved review gate for run #1: it goes on from there when you resume it",
-        WAIT,
-    )
-    .unwrap();
+    app.wait_for_within("Saved for resume · Run #1 · First", WAIT)
+        .unwrap();
     let held = db.list_held_workflow_runs().unwrap();
     let answers = &held[0].1.resume.as_ref().unwrap().gate_answers;
     assert_eq!(answers.len(), 2);

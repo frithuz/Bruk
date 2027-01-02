@@ -45,6 +45,7 @@ mod project_settings;
 mod projects;
 mod quit;
 mod reset;
+pub mod review;
 mod run_form;
 pub mod run_page;
 mod runs;

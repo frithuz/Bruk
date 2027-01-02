@@ -706,12 +706,12 @@ fn worktree_of(project: &Project) -> PathBuf {
 }
 
 /// A person resolves the conflict at an approval gate in the conflict handler, which reads it in
-/// `conflicts`: once they approve, the run goes on after the block, which gives `ok`. Approved with
-/// the markers still there, the run is held as a merge conflict at the block, and goes on once
-/// they're resolved and it's resumed, without asking at the gate again.
+/// `conflicts`. Changing the snapshot invalidates the first approval. Once the
+/// original is approved, the conflict hold accepts a resolution and resumes
+/// after the block without asking at the gate again.
 #[test]
 fn a_person_resolves_the_conflict_at_a_gate_in_on_merge_conflict() {
-    for resolve in [true, false] {
+    for edit_before_review in [true, false] {
         let project = Project::new(|marks| {
             resolving_lanes(
                 marks,
@@ -739,27 +739,17 @@ fn a_person_resolves_the_conflict_at_a_gate_in_on_merge_conflict() {
                 assert_eq!(node_path.to_string(), "checks/resolve/resolve");
                 let app = fs::read_to_string(worktree.join("app.ts")).unwrap();
                 assert!(app.contains("<<<<<<< one\n"), "{app}");
-                if resolve {
+                if edit_before_review {
                     fs::write(worktree.join("app.ts"), "export const a = 3;\n").unwrap();
+                    assert!(!control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+                    assert!(!project.marked("ship"));
+                    fs::write(worktree.join("app.ts"), app).unwrap();
                 }
                 asked = Some(prompt.clone());
                 assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
             }
         });
         assert_eq!(asked.as_deref(), Some("Resolve app.ts (one, two)"));
-        if resolve {
-            assert_eq!(finished(&events), (RunExecutionState::Succeeded, None));
-            assert_eq!(
-                fs::read_to_string(project.marks.join("ship")).unwrap(),
-                "ok"
-            );
-            assert!(
-                !events
-                    .iter()
-                    .any(|event| matches!(event, RunnerEvent::RunHeld { .. }))
-            );
-            continue;
-        }
         assert_eq!(finished(&events).0, RunExecutionState::MergeConflict);
         assert!(!project.marked("ship"));
         let report = held_report(&events);
@@ -1389,6 +1379,7 @@ fn a_gate_held_beside_a_step_takes_the_answer_given_while_held_at_resume() {
     );
     assert!(!project.marked("ship"));
 
+    crate::chart::save_answer(&project.request, &gate, &GateAnswer::Approve { note: None });
     resume
         .gate_answers
         .insert(gate.clone(), GateAnswer::Approve { note: None });
@@ -1472,6 +1463,11 @@ fn a_failure_during_a_hold_cancels_the_held_lane_and_gate_on_resume() {
         .unwrap();
     assert_eq!(view.steps[gate_index].status, RunStepStatus::NeedsApproval);
     let gate_id = gate.gate_id().unwrap();
+    crate::chart::save_answer(
+        &project.request,
+        &gate_id,
+        &GateAnswer::Approve { note: None },
+    );
     resume
         .gate_answers
         .insert(gate_id.clone(), GateAnswer::Approve { note: None });
@@ -1615,4 +1611,51 @@ fn a_missing_or_linked_run_root_cannot_create_locks_or_resume_another_workspace(
         &project.marks.join("lane-1")
     ));
     assert!(factory_runner_api::is_run_lane(&root, &root.join("lane-1")));
+}
+
+#[test]
+fn a_queued_approval_cannot_authorize_files_changed_during_a_pause() {
+    let project = Project::new(|marks| {
+        vec![
+            invoke(
+                "review",
+                "ship",
+                "Review",
+                "bruk.gate",
+                json!({"prompt":"Ship?"}),
+            ),
+            ship(marks),
+        ]
+    });
+    let mut gate = None;
+    let events = run_with(project.request.clone(), |c, e| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = e {
+            gate = Some(gate_id.clone());
+            c.pause();
+        }
+    });
+    assert_eq!(finished(&events).0, RunExecutionState::Paused);
+    let id = gate.unwrap();
+    let answer = GateAnswer::Approve { note: None };
+    crate::chart::save_answer(&project.request, &id, &answer);
+    let mut req = project.request.clone();
+    let journal = crate::chart::standalone_journal(&req).unwrap();
+    req.resume = Some(crate::chart::resume_info(journal.checkpoint().host()));
+    assert_eq!(
+        req.resume.as_ref().unwrap().gate_answers.get(&id),
+        Some(&answer)
+    );
+    fs::write(
+        worktree_of(&project).join("app.ts"),
+        "changed after approval",
+    )
+    .unwrap();
+    let events = run_with(req, |_, _| {});
+    assert_eq!(finished(&events).0, RunExecutionState::Failed);
+    assert!(!project.marked("ship"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RunnerEvent::ApprovalRequested { .. }))
+    );
 }

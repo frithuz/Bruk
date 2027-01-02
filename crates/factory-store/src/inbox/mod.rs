@@ -35,6 +35,9 @@ pub(crate) struct Inbox {
     pub(crate) inbox_always_allow_open: bool,
     pub(crate) inbox_always_allow_pattern: String,
     pub(crate) inbox_note_draft: String,
+    pub(crate) review_notes: std::collections::BTreeMap<String, String>,
+    pub(crate) review_feedback: std::collections::BTreeMap<String, String>,
+    pub(crate) sending_reviews: std::collections::BTreeSet<String>,
     pub(crate) inbox_question_choice: Option<String>,
     pub(crate) conversation_drafts: std::collections::BTreeMap<String, Vec<String>>,
     pub(crate) sending_answers: std::collections::BTreeMap<String, conversations::Submission>,
@@ -47,6 +50,15 @@ pub(crate) fn inbox() -> Signal<Inbox> {
 }
 
 impl Inbox {
+    fn restore_review_note(&mut self) {
+        self.inbox_note_draft = self
+            .inbox_selected_id
+            .as_ref()
+            .and_then(|id| self.review_notes.get(id))
+            .cloned()
+            .unwrap_or_default();
+    }
+
     pub(crate) fn sync_inbox_selection_and_drafts(&mut self) {
         let valid_pending = self
             .inbox_selected_id
@@ -72,7 +84,7 @@ impl Inbox {
         self.inbox_edited_command = cmd;
         self.inbox_always_allow_open = false;
         self.inbox_always_allow_pattern = pattern;
-        self.inbox_note_draft.clear();
+        self.restore_review_note();
         self.inbox_question_choice = choice;
     }
 }
@@ -159,7 +171,7 @@ pub fn inbox_select_request(id: &str) {
         s.inbox_edited_command = cmd;
         s.inbox_always_allow_open = false;
         s.inbox_always_allow_pattern = pattern;
-        s.inbox_note_draft.clear();
+        s.restore_review_note();
         s.inbox_question_choice = choice;
     });
 }
@@ -188,7 +200,7 @@ pub fn inbox_select_relative(delta: isize) {
         s.inbox_edited_command = cmd;
         s.inbox_always_allow_open = false;
         s.inbox_always_allow_pattern = pattern;
-        s.inbox_note_draft.clear();
+        s.restore_review_note();
         s.inbox_question_choice = choice;
     });
 }
@@ -283,9 +295,16 @@ pub fn inbox_note_draft() -> String {
 }
 
 pub fn set_inbox_note_draft(note: String) {
-    inbox().update(|s| {
-        s.inbox_note_draft = note;
+    let gate = inbox().with_untracked(|s| {
+        let id = s.inbox_selected_id.as_ref()?;
+        s.inbox.review_choices(id)?;
+        Some(id.clone())
     });
+    if let Some(id) = gate {
+        crate::review::set_draft(&id, note);
+    } else {
+        inbox().update(|s| s.inbox_note_draft = note);
+    }
 }
 
 pub fn inbox_question_choice() -> Option<String> {
@@ -685,34 +704,11 @@ pub fn inbox_answer_review(id: &str, action: ReviewAction<'_>) {
         );
         return;
     }
-    if !resolve_runner_gate_by_id(id, decision) && id.contains(":gate:") {
-        crate::artifacts::refresh();
-        inbox().update(|s| s.inbox_feedback = Some(crate::artifacts::REJECTED.into()));
-        return;
+    if let Some(t) = crate::review::target(id) {
+        crate::review::submit(&t, decision.answer().expect("review"));
+    } else {
+        crate::review::reject(id, factory_runner_api::ReviewFailure::Closed);
     }
-    batch(|| {
-        inbox().update(|s| {
-            let note = Some(s.inbox_note_draft.as_str());
-            let answered = match action {
-                ReviewAction::Approve => s.inbox.approve_review(id, note),
-                ReviewAction::RequestChanges => s.inbox.request_changes(id, note),
-                ReviewAction::Choice(choice) => s.inbox.choose_review(id, choice, note),
-            };
-            if let Some(answered) = answered {
-                let outcome = match action {
-                    ReviewAction::Approve => "Approved review",
-                    _ => &answered.outcome,
-                };
-                s.inbox_feedback = Some(format!("{outcome} — {}", answered.context_label));
-                crate::shell::set_status_message(format!(
-                    "{outcome} for {}",
-                    answered.context_label
-                ));
-                crate::identity::close_notification(answered.id);
-                s.sync_inbox_selection_and_drafts();
-            }
-        })
-    });
 }
 
 pub fn inbox_grant_more_attempts() {

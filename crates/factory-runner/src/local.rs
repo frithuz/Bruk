@@ -19,6 +19,14 @@ use crate::{RunControlHandle, chart, chart_lanes::ChartLanes, lanes, recovery::P
 pub struct LocalRunner;
 
 impl Runner for LocalRunner {
+    fn verify_checkout(
+        &self,
+        host: &factory_workflow_runtime::checkpoint::HostState,
+        seal: &factory_workflows::changes::ReviewSeal,
+    ) -> Result<(), factory_runner_api::ReviewFailure> {
+        crate::changes::verify_saved(host, seal)
+    }
+
     fn spawn(
         &self,
         request: WorkflowRunRequest,
@@ -100,6 +108,15 @@ impl RunControl for RunControlHandle {
 
     fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool {
         self.resolve_gate(gate_id, decision)
+    }
+
+    fn submit_review(
+        &self,
+        gate_id: &str,
+        seal: Option<&factory_workflows::changes::ReviewSeal>,
+        decision: GateDecision,
+    ) -> Result<(), factory_runner_api::ReviewFailure> {
+        self.submit_review(gate_id, seal, decision)
     }
 
     fn answer_questions(&self, id: &str, answers: Vec<String>) -> bool {

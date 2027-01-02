@@ -301,6 +301,21 @@ pub(super) fn exercise(
         .map_err(|_| "held review")?;
     corrupt()?;
     press(app, "id:inbox-approve-review")?;
+    // The viewer checks independently. Wait for the actual submission
+    // to reject this version before we restore the original.
+    app.wait_for("id:review-feedback >> text:/required file could not be verified/")
+        .map_err(|_| "held review verification")?;
+    if open()?
+        .workflow_journal(1, &run)
+        .map_err(|_| "read review")?
+        .ok_or("missing review")?
+        .checkpoint()
+        .host()
+        .gate_answers
+        .contains_key(&gate.gate_id)
+    {
+        return Err("queued corrupted plan");
+    }
     app.wait_for("Cannot verify artifact")
         .map_err(|_| "Inbox accepted corrupt plan")?;
     restore()?;

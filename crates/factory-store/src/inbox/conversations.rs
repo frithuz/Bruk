@@ -269,7 +269,7 @@ fn deliver(run: &str, id: &str, answers: Vec<String>) -> Result<(), String> {
 // After a restart the in-memory redactor can be empty. Repopulate it using the
 // same project scope as the agent, off the UI thread and before serializing
 // anything. Keep the drafts in the Inbox if any lookup failed.
-fn redact_answers(
+pub(crate) fn redact_answers(
     resolver: &SecretResolver,
     project: u64,
     answers: Vec<String>,

@@ -37,11 +37,8 @@ impl Image {
             != (to.name.as_str(), &to.mode, &to.identity)
     }
 
-    fn compare(&self, to: &Self, redactor: &SecretRedactor, retain: bool) -> (File, Patch) {
-        let binary = [self, to]
-            .iter()
-            .any(|image| image.bytes.contains(&0) || std::str::from_utf8(&image.bytes).is_err());
-        let version = hex::encode(Sha256::digest(
+    fn version(&self, to: &Self) -> String {
+        hex::encode(Sha256::digest(
             serde_json::to_vec(&(
                 &self.name,
                 &self.mode,
@@ -51,7 +48,14 @@ impl Image {
                 &to.identity,
             ))
             .expect("file metadata serializes"),
-        ));
+        ))
+    }
+
+    fn compare(&self, to: &Self, redactor: &SecretRedactor, retain: bool) -> (File, Patch) {
+        let binary = [self, to]
+            .iter()
+            .any(|image| image.bytes.contains(&0) || std::str::from_utf8(&image.bytes).is_err());
+        let version = self.version(to);
         let mut file = File {
             path: redactor.redact(&to.name),
             renamed_from: (self.name != to.name).then(|| redactor.redact(&self.name)),
@@ -254,6 +258,10 @@ impl Checkout {
             }
         }
         snapshot
+    }
+
+    pub fn versions(&self) -> impl Iterator<Item = String> + '_ {
+        self.files.values().map(|(old, new)| old.version(new))
     }
 
     pub fn changes(

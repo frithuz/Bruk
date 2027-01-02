@@ -61,12 +61,16 @@ impl Story {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revise: Option<String>,
     pub id: String,
     pub src: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edge {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reenter: bool,
     /// A note is display text, never evidence that this route was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -96,6 +100,7 @@ impl Diagram {
                 invocations.insert((&site.state, id), site.value);
             }
             calls.entry(site.state.clone()).or_default().push(Call {
+                revise: site.value["input"]["revise"].as_str().map(str::to_owned),
                 id: site.value["id"].as_str().unwrap_or("?").into(),
                 src: site.value["src"].as_str().unwrap_or("?").into(),
             });
@@ -114,6 +119,10 @@ impl Diagram {
                 .as_deref()
                 .and_then(|id| invocations.get(&(&edge.from, id)).copied());
             routes.entry(&edge.from).or_default().push(Edge {
+                reenter: doc
+                    .machine()
+                    .pointer(&edge.pointer)
+                    .is_some_and(|e| e["reenter"] == true),
                 index: Some(index),
                 counter: edge
                     .guard

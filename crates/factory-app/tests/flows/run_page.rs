@@ -19,6 +19,7 @@ use nsh_core::{
 use tempfile::TempDir;
 
 mod activity;
+mod review;
 
 #[component]
 pub(super) fn RunWindow() -> impl IntoElement {
@@ -50,6 +51,19 @@ pub(super) fn RunWindow() -> impl IntoElement {
                         ),
                     )))
                 }),
+        );
+        commands.push(
+            MenuItem::new("Competing reviews")
+                .shortcut("alt+mod+g")
+                .on_select(|| {
+                    store::inbox_approve_review();
+                    store::approve_selected_workflow_run_review_gate();
+                }),
+        );
+        commands.push(
+            MenuItem::new("Approve displayed review")
+                .shortcut("mod+enter")
+                .on_select(store::approve_selected_workflow_run_review_gate),
         );
         commands.push(find_menu_item(matches!(nav::screen(), Screen::Activity(_))));
         set_application_menu(vec![MenuItem::submenu("View", commands)]);
@@ -377,10 +391,12 @@ fn future_stop_uses_frozen_words_and_keeps_raw_conditions_closed() {
         entry: true,
         lane: false,
         invocations: vec![Call {
+            revise: None,
             id: "job".into(),
             src: "shell_command".into(),
         }],
         edges: vec![Edge {
+            reenter: false,
             note: Some("When the totals agree".into()),
             condition: None,
             index: Some(0),

@@ -12,6 +12,7 @@ struct Review {
     pending: bool,
     gate: Option<String>,
     choices: Vec<GateChoice>,
+    target: Option<store::review::Target>,
     snapshot: bool,
     changed: bool,
 }
@@ -40,6 +41,11 @@ impl Review {
                 pending,
                 gate: step.gate_id.clone(),
                 choices: step.gate_choices.clone(),
+                target: step
+                    .gate_id
+                    .as_deref()
+                    .and_then(store::review::target)
+                    .filter(|t| t.row == row && t.run == page.id.get()),
                 snapshot: snapshot.is_some(),
                 changed,
             })
@@ -78,12 +84,31 @@ impl Review {
             },
             blocked,
         ));
-        if self.pending {
+        if self.pending
+            && let Some(target) = self.target
+        {
+            for choice in self.choices.iter().filter(|c| !c.files.is_empty()) {
+                area = area.child(legacy::gate_choice_files(choice));
+            }
+            area = area.child(factory_ui_common::review::controls(
+                target,
+                blocked,
+                factory_ui_common::review::Surface::Inspector,
+            ));
+        } else if self.pending && store::demo_mode() {
             area = area.child(legacy::review_gate_answers(
                 self.row,
-                self.gate,
+                self.gate.clone(),
                 &self.choices,
                 blocked,
+            ));
+        }
+        if let Some(id) = self.gate
+            && !self.pending
+        {
+            area = area.child(when(
+                move || store::review::saved(&id).is_some(),
+                || inspector::body("Saved for resume"),
             ));
         }
         area.into_element()

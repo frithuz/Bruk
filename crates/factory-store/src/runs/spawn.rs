@@ -83,7 +83,7 @@ pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) -
         );
         return false;
     }
-    crate::runs::hold::keep_held_gate_answer(gate_id, &decision)
+    crate::runs::hold::keep_held_gate_answer(gate_id, &decision).is_ok()
 }
 
 /// A selection retains the item's source and kind even when numbers overlap.

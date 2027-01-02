@@ -340,6 +340,8 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
 /// Errors returned when opening or mutating the local SQLite project database.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("A file required for review could not be verified")]
+    ReviewFiles,
     #[error("{0}")]
     Artifact(&'static str),
     #[error("{0}")]
