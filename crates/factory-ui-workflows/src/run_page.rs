@@ -15,6 +15,7 @@ mod header;
 mod inspector;
 mod latest;
 mod review;
+mod route;
 mod story;
 mod work;
 
@@ -25,6 +26,7 @@ struct Page {
     activity: Memo<Arc<Vec<activity::Row>>>,
     description: Memo<Arc<Description>>,
     screen: Memo<Screen>,
+    route: Memo<Arc<route::Plan>>,
     selection: Memo<Option<nav::Selection>>,
 }
 impl Page {
@@ -32,12 +34,20 @@ impl Page {
         let run = nav::Active;
         let id = computed(|| store::audit::active_run_id().unwrap_or_default());
         let description = computed(move || run.with(|view| Arc::new(Description::from_view(view))));
+        let screen = computed(nav::screen);
+        let route = computed(move || {
+            if screen.get() != Screen::Main(Main::Route) {
+                return Arc::default();
+            }
+            description.with(|d| run.with(|r| Arc::new(route::Plan::new(r, d))))
+        });
         Self {
             id,
             run,
             activity: activity::index(description),
             description,
-            screen: computed(nav::screen),
+            screen,
+            route,
             selection: computed(nav::selection),
         }
     }
@@ -186,6 +196,9 @@ fn content(page: Page) -> impl IntoElement {
             }
             if screen == Screen::Main(Main::Story) {
                 area = area.child(story::view_for_run(page));
+            }
+            if screen == Screen::Main(Main::Route) {
+                area = area.child(route::panel(page));
             }
             if matches!(screen, Screen::Activity(_)) {
                 area = area.child(activity::panel(page));

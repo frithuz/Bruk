@@ -59,7 +59,7 @@ fn live(status: Status) -> bool {
     )
 }
 
-fn chosen<'a>(
+pub(super) fn chosen<'a>(
     selected: &Option<Selection>,
     run: &WorkflowRunViewData,
     d: &'a Description,
@@ -324,7 +324,7 @@ pub(super) fn duration(ms: u64) -> String {
     }
 }
 
-fn summary(f: &Facts) -> AnyElement {
+fn summary(f: &Facts, show_routes: bool) -> AnyElement {
     let mut col = view().test_id("rp-explanation").gap(px(14.)).min_w(px(0.));
     if !f.title.is_empty() {
         let mut title = view().min_w(px(0.)).gap(px(5.));
@@ -408,7 +408,7 @@ fn summary(f: &Facts) -> AnyElement {
         }
         col = col.child(tries);
     }
-    if !f.routes.is_empty() {
+    if show_routes && !f.routes.is_empty() {
         let mut routes = section("Where it can go");
         for route in &f.routes {
             routes = routes.child(body(route.clone()))
@@ -606,7 +606,10 @@ pub(super) fn panel(page: Page, id: &str) -> impl IntoElement + use<> {
                                 .test_id("rp-follow")
                         },
                     ))
-                    .child(dynamic(move || facts.with(summary)))
+                    .child(dynamic(move || {
+                        facts.with(|f| summary(f, page.screen.get() != Screen::Main(Main::Route)))
+                    }))
+                    .child(super::route::details(page))
                     .child(review::requests(page, row))
                     .child(factory_ui_common::module_slots::module_inspector_panels())
                     .child(technical(page, facts)),

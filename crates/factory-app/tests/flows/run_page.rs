@@ -20,6 +20,7 @@ use tempfile::TempDir;
 
 mod activity;
 mod review;
+mod route;
 
 #[component]
 pub(super) fn RunWindow() -> impl IntoElement {
