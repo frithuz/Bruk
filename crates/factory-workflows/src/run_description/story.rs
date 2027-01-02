@@ -129,6 +129,15 @@ pub(super) fn doing(s: Option<&str>) -> Option<&str> {
         })
     })
 }
+/// The editor can illustrate the exact running phrase before a run
+/// supplies the actor. Use the same fallback as the live story.
+pub fn doing_example(title: &str, phrase: &str) -> String {
+    match doing(Some(phrase)) {
+        Some(words) => format!("Claude is {words}."),
+        None => format!("Claude is working on {}.", quoted(title)),
+    }
+}
+
 fn done(s: Option<&str>) -> Option<&str> {
     fragment(s).filter(|s| {
         s.split_whitespace().next().is_some_and(|w| {

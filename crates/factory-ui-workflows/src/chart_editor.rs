@@ -27,6 +27,7 @@ mod events;
 mod inspector;
 mod regions;
 mod transitions;
+mod words;
 
 pub fn workflow_editor_header() -> impl IntoElement {
     let exporting = signal(false);
@@ -231,12 +232,15 @@ pub fn workflow_editor_view() -> impl IntoElement {
             let editor = &session.editor;
             let mut body = view().flex_1().min_h(px(0.));
             if !session.yaml {
-                let mut badges = BTreeMap::new();
-                for issue in editor.warnings().iter().chain(editor.errors()) {
-                    badges.insert(
-                        editor.owner(&issue.pointer).clone(),
-                        format!("Line {} · {}", issue.line, issue.message),
-                    );
+                let mut badges = BTreeMap::<NodePath, String>::new();
+                for issue in editor.errors().iter().chain(editor.warnings()) {
+                    let messages = badges
+                        .entry(editor.owner(&issue.pointer).clone())
+                        .or_default();
+                    if !messages.is_empty() {
+                        messages.push('\n');
+                    }
+                    messages.push_str(&words::message(editor, issue));
                 }
                 let diagram = canvas(
                     "wfe",

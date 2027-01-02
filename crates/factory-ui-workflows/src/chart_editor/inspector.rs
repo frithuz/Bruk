@@ -85,7 +85,8 @@ pub(super) fn inspector(editor: &Editor, panel: model::Panel) -> AnyElement {
                     .child(action("wfe-state-remove", "Remove", move || {
                         model::edit(|e| e.remove_state(&delete))
                     })),
-            );
+            )
+            .child(words::section(editor, &at));
     }
     body = body.child(field(
         editor,

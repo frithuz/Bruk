@@ -162,14 +162,28 @@ fn alternative(editor: &Editor, edge: &factory_workflows::projection::Transition
     } else {
         Type::Text
     };
-    form = form
-        .child(field(editor, &target, "Target", target_type))
-        .child(field(
-            editor,
-            &child(at, "description"),
-            "Description",
-            Type::Text,
+    if let Some(shorthand) = editor
+        .document()
+        .authored()
+        .pointer(at)
+        .and_then(Value::as_str)
+    {
+        let path = at.clone();
+        form = form.child(label("Target")).child(editor_input(
+            &format!("wfe-field{target}"),
+            "Target",
+            shorthand.to_owned(),
+            false,
+            move |e, next| e.set_route_target(&path, next),
         ));
+    } else {
+        form = form.child(field(editor, &target, "Target", target_type));
+    }
+    form = form.child(words::field(
+        editor,
+        &child(at, "description"),
+        "When this happens",
+    ));
     if !matches!(edge.trigger.as_str(), "choice" | "history") {
         form = form.child(events::attachments(
             editor,

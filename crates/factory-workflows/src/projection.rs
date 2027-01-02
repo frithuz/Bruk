@@ -176,8 +176,9 @@ impl Projection {
                 .iter()
                 .filter(|site| site.kind == Kind::Invoke && doc.part(&site.state).is_none())
             {
+                let state = &view.states[view.ordinal(&site.state)];
                 view.warnings.push(doc.diagnostic(
-                    &site.pointer,
+                    &format!("{}/meta/bruk/part", state.pointer),
                     format!("{} has no part", site.title(doc.machine())),
                 ));
             }

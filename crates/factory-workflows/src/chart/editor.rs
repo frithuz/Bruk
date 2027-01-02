@@ -22,6 +22,7 @@ mod states;
 #[cfg(test)]
 mod tests;
 mod transitions;
+mod words;
 
 #[derive(Debug, Clone)]
 pub struct Editor {

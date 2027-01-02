@@ -208,6 +208,26 @@ impl Document {
         self.replace_range(pointer, range, &rendered, &expected)
     }
 
+    /// Expand only this draft shorthand. The executable form requires
+    /// a target object. Keep the exact scalar token if valid in flow YAML.
+    pub(super) fn annotate_target(&self, pointer: &str, note: &str) -> Edited {
+        let mut expected = self.authored.clone();
+        let target = expected
+            .pointer_mut(pointer)
+            .ok_or_else(|| self.unsafe_edit(pointer))?;
+        let mapping = serde_json::json!({"target":target,"description":note});
+        *target = mapping.clone();
+        let syntax = self.syntax(pointer)?;
+        if !syntax.block_text {
+            let raw = &self.source[syntax.value.clone()];
+            let text = format!("{{target: {raw}, description: {}}}", string(note, ""));
+            if let Ok(doc) = self.replace_range(pointer, syntax.value.clone(), &text, &expected) {
+                return Ok(doc);
+            }
+        }
+        self.set(pointer, mapping)
+    }
+
     /// Rename a mapping key in place, for instance `after: {'5s': ...}`.
     /// Callers repair references using the same projection as validation.
     pub fn rename(&self, pointer: &str, new_key: &str) -> Edited {

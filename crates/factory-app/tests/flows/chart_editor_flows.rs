@@ -8,6 +8,8 @@ use factory_workflows::chart::Document;
 use nsh_core::{element::Root, prelude::*};
 use tempfile::TempDir;
 
+mod words;
+
 #[component]
 fn EditorWindow() -> impl IntoElement {
     nsh_core::element::desktop::window()
