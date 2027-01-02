@@ -7,10 +7,11 @@ pub mod telemetry;
 mod view;
 
 use factory_module_api::CancelToken;
-use factory_workflow_runtime::journal::RecoveryAccess;
+use factory_types::AgentSettingsChange;
+use factory_workflow_runtime::{checkpoint::HostState, journal::RecoveryAccess};
 use factory_workflows::run_hold::{GateAnswer, MergeConflict};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
 
@@ -39,6 +40,25 @@ pub trait Runner: Send + Sync {
         lane: &str,
     ) -> Result<Vec<String>, String>;
     fn remove_lane_copies(&self, copies: &[PathBuf]);
+    /// The lanes still going that undoing `change` in `dir` alone would leave with it, or unable to
+    /// merge: their copies were made from `dir`, or from a copy of it, with the change. An error
+    /// when a copy can't be checked, or isn't held run `request`'s own. Hold its worker lock
+    /// ([`Self::claim_workspace`]), as it can write scratch files in the run's folder (BRUK-924).
+    fn lanes_with_change(
+        &self,
+        request: &WorkflowRunRequest,
+        host: &HostState,
+        dir: &Path,
+        change: &AgentSettingsChange,
+    ) -> Result<Vec<String>, String>;
+    /// Takes held run `request`'s worker lock, and checks that its folders, and a pull request's
+    /// repository and branch, are as going on with it needs. Hold the lock while changing files
+    /// there, and unlock it before [`Self::spawn`] (BRUK-924).
+    fn claim_workspace(
+        &self,
+        request: &WorkflowRunRequest,
+        host: &HostState,
+    ) -> Result<std::fs::File, String>;
 }
 
 /// A run and its pending gates share one handle to the same worker.

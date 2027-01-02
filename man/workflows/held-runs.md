@@ -46,7 +46,8 @@ started), with the workflow it started with. **Restart Fresh** starts a new run 
 with the inputs the held one was started with, for the same issue, and stops the held one, leaving
 its worktree as it is. Review the previous account choices when prompted. A workflow switched
 off since starts none. **Stop Run** ends it, as it would any run. Opening a run that needs
-sign-in checks the account again.
+sign-in checks the account again. Restart Fresh isn't offered while a change to the agents' settings
+waits for you (see [Agent settings changes](#agent-settings-changes)).
 
 Earlier workflow files and saved positions cannot resume. Recreate the workflow as a
 [statechart](statecharts.md) and check previous effects before starting a new run.
@@ -264,48 +265,64 @@ If the folder was already over the limit, the transcript warns and the run conti
 Bruk found a change. File permission changes count even when the contents stay the same.
 The review names each affected folder. Undo can only act on changes Bruk could check.
 
-When anything there changed, the step's transcript names the files ("Claude changed the agents'
-settings, hooks or rules: `.claude/settings.json`. No later agent step of this run starts until
-you keep the change or undo it."), and the run is held before its next agent step as **Agent
-settings changed**. Steps of other kinds before that one, such as shell commands, still run. The
-run keeps its finished steps, their outputs, its worktree and what it has spent, saved with its
-record, so it is still there after Bruk restarts, and its work queue item stays in progress. The
-run view names the step that changed the settings and the files, and shows how each one changed,
-as the Diff tab does. Its Inbox item ("Run #12 changed the agents' settings") opens it, and the
-Workflows page and the sidebar count it.
+When a step changes these files, its transcript lists them. Open the run from the Inbox to
+see which step changed them and review each file. Bruk saves the finished steps, outputs,
+worktree and cost. The work queue item stays in progress, even if you quit and reopen Bruk.
 
-It doesn't go on by itself:
+**Restart Fresh** stays unavailable while any settings change needs review, whether in the
+run's checkout or in a [parallel lane's copy](../projects/definitions.md#parallel-blocks).
+A new run in the same checkout could load the change without your approval.
 
-- **Keep** goes on from the step it stopped before, with the files as they are.
-- **Undo** puts those files back as they were before the step that changed them, then goes on: it
-  removes the files the step added, writes back the ones it changed or removed with their saved
-  permissions, and restores symbolic links. If a parent folder has since been replaced by a
-  symbolic link, Undo reports the affected path. Undo also reports any file too large for Bruk
-  to have kept a copy of (over 4 MB). If the original path or contents included a recognized
-  credential, Bruk omits the sensitive restoration data. Restore that file manually. The run
-  keeps waiting while you review the change.
-- **Stop Run** ends it, leaving the files as they are.
+If the run says **Frozen** or **Needs sign-in**, restore access to the agent or model first.
+Once access returns, check the step the run stopped before.
 
-Keep and Undo are offered once nothing else holds the run: while the next step's agent or model
-can't be reached, the run shows as Frozen or Needs sign-in and offers what gives it back first.
-Restart Fresh isn't offered, since a new run in the same checkout would load the change too. A step
-that timed out, found its agent signed out or moved its checkout after it changed the agents'
-settings holds the run at that step as usual, and Retry Step holds it again for the change before
-it runs the step again. A step that changed them and has to start again, as its session didn't open
-in time or an MCP server it needs didn't start, is held for the change too. Once you keep or undo
-it, the step runs again, and offers **Try Again** or **Start Without It** if the same happens.
-A run whose last agent step changed the settings finishes as usual: no
-later step of it loads them, and that step's transcript names the files. So does a run that fails
-or is stopped after a step changed them.
+- If that step would load the changed settings, the banner shows **Agent settings changed**.
+  Choose **Keep** or **Undo** for the change shown. In a lane, these actions apply to that
+  lane's copy, even if another lane changed its settings first.
+- If only another lane's copy changed, the banner names that lane and offers **Resume**.
+  For example, if `docs` is ready and only `backend` has a change, resume `docs`.
+  Bruk asks you to review the change before the next agent step in `backend`.
 
-In a parallel block's lane that changes files, a step works in the lane's own copy of the run's
-files (see [Parallel blocks](../projects/definitions.md#parallel-blocks)), and Bruk checks the
-agents' settings there. A change holds that lane before its own next agent step: the other lanes
-finish the step they're on, and then the run is held, naming the lane ("Claude changed the agents'
-settings in step 'Implement' of lane 'api'"). Keep and Undo act on that lane's copy. A change in a
-selected lane comes into the run's files when `bruk.merge` applies it. Bruk checks for changes
-before the next agent step. A change you already kept isn't asked about again. A lane whose
-changes weren't selected brings nothing in.
+Shell commands and other steps that don't load agent settings can usually continue.
+Bruk also asks for review before it copies changed settings into a new lane, even if that
+lane starts with a shell command. If a run saved by an older Bruk doesn't identify the
+affected lane, choose **Resume**. Bruk checks again before an agent loads the settings.
+
+**Keep** continues with the files as they are. **Undo** removes added files and restores
+changed or deleted files, their permissions and symbolic links, then continues. To keep
+edits you made to those files after the step, save a copy before choosing Undo.
+
+If Bruk can't verify the checkout, branch or lane, or another worker still has the run,
+Undo leaves the files alone. An older run may already have copied the change to a lane.
+Bruk names the lane if undoing the change would leave it in that copy or prevent a merge.
+
+Undo can restore some files before it encounters a problem. Bruk reports which files are
+back and which need attention. For example, a parent folder may have become a symbolic
+link. Bruk keeps no undo copy of a file over 4 MB or one whose original path or contents
+included a recognized credential. Fix the problem and choose **Undo** again, or restore
+the remaining files yourself and choose **Keep**.
+
+If Bruk can't save your choice, the run keeps waiting and its Inbox item stays open.
+After fixing storage, choose again even if Undo already restored the files. If Bruk can't
+tell whether it saved your choice, see [Checking interrupted work](#checking-interrupted-work).
+
+**Stop Run** ends the run. Stopping can remove lane copies and start the next queued run
+in the same checkout. Save any lane work you need and restore unwanted changes first,
+or choose [Pause All Work](#pausing-work) until the checkout is ready.
+
+If a step times out, finds its agent signed out or moves its checkout after changing the
+settings, choose **Retry Step** as usual. Bruk asks you to review the change before the
+agent tries again. If a session or an MCP server failed to start, review the change first.
+If startup fails again, you can choose **Try Again** or **Start Without It**.
+
+When `bruk.merge` brings selected lanes' changes into the run, Bruk checks the result
+before the next agent step. It skips changes you already kept and lanes that weren't
+selected. If several lanes changed the same file, review the merged result once. Undo
+restores the version from before those changes. If there is no single earlier version,
+edit the file yourself and choose Keep.
+
+If the workflow ends without another agent step or lane copy, the transcript still lists
+the changes. Check them before starting other work in the same checkout.
 
 ## Merge conflicts
 

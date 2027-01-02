@@ -570,14 +570,7 @@ impl<'a> Driver<'a> {
         let lanes = if service {
             Ok(Vec::new())
         } else {
-            let request = self.env.request;
-            self.session.execution.lane_stack_with(&work.id, |name| {
-                let sandbox = name
-                    .and_then(|name| request.catalog.resolve_agent(name).ok())
-                    .and_then(|agent| agent.sandbox)
-                    .unwrap_or(request.default_sandbox);
-                sandbox == factory_types::ProjectSandboxMode::ReadOnly
-            })
+            self.lane_stack(&work.id)
         };
         log::info!(target: "bruk::workflow",
             "workflow.step.start run_id={} step_index={index} step={} kind={} attempt={} lane={}",
@@ -593,6 +586,15 @@ impl<'a> Driver<'a> {
         if service {
             return self.service(work, index, trace);
         }
+        // Before the step's lane gets its copy, so that no copy is made of a change to the agents'
+        // settings that still waits: Undo in the folder it was made in couldn't reach it there.
+        if let Ok(stack) = &lanes
+            && let Some(hold) = self.check_access(&work, stack)?
+        {
+            trace.finish(End::Held);
+            self.held = Some(hold);
+            return Ok(());
+        }
         let mut env = self.env.fork(self.env.control.for_step(index));
         env.telemetry = trace.context();
         env.control.suspended = self.host.suspended.get(&index).cloned().map(Arc::new);
@@ -600,13 +602,6 @@ impl<'a> Driver<'a> {
             lanes.and_then(|stack| self.lanes.prepare(stack, &work, index, &desc, &mut env))
         {
             return self.reject_before_dispatch(index, work.id, trace, "workspace", &message);
-        }
-        if let Some(hold) = self.check_access(&work, &env)? {
-            trace.finish(End::Held);
-            self.env.control.end_step(index);
-            self.lanes.stopped(&work.id);
-            self.held = Some(hold);
-            return Ok(());
         }
         let files = match steps::artifacts::inputs(&self.session.execution, &work, &desc) {
             Ok(area) => area,

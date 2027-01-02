@@ -3727,6 +3727,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 elapsed_ms: 60_000,
                 held_at_step: None,
                 pending_settings: Some(StepSettingsChange {
+                    also: vec![],
                     step: "Implement".to_owned(),
                     agent: "Claude".to_owned(),
                     change: change.clone(),
@@ -3736,6 +3737,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 gate_answers: BTreeMap::new(),
                 other_settings: Vec::new(),
                 lane_copies: Vec::new(),
+                settings_dirs: None,
                 failed_step: None,
             }),
             quiet_secs: None,
@@ -3848,6 +3850,212 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
         std::fs::read_to_string(checkout.join(".claude/settings.json")).unwrap(),
         "{\"hooks\": {\"Stop\": []}}\n"
     );
+}
+
+/// A run held for its agent after a step changed the agents' settings (BRUK-924) doesn't offer or
+/// suggest Restart Fresh while the change waits, before or after the agent is back, whatever the
+/// hold says and wherever the change is. The hold isn't marked as a settings change, as in the
+/// records an older Bruk saved. With no change waiting, Restart Fresh is offered as before.
+#[test]
+fn a_run_held_for_its_agent_suggests_restarting_only_while_no_settings_change_waits() {
+    use factory_runner_api::AgentHold;
+    use factory_types::AgentSettingsSnapshot;
+    use factory_workflows::HeldRunRecord;
+    use serde_json::json;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Waits {
+        Nothing,
+        InTheCheckout,
+        InAnotherLane,
+    }
+    const SETTINGS: &str = ".claude/settings.json";
+    let claude = AgentProviderId::from_static("claude");
+    let causes = [
+        "Claude isn't added in Settings \u{203a} Providers".to_owned(),
+        AgentHold::session_model("Claude", "fake-model-9").cause,
+        AgentHold::session_not_reopened("Claude", "the usage limit is reached").cause,
+    ];
+    for waits in [Waits::Nothing, Waits::InTheCheckout, Waits::InAnotherLane] {
+        for cause in &causes {
+            let case = format!("{waits:?}: {cause}");
+            let temp = TempDir::new().unwrap();
+            let db_path = temp.path().join("factory.db");
+            let checkout = temp.path().join("web");
+            let copy = temp.path().join("lane-checks-server");
+            let changed = if waits == Waits::InAnotherLane {
+                &copy
+            } else {
+                &checkout
+            };
+            std::fs::create_dir_all(changed.join(".claude")).unwrap();
+            std::fs::write(changed.join(SETTINGS), "{}\n").unwrap();
+            let before = AgentSettingsSnapshot::take(changed);
+            std::fs::write(changed.join(SETTINGS), "{\"hooks\": {}}\n").unwrap();
+            let change = before.changes().expect("changed");
+            let pending = match waits {
+                Waits::Nothing => json!(null),
+                Waits::InTheCheckout => {
+                    json!({"step": "Implement", "agent": "Claude", "change": change})
+                }
+                Waits::InAnotherLane => json!({
+                    "step": "Implement",
+                    "agent": "Claude",
+                    "change": change,
+                    "lane": "server",
+                    "dir": copy,
+                }),
+            };
+            let path = if waits == Waits::InAnotherLane {
+                "checks/docs/Review/review"
+            } else {
+                "Review/review"
+            };
+            // Read as a saved record is, without what a later Bruk adds to one.
+            let record: HeldRunRecord = serde_json::from_value(json!({
+                "task": "Fix the login page",
+                "workflow": WorkflowDef {
+                    id: "fix-issue".to_owned(),
+                    name: "Fix issue".to_owned(),
+                    description: String::new(),
+                    draft: false,
+                    inputs: BTreeMap::new(),
+                    source: "id: fix-issue\nmeta: {bruk: {name: Fix issue}}\ninitial: done\nstates: {done: {type: final}}".into(),
+                    max_concurrent_subagents: None,
+                    origin: DefinitionOrigin::BuiltIn,
+                    max_parallel_steps: None,
+                },
+                "before_step": {"index": 1, "title": "Review", "path": path},
+                "ahead": [{
+                    "step_id": "review",
+                    "title": "Review",
+                    "agent": {"provider": "claude", "model": null},
+                }],
+                "resume": {
+                    "working_dir": checkout,
+                    "branch_name": "",
+                    "is_isolated_worktree": false,
+                    "next_step_index": 1,
+                    "total_tokens": 120,
+                    "total_cost_micros": 30_000,
+                    "cost_is_estimate": false,
+                    "estimated_cost_micros": 0,
+                    "elapsed_ms": 60_000,
+                    "pending_settings": pending,
+                },
+            }))
+            .unwrap();
+            assert!(!record.settings_changed);
+            let summary = format!("Frozen before step 'Review': {cause}");
+            let mut view = WorkflowRunViewData::empty("web", "Fix issue");
+            view.run_number = 8;
+            view.execution_state = RunExecutionState::Frozen;
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let project = db.register_project("web", &checkout, "main", "").unwrap();
+            db.save_workflow_run(&PersistedWorkflowRun {
+                id: "run-held".to_owned(),
+                project_id: project.id,
+                project_name: "web".to_owned(),
+                workflow_id: "fix-issue".to_owned(),
+                workflow_name: "Fix issue".to_owned(),
+                run_number: 8,
+                status: RunExecutionState::Frozen,
+                provider: "Claude".to_owned(),
+                work_key: None,
+                branch_name: String::new(),
+                total_tokens: 120,
+                total_cost_micros: 30_000,
+                duration_ms: 60_000,
+                summary,
+                view,
+                started_at: 10,
+                finished_at: Some(10),
+            })
+            .unwrap();
+            db.save_workflow_run_hold("run-held", Some(&record))
+                .unwrap();
+            drop(db);
+
+            let mut s = state_for(&db_path);
+            let run = s.held.runs.get("run-held").cloned().expect("held");
+            let restarts = waits == Waits::Nothing;
+            let suggests = |text: &str| text.to_lowercase().contains("restart");
+
+            // Claude isn't added: only adding it (and Stop Run) gets the run anywhere.
+            let banner = run.banner(&s.core);
+            assert_eq!(banner.state, RunExecutionState::Frozen, "{case}");
+            assert_eq!(
+                banner.action,
+                Some(ChatLockAction::AddAgent(claude.clone())),
+                "{case}"
+            );
+            assert!(!banner.can_resume, "{case}");
+            assert!(!banner.offers_keep_or_undo, "{case}");
+            assert_eq!(banner.offers_restart_fresh, restarts, "{case}");
+            assert_eq!(
+                suggests(&banner.message),
+                restarts,
+                "{case}: {}",
+                banner.message
+            );
+            let item = s
+                .inbox
+                .inbox
+                .pending
+                .iter()
+                .find(|req| req.id == "run-held:run-held")
+                .expect("its Inbox item is filed");
+            assert_eq!(
+                suggests(&item.timeout_footer),
+                restarts,
+                "{case}: {}",
+                item.timeout_footer
+            );
+            assert!(!suggests(&item.inbox_title), "{case}");
+            assert!(!suggests(&item.why_text), "{case}");
+
+            s.core.preferences.add_agent_account(&claude);
+            let banner = run.banner(&s.core);
+            assert_eq!(banner.action, None, "{case}");
+            assert_eq!(banner.offers_restart_fresh, restarts, "{case}");
+            assert_eq!(
+                suggests(&banner.message),
+                restarts,
+                "{case}: {}",
+                banner.message
+            );
+            if waits == Waits::Nothing {
+                assert!(banner.can_resume, "{case}");
+                assert!(!banner.offers_keep_or_undo, "{case}");
+                continue;
+            }
+            if waits == Waits::InAnotherLane {
+                // Which lane a run is held in comes from the runner, so what the banner offers
+                // then is covered with real lanes, in factory-app's `pending_settings` flows.
+                continue;
+            }
+            // The step it is held before would load the change.
+            assert_eq!(banner.state, RunExecutionState::SettingsChanged, "{case}");
+            assert_eq!(run.live_state(&s.core), banner.state, "{case}");
+            assert!(banner.offers_keep_or_undo, "{case}");
+            assert!(!banner.can_resume, "{case}");
+            assert!(
+                banner.message.contains(SETTINGS),
+                "{case}: {}",
+                banner.message
+            );
+            assert_eq!(banner.settings_diffs, change.diffs(), "{case}");
+            let kept = run.settle_settings(false).unwrap();
+            assert_eq!(kept.record.pending_settings(), None, "{case}");
+            assert!(!kept.banner(&s.core).offers_keep_or_undo, "{case}");
+            run.settle_settings(true).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(checkout.join(SETTINGS)).unwrap(),
+                "{}\n",
+                "{case}"
+            );
+        }
+    }
 }
 
 /// A run held for a merge conflict at the end of a parallel block (BRUK-176) stays held across a
@@ -5502,6 +5710,7 @@ states:
                 gate_answers: BTreeMap::new(),
                 other_settings: Vec::new(),
                 lane_copies: Vec::new(),
+                settings_dirs: None,
                 failed_step: Some(RetryableStep::CommentOnIssue),
             }),
             quiet_secs: None,

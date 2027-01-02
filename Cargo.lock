@@ -1460,6 +1460,7 @@ dependencies = [
  "nsh-testing",
  "objc2",
  "objc2-foundation",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "zip",

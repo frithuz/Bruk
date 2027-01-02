@@ -1183,6 +1183,43 @@ fn prepare_checkout(
     }
 }
 
+/// Keep a pull request run's own changes across a hold, even if the author pushed
+/// again. A replacement folder or a different branch isn't safe to use.
+fn check_resumed_worktree(request: &WorkflowRunRequest, resume: &RunResume) -> Result<(), String> {
+    let worktree_dir = request.runtime_root().join(RUN_WORKTREE_DIR);
+    if request.pull_request.is_some()
+        && (!resume.is_isolated_worktree
+            || resume.working_dir != worktree_dir
+            || worktree_dir.is_symlink()
+            || !worktree_dir.join(".git").is_file()
+            || worktrees::git_common_dir(&worktree_dir)?
+                != worktrees::git_common_dir(&request.project_root)?
+            || run_git(&worktree_dir, &["symbolic-ref", "HEAD"])?
+                != format!("refs/heads/{}", resume.branch_name))
+    {
+        return Err("The pull request run's isolated worktree or branch has changed.".into());
+    }
+    Ok(())
+}
+
+/// Takes the run's worker lock, and checks its folders as going on with it does, so that files can
+/// be changed there before a worker has it. Nothing is changed when this is an error.
+pub(crate) fn claim_workspace(
+    request: &WorkflowRunRequest,
+    host: &factory_workflow_runtime::checkpoint::HostState,
+) -> Result<std::fs::File, String> {
+    let lease = recovery::worker_lease(request)?;
+    let checked = request
+        .validate_workspace(host)
+        .and_then(|()| check_resumed_worktree(request, &factory_runner_api::resume_info(host)));
+    if let Err(err) = checked {
+        // A process forked meanwhile can keep the file open.
+        let _ = lease.unlock();
+        return Err(err);
+    }
+    Ok(lease)
+}
+
 fn prepare_checkout_once(
     request: &WorkflowRunRequest,
     runtime_root: &Path,
@@ -1192,20 +1229,7 @@ fn prepare_checkout_once(
     let is_pr = request.pull_request.is_some();
     let worktree_dir = runtime_root.join(RUN_WORKTREE_DIR);
     if let Some(resume) = &request.resume {
-        // Keep the run's own changes across a hold, even if the author pushed
-        // again. A replacement folder or a different branch isn't safe to use.
-        if is_pr
-            && (!resume.is_isolated_worktree
-                || resume.working_dir != worktree_dir
-                || worktree_dir.is_symlink()
-                || !worktree_dir.join(".git").is_file()
-                || worktrees::git_common_dir(&worktree_dir)?
-                    != worktrees::git_common_dir(&request.project_root)?
-                || run_git(&worktree_dir, &["symbolic-ref", "HEAD"])?
-                    != format!("refs/heads/{}", resume.branch_name))
-        {
-            return Err("The pull request run's isolated worktree or branch has changed.".into());
-        }
+        check_resumed_worktree(request, resume)?;
         return resumed_checkout(resume, scratch_index);
     }
     if !is_pr && (!request.use_isolated_worktrees || !is_git_repo_with_head(&request.project_root))

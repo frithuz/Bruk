@@ -1672,6 +1672,22 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// The latest hold report, normally just before the final event. Opening a held
+    /// run to check its pending settings doesn't require loading its transcript.
+    pub fn latest_run_hold(&self, run_id: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT event_json FROM run_events WHERE run_id = ?1
+             AND CASE WHEN json_valid(event_json)
+                 THEN json_extract(event_json, '$.kind') = 'run_held' END
+             ORDER BY seq DESC LIMIT 1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Run `run_id`'s history (BRUK-165): every event saved of it, oldest first.
     pub fn list_run_events(&self, run_id: &str) -> Result<Vec<SavedRunEvent>, StorageError> {
         let mut stmt = self.conn.prepare(

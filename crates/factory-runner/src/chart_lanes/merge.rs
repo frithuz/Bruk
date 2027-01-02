@@ -1,4 +1,5 @@
 use super::*;
+use factory_types::SettingsFileContent;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Applied {
@@ -7,6 +8,22 @@ pub(super) struct Applied {
     changes: Value,
     conflict: Option<MergeConflict>,
     held: bool,
+    /// What each kept lane brought in, for [`ChartLanes::merged_settings`] right after the merge.
+    #[serde(skip)]
+    brought: Vec<Brought>,
+}
+
+#[derive(Clone, Debug)]
+struct Brought {
+    lane: String,
+    tree: String,
+    paths: Vec<String>,
+}
+
+impl Applied {
+    pub(super) fn conflict(&self) -> Option<&MergeConflict> {
+        self.conflict.as_ref()
+    }
 }
 
 impl ChartLanes {
@@ -119,31 +136,164 @@ impl ChartLanes {
 
     /// Settings changes follow only the selected copies. An inner merge can
     /// promote a hold into another lane before it reaches the main checkout.
+    /// There they go by what the merge, or whoever resolved its conflicts,
+    /// left in the files: a version that didn't make it has nothing to undo.
     pub(crate) fn merged_settings(&self, pending: &mut Vec<StepSettingsChange>) {
-        pending.retain_mut(|change| {
-            for block in self.blocks.values().rev() {
-                let Some(dir) = &change.dir else {
-                    break;
-                };
-                let Some((id, _)) = block.copies.iter().find(|(_, copy)| &copy.dir == dir) else {
-                    continue;
+        for block in self.blocks.values().rev() {
+            // The lane each change came in from, in the order of `pending`.
+            let mut from = vec![];
+            pending.retain_mut(|change| {
+                let lane = change
+                    .dir
+                    .as_ref()
+                    .and_then(|dir| block.copies.iter().find(|(_, copy)| &copy.dir == dir));
+                let Some((id, _)) = lane else {
+                    from.push(None);
+                    return true;
                 };
                 if block.stopped.contains(id) {
                     return false;
                 }
                 let Some(applied) = &block.merge else {
-                    continue;
+                    from.push(None);
+                    return true;
                 };
                 if !applied.kept.contains(id) {
                     return false;
                 }
                 change.dir = (block.parent != self.checkout).then(|| block.parent.clone());
-            }
+                from.push(Some(id.clone()));
+                true
+            });
+            let Some(applied) = &block.merge else {
+                continue;
+            };
+            self.join_settings(block, applied, pending, from);
+            pending.retain_mut(|change| {
+                if change.dir_or(&self.checkout) != block.parent || change.change.files.is_empty() {
+                    return true;
+                }
+                let redact = |text: &str| self.redactor.redact(text);
+                change.change.refresh(&block.parent, redact);
+                change.change.requires_review()
+            });
+        }
+        pending.retain(|change| {
             !self
                 .retired
                 .iter()
                 .any(|copy| change.dir.as_ref() == Some(&copy.dir))
         });
+    }
+
+    /// Joins those of `pending` that came in from more than one lane (`from`)
+    /// with a file in common. The merge left one version of it, so each alone
+    /// can't be kept or undone without the other's. What was there before is
+    /// the file as the lanes had it without them, which keeps what a lane
+    /// changed and someone agreed to, or that needed no review.
+    fn join_settings(
+        &self,
+        block: &Block,
+        applied: &Applied,
+        pending: &mut Vec<StepSettingsChange>,
+        mut from: Vec<Option<String>>,
+    ) {
+        let redact = |text: &str| self.redactor.redact(text);
+        let has =
+            |change: &StepSettingsChange, path: &str| change.change.paths().any(|p| p == path);
+        let paths: BTreeSet<String> = pending
+            .iter()
+            .zip(&from)
+            .filter(|(_, lane)| lane.is_some())
+            .flat_map(|(change, _)| change.change.paths().map(str::to_owned))
+            .collect();
+        for path in paths {
+            let lanes: Vec<_> = applied
+                .brought
+                .iter()
+                .filter(|lane| lane.paths.contains(&path))
+                .collect();
+            if lanes.len() < 2 {
+                continue;
+            }
+            let read = |tree: &str| lanes::settings_in(&block.parent, tree, &path, redact);
+            let versions: Result<Vec<_>, String> = lanes
+                .iter()
+                .map(|lane| {
+                    let waiting = pending.iter().zip(&from).find(|(change, from)| {
+                        from.as_ref() == Some(&lane.lane) && has(change, &path)
+                    });
+                    match waiting.and_then(|(c, _)| c.change.files.iter().find(|f| f.path == path))
+                    {
+                        Some(file) => Ok(file.before.clone()),
+                        None => read(&lane.tree),
+                    }
+                })
+                .collect();
+            let start = block.start.as_deref().map(read);
+            let before = match (versions, start) {
+                (Ok(versions), Some(Ok(start))) => before_all(versions, start),
+                _ => Some(SettingsFileContent::Merged),
+            };
+            for (change, lane) in pending.iter_mut().zip(&from) {
+                for file in &mut change.change.files {
+                    if lane.is_some() && file.path == path {
+                        file.before.clone_from(&before);
+                    }
+                }
+            }
+        }
+        // Git leaves what it ignores out of the merge.
+        let arrived = |path: &str| {
+            let mut brought = applied.brought.iter();
+            brought.any(|lane| lane.paths.iter().any(|p| p == path))
+        };
+        let mut at = 0;
+        while at < pending.len() {
+            let other = (at + 1..pending.len()).find(|&other| {
+                from[at].is_some()
+                    && from[other].is_some()
+                    && pending[at].dir == pending[other].dir
+                    && pending[other]
+                        .change
+                        .paths()
+                        .any(|path| arrived(path) && has(&pending[at], path))
+            });
+            match other {
+                Some(other) => {
+                    let joined = pending.remove(other);
+                    from.remove(other);
+                    pending[at].join(joined);
+                }
+                None => at += 1,
+            }
+        }
+    }
+}
+
+/// A file as lanes that started from `start` had it before their changes that wait, `versions`: the
+/// one that isn't as it started, if any. More than one have no version in common.
+fn before_all(
+    versions: Vec<Option<SettingsFileContent>>,
+    start: Option<SettingsFileContent>,
+) -> Option<SettingsFileContent> {
+    let same = |a: &Option<SettingsFileContent>, b: &Option<SettingsFileContent>| {
+        SettingsFileContent::same_version(a.as_ref(), b.as_ref())
+    };
+    if let Some(unkept) = versions.iter().flatten().find(|before| !before.is_kept()) {
+        return Some(unkept.clone());
+    }
+    let mut changed: Vec<&Option<SettingsFileContent>> = vec![];
+    for version in &versions {
+        if !same(version, &start) && !changed.iter().any(|other| same(other, version)) {
+            changed.push(version);
+        }
+    }
+    match changed.as_slice() {
+        // With the permissions a change has, which Git doesn't.
+        [] => versions.into_iter().next().unwrap_or(start),
+        [only] => (*only).clone(),
+        _ => Some(SettingsFileContent::Merged),
     }
 }
 
@@ -190,11 +340,20 @@ fn apply(
     } else {
         None
     };
+    let brought = trees
+        .iter()
+        .map(|(lane, tree, paths)| Brought {
+            lane: (*lane).clone(),
+            tree: tree.clone(),
+            paths: paths.clone(),
+        })
+        .collect();
     Ok(Applied {
         request: work.id.clone(),
         kept,
         changes: Value::Array(summaries),
         conflict,
         held: false,
+        brought,
     })
 }

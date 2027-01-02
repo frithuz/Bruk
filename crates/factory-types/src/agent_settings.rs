@@ -57,7 +57,7 @@ pub fn is_agent_settings_path(path: &str) -> bool {
 }
 
 /// The largest file a snapshot keeps whole; a larger one is only told apart.
-const MAX_KEPT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_KEPT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// How much a snapshot keeps in all; files read after that are only told apart.
 const MAX_KEPT_BYTES: u64 = 32 * 1024 * 1024;
 /// How many files a snapshot looks at in each settings folder.
@@ -410,6 +410,9 @@ pub enum SettingsFileContent {
     TooLarge,
     /// The path or original content contained a credential. No undo copy was kept.
     Sensitive,
+    /// More than one parallel lane had changed the file, each change kept by then, when a later
+    /// change to it came in with theirs at the join: no one version was there before (BRUK-924).
+    Merged,
 }
 
 impl AgentSettingsChange {
@@ -493,7 +496,10 @@ impl AgentSettingsChange {
                 None => self.files.push(file),
                 Some(index) => {
                     let before = self.files[index].before.clone();
-                    if matches!(before, Some(SettingsFileContent::Sensitive)) {
+                    if matches!(
+                        before,
+                        Some(SettingsFileContent::Sensitive | SettingsFileContent::Merged)
+                    ) {
                         self.files[index].diff = file.diff;
                         continue;
                     }
@@ -540,6 +546,46 @@ impl AgentSettingsChange {
 }
 
 impl SettingsFileContent {
+    /// What Git has of a file, which is its content and whether it's executable, without anything
+    /// `redact` finds a credential in.
+    pub fn from_git(bytes: Vec<u8>, executable: bool, redact: impl Fn(&str) -> String) -> Self {
+        if bytes.len() as u64 > MAX_KEPT_FILE_BYTES {
+            return Self::TooLarge;
+        }
+        let content = Seen::File {
+            content: Kept::Whole(bytes),
+            executable,
+            mode: None,
+        }
+        .content();
+        if content.sensitive(redact) {
+            Self::Sensitive
+        } else {
+            content
+        }
+    }
+
+    /// Whether Bruk has a copy of it to put back.
+    pub fn is_kept(&self) -> bool {
+        matches!(
+            self,
+            Self::Text { .. } | Self::Bytes { .. } | Self::Link { .. }
+        )
+    }
+
+    /// Whether two versions of a file, `None` for no file, are the same one. Those Bruk kept no copy
+    /// of never are.
+    pub fn same_version(a: Option<&Self>, b: Option<&Self>) -> bool {
+        let seen = |content: Option<&Self>| match content {
+            None => Some(None),
+            Some(content) => content.seen().map(Some),
+        };
+        match (seen(a), seen(b)) {
+            (Some(a), Some(b)) => same(a.as_ref(), b.as_ref(), &RandomState::new()),
+            _ => false,
+        }
+    }
+
     fn sensitive(&self, redact: impl Fn(&str) -> String) -> bool {
         match self {
             Self::Text { text, .. } | Self::Link { target: text } => redact(text) != *text,
@@ -547,7 +593,7 @@ impl SettingsFileContent {
                 let text = String::from_utf8_lossy(bytes);
                 redact(&text) != text
             }
-            Self::TooLarge | Self::Sensitive => false,
+            Self::TooLarge | Self::Sensitive | Self::Merged => false,
         }
     }
 
@@ -573,7 +619,7 @@ impl SettingsFileContent {
                 executable: *executable,
             }),
             Self::Link { target } => Some(Seen::Link(PathBuf::from(target))),
-            Self::TooLarge | Self::Sensitive => None,
+            Self::TooLarge | Self::Sensitive | Self::Merged => None,
         }
     }
 }
@@ -1183,6 +1229,104 @@ mod tests {
         fs::rename(root.join(".claude/hook/nested/b"), root.join("kept")).unwrap();
         change.undo(root).unwrap();
         assert_eq!(read(root, ".claude/hook").as_deref(), Some("original"));
+    }
+
+    /// A look at another copy of the files never leaves it through a link, and never takes a path
+    /// it can't look at for one that isn't there (BRUK-924).
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_is_compared_within_itself_and_never_guessed_at() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        write(&root, ".claude/sub/saved", "before");
+        let snapshot = AgentSettingsSnapshot::take(&root);
+        write(&root, ".claude/sub/saved", "after");
+        write(&root, ".claude/sub/added", "after");
+        let change = snapshot.changes().unwrap();
+        let both = vec![".claude/sub/added", ".claude/sub/saved"];
+        assert_eq!(change.differing_in(&root), Ok(both));
+
+        let copy = dir.path().join("copy");
+        fs::create_dir(&copy).unwrap();
+        assert_eq!(change.differing_in(&copy), Ok(vec![".claude/sub/saved"]));
+        write(&copy, ".claude/sub/saved", "before");
+        assert_eq!(change.differing_in(&copy), Ok(vec![]));
+        fs::write(copy.join(".claude/sub/added"), "after").unwrap();
+        assert_eq!(change.differing_in(&copy), Ok(vec![".claude/sub/added"]));
+
+        // The linked folder has the files just as they were, but it isn't the copy's.
+        let linked = dir.path().join("linked");
+        fs::create_dir_all(linked.join(".claude")).unwrap();
+        let outside = dir.path().join("outside");
+        write(&outside, "saved", "before");
+        symlink(&outside, linked.join(".claude/sub")).unwrap();
+        let error = change.differing_in(&linked).unwrap_err();
+        assert!(error.contains("is a symbolic link"), "{error}");
+
+        let sub = copy.join(".claude/sub");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        let hidden = change.differing_in(&copy);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(hidden.is_err(), "{hidden:?}");
+        assert!(change.differing_in(&dir.path().join("gone")).is_err());
+    }
+
+    /// The run can fail to go on after an Undo, and the same change is undone again (BRUK-924). That
+    /// works for files, folders and links that took each other's place, and after an Undo that got
+    /// only partway, and it leaves what else is there alone.
+    #[cfg(unix)]
+    #[test]
+    fn undoing_again_leaves_what_is_back_as_it_is() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        write(&outside, "kept", "outside");
+        // A folder, a file and a link, each to be replaced by another kind.
+        write(&root, ".claude/settings.json", "{}\n");
+        fs::set_permissions(
+            root.join(".claude/settings.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        write(&root, ".codex/hook", "original");
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        symlink(&outside, root.join(".agents/rules")).unwrap();
+        let snapshot = AgentSettingsSnapshot::take(&root);
+        let replace = || {
+            fs::remove_dir_all(root.join(".claude")).unwrap();
+            symlink(&outside, root.join(".claude")).unwrap();
+            fs::remove_file(root.join(".codex/hook")).unwrap();
+            write(&root, ".codex/hook/nested/added", "added");
+            fs::remove_file(root.join(".agents/rules")).unwrap();
+            write(&root, ".agents/rules/added", "added");
+        };
+        replace();
+        let change = snapshot.changes().unwrap();
+        let saved = serde_json::to_string(&change).unwrap();
+        let change: AgentSettingsChange = serde_json::from_str(&saved).unwrap();
+        for _ in 0..3 {
+            change.undo(&root).unwrap();
+            assert_eq!(snapshot.changes(), None);
+            assert_eq!(change.differing_in(&root), Ok(vec![]));
+            assert_eq!(read(&outside, "kept").as_deref(), Some("outside"));
+            write(&root, ".claude/later", "mine");
+            assert_eq!(read(&root, ".claude/later").as_deref(), Some("mine"));
+            change.undo(&root).unwrap();
+            assert_eq!(read(&root, ".claude/later").as_deref(), Some("mine"));
+            fs::remove_file(root.join(".claude/later")).unwrap();
+        }
+
+        // One file is in the way the first time, after the others are back.
+        replace();
+        write(&root, ".codex/hook/nested/mine", "mine");
+        let error = change.undo(&root).unwrap_err();
+        assert!(error.contains("couldn't put back `.codex/hook`"), "{error}");
+        assert_eq!(change.differing_in(&root), Ok(vec![".codex/hook"]));
+        fs::remove_file(root.join(".codex/hook/nested/mine")).unwrap();
+        change.undo(&root).unwrap();
+        assert_eq!(snapshot.changes(), None);
     }
 
     #[cfg(unix)]

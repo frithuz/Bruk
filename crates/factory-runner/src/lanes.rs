@@ -26,7 +26,7 @@ use std::{
 };
 
 use factory_modules::worktrees;
-use factory_types::{DiffFileChange, parse_unified_diff};
+use factory_types::{DiffFileChange, SettingsFileContent, parse_unified_diff};
 use factory_workflows::{
     node_path::NodePath,
     run_hold::{ConflictFile, ConflictLane, LaneCopy, MergeConflict},
@@ -646,6 +646,49 @@ fn relabel(
     relabelled
 }
 
+/// The file of the agents' settings at `path` in `tree`, as Git has it, to put it back. `None` when
+/// the tree has no file there.
+pub(crate) fn settings_in(
+    dir: &Path,
+    tree: &str,
+    path: &str,
+    redact: impl Fn(&str) -> String,
+) -> Result<Option<SettingsFileContent>, String> {
+    let listed = run(
+        dir,
+        &["--literal-pathspecs", "ls-tree", "-l", tree, "--", path],
+        None,
+    )?;
+    let mut fields = listed.split_whitespace();
+    let (Some(mode), Some("blob"), Some(blob)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(None);
+    };
+    // Ask Git for the size before reading the blob. A selected lane
+    // can contribute a file too large for a settings snapshot.
+    let size = fields
+        .next()
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or("couldn't read the size of a settings file")?;
+    if size > factory_types::agent_settings::MAX_KEPT_FILE_BYTES {
+        return Ok(Some(SettingsFileContent::TooLarge));
+    }
+    let bytes = run_raw(dir, &["cat-file", "blob", blob])?;
+    if mode != "120000" {
+        return Ok(Some(SettingsFileContent::from_git(
+            bytes,
+            mode == "100755",
+            redact,
+        )));
+    }
+    let target = String::from_utf8(bytes).map_err(|_| "a link's target isn't text")?;
+    Ok(Some(if redact(&target) == target {
+        SettingsFileContent::Link { target }
+    } else {
+        SettingsFileContent::Sensitive
+    }))
+}
+
 /// The mode of `path` in `tree`, when it's a file there.
 fn mode_of(dir: &Path, tree: &str, path: &str) -> Option<String> {
     let listed = run(dir, &["ls-tree", tree, "--", path], None).ok()?;
@@ -747,6 +790,19 @@ pub fn remove_lane_copies(copies: &[PathBuf]) {
     }
 }
 
+/// Whether git leaves `path` out of `dir`'s trees: it's ignored there, and not tracked.
+pub(crate) fn is_ignored(dir: &Path, path: &str) -> Result<bool, String> {
+    let args = ["check-ignore", "--quiet", "--", path];
+    let out = diff_git_command(dir, &args, None)
+        .run()
+        .map_err(|err| format!("couldn't run git check-ignore: {err}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err("git check-ignore failed".to_owned()),
+    }
+}
+
 /// Where git keeps `name` (`index`) for the worktree at `dir`.
 fn git_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir.join(run(dir, &["rev-parse", "--git-path", name], None)?))
@@ -836,6 +892,27 @@ mod tests {
         let tree = tree_of(&copy.dir, &run.join("end.index"), &copy.links).unwrap();
         let changes = changes_between(&copy.dir, &copy.start, &tree).unwrap();
         (tree, changes)
+    }
+
+    #[test]
+    fn settings_from_a_merged_lane_respect_snapshot_limits_and_redaction() {
+        let path = ".mcp.json";
+        let (_temp, project, _run) = repo(&[(path, "private")]);
+        let redact = |s: &str| s.replace("private", "***");
+        assert_eq!(
+            settings_in(&project, "HEAD", path, redact).unwrap(),
+            Some(SettingsFileContent::Sensitive)
+        );
+        let file = fs::File::create(project.join(path)).unwrap();
+        file.set_len(factory_types::agent_settings::MAX_KEPT_FILE_BYTES + 1)
+            .unwrap();
+        drop(file);
+        git(&project, &["add", path]);
+        let tree = git(&project, &["write-tree"]);
+        assert_eq!(
+            settings_in(&project, &tree, path, redact).unwrap(),
+            Some(SettingsFileContent::TooLarge)
+        );
     }
 
     #[test]

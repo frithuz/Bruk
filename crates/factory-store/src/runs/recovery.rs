@@ -8,10 +8,15 @@ use super::{
     registry::runner_registry,
 };
 use factory_github::work_queue::QueueRunOutcome;
-use factory_runner_api::RunnerEvent;
+use factory_runner_api::{RunHoldReport, RunnerEvent};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
-use factory_workflow_runtime::journal::{Journal, Phase};
-use factory_workflows::{RunExecutionState, RunStatusEvent, WorkflowDef, run_hold::HeldRunRecord};
+use factory_workflow_runtime::{
+    checkpoint::HostState,
+    journal::{Journal, Phase},
+};
+use factory_workflows::{
+    RunExecutionState, RunResume, RunStatusEvent, WorkflowDef, run_hold::HeldRunRecord,
+};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -48,7 +53,14 @@ pub(super) fn keep_interrupted(
         saved.status = RunExecutionState::Paused;
         saved.view.execution_state = saved.status;
         held.interrupted.remove(&id);
-        held.runs.insert(id, HeldRun { saved, record });
+        held.runs.insert(
+            id,
+            HeldRun {
+                saved,
+                record,
+                checkpoint_waits: false,
+            },
+        );
         return;
     }
     let error = journal
@@ -154,8 +166,16 @@ fn project_saved(
     let journal=db.workflow_journal(saved.project_id,id)
         .map_err(|_|"The saved checkpoint is unreadable or incompatible. Stop this run to release its work item.")?
         .ok_or("Missing workflow checkpoint")?;
-    if journal.phase() == Phase::Held && held.runs.contains_key(id) {
-        return Ok(false);
+    if journal.phase() == Phase::Held
+        && let Some(run) = held.runs.get(id)
+    {
+        if is_current(db, &journal, &run.record) {
+            return Ok(false);
+        }
+        // Bruk quit after the run was held again, and before it saved that hold: the one it has is
+        // an earlier one, which can lack a change to the agents' settings that waits (BRUK-924).
+        log::warn!(target: "bruk::workflow",
+            "workflow.held_runs.stale_record run_id={} revision={}", id.escape_debug(), journal.revision());
     }
     let host = journal.checkpoint().host();
     if host.work_key != saved.work_key {
@@ -231,6 +251,7 @@ fn project_saved(
             id.clone(),
             HeldRun {
                 saved: saved.clone(),
+                checkpoint_waits: !host.pending_settings.is_empty() && record.resume.is_none(),
                 record,
             },
         );
@@ -255,6 +276,189 @@ fn project_saved(
     Ok(false)
 }
 
+/// The run's saved events, oldest first. `None` when they can't be read.
+fn saved_events(db: &ProjectDatabase, id: &str) -> Option<Vec<RunnerEvent>> {
+    let events = db.list_run_events(id).ok()?.into_iter();
+    events
+        .map(|event| RunnerEvent::from_history_json(&event.event_json).ok())
+        .collect()
+}
+
+fn last_hold(events: &[RunnerEvent]) -> Option<&RunHoldReport> {
+    events.iter().rev().find_map(|event| match event {
+        RunnerEvent::RunHeld { report } => Some(&**report),
+        _ => None,
+    })
+}
+
+/// Whether `record` is of the hold the run's checkpoint is at: what it last reported as it was held,
+/// with the changes to the agents' settings that still wait. Gate answers are kept later, in both.
+fn is_current(db: &ProjectDatabase, journal: &Journal, record: &HeldRunRecord) -> bool {
+    let host = journal.checkpoint().host();
+    let waiting = record.resume.iter().flat_map(RunResume::waiting_settings);
+    if !waiting.eq(&host.pending_settings)
+        // What tells that its worktree has to be checked. An older checkpoint can lack it.
+        || (host.pull_request.is_some() && record.pull_request != host.pull_request)
+    {
+        return false;
+    }
+    if host.pending_settings.is_empty() {
+        return true;
+    }
+    // Two holds can have the same pending changes but stop before different
+    // steps. Compare the most recent hold without decoding the full history.
+    let Ok(Some(event)) = db.latest_run_hold(journal.run_id()) else {
+        return true;
+    };
+    let Ok(RunnerEvent::RunHeld { mut report }) = RunnerEvent::from_history_json(&event) else {
+        return true;
+    };
+    if let (Some(saved), Some(last)) = (&record.resume, &mut report.resume) {
+        last.gate_answers.clone_from(&saved.gate_answers);
+    }
+    record.before_step == report.before
+        && record.settings_changed == report.settings_changed
+        && record.resume == report.resume
+}
+
+/// How a run is once its worker failed, by its checkpoint. Only that says a run ended: a worker can
+/// fail before it has the run, or before it saves how the run ended (BRUK-924).
+pub(super) enum AfterFailure {
+    Ended,
+    /// It waits as it did before the worker, held or paused, which these events say again.
+    Waits(Vec<RunnerEvent>),
+    /// It didn't end, or nothing can tell. It keeps its files, its work item and what waits in it
+    /// until someone recovers or stops it, as `end` says.
+    Interrupted {
+        end: Box<RunnerEvent>,
+        reason: &'static str,
+        /// The worker had taken the run over, so its checkpoint has what it went on with.
+        taken_over: bool,
+    },
+}
+
+/// What run `id` is after its worker ended with `failure`. `resume` is where the worker was to go on
+/// from, for a run that `resumed`.
+pub(super) fn after_failure(
+    db: Option<&Arc<std::sync::Mutex<ProjectDatabase>>>,
+    project: factory_types::ProjectId,
+    id: &str,
+    failure: &RunnerEvent,
+    resumed: bool,
+    resume: Option<&RunResume>,
+) -> AfterFailure {
+    let interrupted = |reason, journal: Option<&Journal>| AfterFailure::Interrupted {
+        end: Box::new(end_as(
+            failure,
+            RunExecutionState::Interrupted,
+            |why| {
+                format!(
+                    "Interrupted. Bruk couldn't confirm how far the run got, so it keeps its files and its work item. {why}"
+                )
+            },
+            journal,
+            resume,
+        )),
+        reason,
+        taken_over: journal
+            .is_some_and(|j| matches!(j.phase(), Phase::Running | Phase::Interrupted)),
+    };
+    let Some(db) = db else {
+        // Nothing starts without storage.
+        return AfterFailure::Ended;
+    };
+    let Ok(db) = db.lock() else {
+        return interrupted("storage_unavailable", None);
+    };
+    let journal = match db.workflow_journal(project, id) {
+        Ok(Some(journal)) => journal,
+        // It failed before it had one.
+        Ok(None) if !resumed => return AfterFailure::Ended,
+        Ok(None) => return interrupted("checkpoint_missing", None),
+        Err(_) => return interrupted("checkpoint_unreadable", None),
+    };
+    match journal.phase() {
+        Phase::Completed | Phase::Failed | Phase::Stopped => AfterFailure::Ended,
+        Phase::Running | Phase::Interrupted => interrupted("not_ended", Some(&journal)),
+        Phase::Paused => AfterFailure::Waits(vec![end_as(
+            failure,
+            RunExecutionState::Paused,
+            |_| "Paused. This run is saved and can resume after you quit Bruk.".into(),
+            Some(&journal),
+            resume,
+        )]),
+        Phase::Held => match still_held(&db, &journal) {
+            Some(events) => AfterFailure::Waits(events),
+            None => interrupted("history_unreadable", Some(&journal)),
+        },
+    }
+}
+
+/// `failure`, which ended a worker, as the run having stopped as `status` instead, with what it has
+/// used so far.
+fn end_as(
+    failure: &RunnerEvent,
+    status: RunExecutionState,
+    summary: impl Fn(&str) -> String,
+    journal: Option<&Journal>,
+    resume: Option<&RunResume>,
+) -> RunnerEvent {
+    let mut end = failure.clone();
+    if let RunnerEvent::RunFinished {
+        status: ended,
+        summary: text,
+        failed_step_index,
+        total_duration_ms,
+        total_tokens,
+        total_cost_micros,
+        cost_is_estimate,
+        estimated_cost_micros,
+        cost_unreported,
+        ..
+    } = &mut end
+    {
+        *ended = status;
+        *text = summary(text);
+        *failed_step_index = None;
+        let so_far = journal.map(|j| factory_runner_api::resume_info(j.checkpoint().host()));
+        if let Some(so_far) = so_far.as_ref().or(resume) {
+            *total_duration_ms = so_far.elapsed_ms;
+            *total_tokens = so_far.total_tokens;
+            *total_cost_micros = so_far.total_cost_micros;
+            *cost_is_estimate = so_far.cost_is_estimate;
+            *estimated_cost_micros = so_far.estimated_cost_micros;
+            *cost_unreported = so_far.cost_unreported;
+        }
+    }
+    end
+}
+
+/// What a run reported as it was last held, when its checkpoint, `journal`, still is there.
+fn still_held(db: &ProjectDatabase, journal: &Journal) -> Option<Vec<RunnerEvent>> {
+    let host = journal.checkpoint().host();
+    let events = saved_events(db, journal.run_id())?;
+    let mut report = last_hold(&events)?.clone();
+    as_checkpointed(&mut report.resume, host);
+    let end = events.into_iter().rev().find(|event| {
+        matches!(event, RunnerEvent::RunFinished { status, .. } if Some(*status) == host.held_reason)
+    })?;
+    Some(vec![
+        RunnerEvent::RunHeld {
+            report: Box::new(report),
+        },
+        end,
+    ])
+}
+
+/// Brings what a run reported as it was held up to date with its checkpoint, which has the gates
+/// answered since, and says which changes to the agents' settings wait.
+fn as_checkpointed(resume: &mut Option<RunResume>, host: &HostState) {
+    if let Some(resume) = resume {
+        resume.gate_answers.clone_from(&host.gate_answers);
+        resume.set_waiting_settings(host.pending_settings.iter().cloned());
+    }
+}
+
 /// Rebuild a pause from the exact same checkpoint on live delivery and restart.
 /// A paused timer may have no pending step or agent at all.
 pub(super) fn paused_record(db: &ProjectDatabase, saved: &PersistedWorkflowRun) -> Option<HeldRun> {
@@ -265,6 +469,7 @@ pub(super) fn paused_record(db: &ProjectDatabase, saved: &PersistedWorkflowRun) 
     Some(HeldRun {
         saved: saved.clone(),
         record: restore_hold(&journal, &[]).ok()?,
+        checkpoint_waits: false,
     })
 }
 
@@ -304,6 +509,10 @@ fn restore_hold(journal: &Journal, events: &[RunnerEvent]) -> Result<HeldRunReco
                 })
                 .ok_or("Missing hold details")?
         };
+    let mut resume = resume;
+    if journal.phase() == Phase::Held {
+        as_checkpointed(&mut resume, host);
+    }
     Ok(HeldRunRecord {
         task: host.task.clone(),
         work_key: host.work_key.clone(),

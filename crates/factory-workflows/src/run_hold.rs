@@ -257,9 +257,33 @@ pub struct StepSettingsChange {
     /// writing lane the step ran in (BRUK-176), which Keep and Undo act on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<PathBuf>,
+    /// The steps of other lanes that changed some of the same files, once a join merged what they
+    /// did: `change` is then all of it, as it can only be kept or undone together (BRUK-924).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<SettingsChangedBy>,
+}
+
+/// An agent step that changed the agents' settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsChangedBy {
+    pub step: String,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 impl StepSettingsChange {
+    /// Takes in `other`, a change in the same folder to some of the same files.
+    pub fn join(&mut self, other: Self) {
+        self.also.push(SettingsChangedBy {
+            step: other.step,
+            agent: other.agent,
+            lane: other.lane,
+        });
+        self.also.extend(other.also);
+        self.change.absorb(other.change);
+    }
+
     /// What holds the run for it: `"Claude changed the agents' settings in step 'Implement'"`,
     /// or in a lane, `"… in step 'Implement' of lane 'claude'"`.
     pub fn cause(&self) -> String {
@@ -276,6 +300,12 @@ impl StepSettingsChange {
         };
         if let Some(lane) = &self.lane {
             cause.push_str(&format!(" of lane '{lane}'"));
+        }
+        for by in &self.also {
+            cause.push_str(&format!(", and {} in step '{}'", by.agent, by.step));
+            if let Some(lane) = &by.lane {
+                cause.push_str(&format!(" of lane '{lane}'"));
+            }
         }
         cause
     }
@@ -337,6 +367,13 @@ pub struct RunResume {
     /// worktree would.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lane_copies: Vec<PathBuf>,
+    /// The folders whose agents' settings the step it is held before would load (BRUK-924), as the
+    /// runner found them: the run's working directory, then the copy of each writing lane the step
+    /// is in, outermost first. A change waiting in one of them is settled before the step runs.
+    /// Empty for a step that loads none and makes no lane's copy. `None` in a record an older Bruk
+    /// saved, and for a run that isn't held before a step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_dirs: Option<Vec<PathBuf>>,
     /// For a run that failed at a step that can run again (BRUK-250): what that step is. Its one
     /// position is where the run was as the step started, and going on runs the step again
     /// (Retry Step); [`Self::held_at_step`] is `Failed`.
@@ -345,6 +382,31 @@ pub struct RunResume {
 }
 
 impl RunResume {
+    /// All changes in recording order, including those in other lanes.
+    pub fn waiting_settings(&self) -> impl Iterator<Item = &StepSettingsChange> {
+        self.pending_settings.iter().chain(&self.other_settings)
+    }
+
+    /// Keep the first change in the original field for older saved runs.
+    pub fn set_waiting_settings(&mut self, changes: impl IntoIterator<Item = StepSettingsChange>) {
+        let mut changes = changes.into_iter();
+        self.pending_settings = changes.next();
+        self.other_settings = changes.collect();
+    }
+
+    /// Remove the change shown to the operator without dropping or reordering another.
+    pub fn take_settings_change(&mut self, index: usize) -> Option<StepSettingsChange> {
+        if index == 0 && self.pending_settings.is_some() {
+            let reviewed = self.pending_settings.take();
+            if !self.other_settings.is_empty() {
+                self.pending_settings = Some(self.other_settings.remove(0));
+            }
+            return reviewed;
+        }
+        let offset = index - usize::from(self.pending_settings.is_some());
+        (offset < self.other_settings.len()).then(|| self.other_settings.remove(offset))
+    }
+
     /// Whether going on runs again the step the run failed at (Retry Step, BRUK-250), rather than
     /// going on from where it was held.
     pub fn retries_failed_step(&self) -> bool {

@@ -70,4 +70,6 @@ factory-module-itsaplan.workspace = true
 factory-modules = { workspace = true, features = ["testing"] }
 # Timing jitter, which stress runs turn on (`pnpm test:stress`); off otherwise.
 factory-store = { workspace = true, features = ["testing"] }
+# Makes the database refuse a run's checkpoint, as a full disk would.
+rusqlite.workspace = true
 tempfile.workspace = true

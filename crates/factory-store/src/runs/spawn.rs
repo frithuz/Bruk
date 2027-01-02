@@ -21,10 +21,11 @@ use factory_types::{
     default_provider,
 };
 use factory_workflow_runtime::audit::{Actor, sha256};
+use factory_workflow_runtime::{checkpoint::HostState, journal::Phase};
 use factory_workflows::{
     BrukCatalog, HeldRunRecord, RecentRunStatus, RunExecutionState, RunOutcomeDot, RunResume,
-    RunStatusEvent, RunStepStatus, StepAgent, StepAgentDefaults, WorkflowDef, WorkflowRunViewData,
-    agent_steps,
+    RunStatusEvent, RunStepStatus, StepAgent, StepAgentDefaults, StepSettingsChange, WorkflowDef,
+    WorkflowRunViewData, agent_steps,
 };
 use nsh_core::prelude::*;
 
@@ -42,7 +43,7 @@ use crate::runs::cleanup::{
 };
 use crate::runs::held_back::WorkflowHold;
 use crate::runs::history;
-use crate::runs::hold::{HeldRun, hold_run};
+use crate::runs::hold::{HeldRun, Settlement, held_runs, hold_run};
 use crate::runs::registry::{
     ActiveRun, ActiveRunRecord, GateKind, PendingGate, QueueItem, ReviewGate, reserve_run_number,
     runner_registry,
@@ -50,7 +51,7 @@ use crate::runs::registry::{
 use crate::runs::view::{RunStartGate, StartGateReason, run_views};
 use crate::runs::work::{RunWork, run_name};
 use crate::secrets::{Secrets, secrets};
-use crate::shell::{ActiveView, shell};
+use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{Core, core, update_app_state};
 use crate::work_queue::auto_start::count_run_end;
 use crate::work_queue::source::spawn_working_label_update;
@@ -619,7 +620,7 @@ pub(crate) fn spawn_real_workflow_run(
     }
 
     let config = machine::prepare(&launch, None).map_err(NotStarted::Failed)?;
-    Ok(start_machine(launch, open_run_view, config))
+    Ok(start_machine(launch, open_run_view, config, None))
 }
 
 /// What a run is launched with, besides its request.
@@ -804,10 +805,7 @@ fn bind_accounts(
         .set(core.bound_holds(request.access.accounts().unwrap(), settings));
 }
 
-fn restore_accounts(
-    request: &mut WorkflowRunRequest,
-    host: &factory_workflow_runtime::checkpoint::HostState,
-) {
+fn restore_accounts(request: &mut WorkflowRunRequest, host: &HostState) {
     let core = core();
     core.with_untracked(|core| {
         project_settings().with_untracked(|state| {
@@ -929,6 +927,25 @@ pub(crate) fn held_issue_key(record: &HeldRunRecord) -> Option<String> {
 /// the same way, running that step again (Retry Step, BRUK-250): its work queue item goes back to
 /// in progress, with the issue's working label.
 pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
+    prepare_resume(held, None)?.start(None);
+    Ok(())
+}
+
+/// A held run that can go on: its project, checkpoint and folders are as they should be.
+pub(crate) struct PreparedResume {
+    held: HeldRun,
+    launch: RunLaunch,
+    config: factory_runner_api::Launch,
+    retried: bool,
+}
+
+/// Checks everything [`resume_run`] needs, without changing anything. The changes to the agents'
+/// settings that wait as it goes on are its checkpoint's, but for `settled`, the one someone just
+/// kept or undid, which has to be one of them: `held`'s record can't drop another.
+pub(crate) fn prepare_resume(
+    held: HeldRun,
+    settled: Option<&StepSettingsChange>,
+) -> Result<PreparedResume, String> {
     if crate::pause::blocked() {
         return Err(crate::pause::BLOCKED.into());
     }
@@ -1028,35 +1045,144 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
         .ok_or("No machine checkpoint for this run")
         .inspect_err(|_| refuse("missing_checkpoint"))?;
     restore_accounts(&mut launch.request, journal.checkpoint().host());
+    // A pull request's worktree is checked before anything is done in it, whatever the record says.
+    if let Some(pull_request) = &journal.checkpoint().host().pull_request {
+        launch.request.pull_request = Some(pull_request.clone());
+    }
+    let mut waiting = journal.checkpoint().host().pending_settings.clone();
+    if let Some(settled) = settled {
+        let at = waiting.iter().position(|change| change == settled);
+        let at = at.filter(|_| journal.phase() == Phase::Held);
+        waiting.remove(at.ok_or_else(|| {
+            refuse("settings_change_gone");
+            not_waiting(saved.run_number)
+        })?);
+    }
+    if let Some(resume) = &mut launch.request.resume {
+        resume.set_waiting_settings(waiting);
+    }
     let config =
         machine::prepare(&launch, Some(journal)).inspect_err(|_| refuse("machine_setup_failed"))?;
+    Ok(PreparedResume {
+        held,
+        launch,
+        config,
+        retried,
+    })
+}
 
-    let action = if retried { "retry" } else { "resume" };
-    super::audit::record(
-        &saved.id,
-        super::audit::request(action, "run")
-            .field("step_index", held.record.before_step.index.to_string()),
-    );
-    if let Some(key) = queues()
-        .with_untracked(|queues| held.queue_key(queues.work_queues.get(&saved.project_name)?))
-        && (!retried || retry_queue_item(&saved.project_name, &key, saved.run_number))
-        && let Ok(mut reg) = runner_registry().lock()
-    {
-        reg.queue_items.insert(
-            saved.id.clone(),
-            QueueItem::new(launch.db.as_ref(), &saved.project_name, &key),
-        );
+impl PreparedResume {
+    /// Whether `change` can be kept, or undone, as the run goes on: it's in the run's checkout, the
+    /// same one the record has, or in one of its lanes' copies. Undo also needs every lane still
+    /// going to have started without it, as undoing it where it was made wouldn't reach their
+    /// copies (BRUK-924).
+    pub(crate) fn check_settings(
+        &self,
+        change: &StepSettingsChange,
+        undo: bool,
+    ) -> Result<(), String> {
+        let number = self.held.saved.run_number;
+        let host = self.host()?;
+        let dir = change.dir_or(&host.working_dir);
+        let resume = self.held.record.resume.as_ref();
+        if resume.is_none_or(|resume| resume.working_dir != host.working_dir)
+            || !(dir == host.working_dir || host.lane_copies.iter().any(|copy| copy.dir == dir))
+        {
+            return Err(not_waiting(number));
+        }
+        if !undo {
+            return Ok(());
+        }
+        let lanes = crate::state::runner()
+            .lanes_with_change(&self.launch.request, host, dir, &change.change)
+            .map_err(|err| format!("Run #{number} can't undo the change: {err}"))?;
+        if lanes.is_empty() {
+            return Ok(());
+        }
+        let lanes: Vec<_> = lanes.iter().map(|lane| format!("'{lane}'")).collect();
+        Err(format!(
+            "Run #{number} can't undo the change: the files Bruk copied for the work in {} {} have it too. Keep the change, or put the files back yourself before you stop the run, which can start the next queued work.",
+            if lanes.len() == 1 { "lane" } else { "lanes" },
+            lanes.join(", ")
+        ))
     }
-    log::info!(
-        target: "bruk::workflow",
-        "workflow.run.resume_requested run_id={} run_number={} started={} retried={retried}",
-        saved.id,
-        saved.run_number,
-        held.record.resume.is_some()
-    );
-    // Keep the Inbox open for any follow-up questions after a restart.
-    start_machine(launch, !saved.view.waiting_for_answers(), config);
-    Ok(())
+
+    /// The changes to the agents' settings that still wait as it goes on.
+    #[cfg(test)]
+    pub(crate) fn waiting_settings(&self) -> Vec<&StepSettingsChange> {
+        let resume = self.launch.request.resume.iter();
+        resume.flat_map(RunResume::waiting_settings).collect()
+    }
+
+    fn host(&self) -> Result<&HostState, String> {
+        let journal = self.config.journal.as_ref();
+        let journal = journal.ok_or("No machine checkpoint for this run")?;
+        Ok(journal.checkpoint().host())
+    }
+
+    /// The revision of the checkpoint it goes on from.
+    pub(crate) fn revision(&self) -> u64 {
+        self.config.journal.as_ref().map_or(0, |j| j.revision())
+    }
+
+    /// The run's worker lock, with its folders, repository and branch as going on needs them, and
+    /// its checkpoint still the one it goes on from, to look at and change files there before
+    /// [`Self::start`]. Unlock it first.
+    pub(crate) fn claim_workspace(&self) -> Result<std::fs::File, String> {
+        let request = &self.launch.request;
+        let claim = crate::state::runner().claim_workspace(request, self.host()?)?;
+        let now = self.launch.db.as_ref().and_then(|db| {
+            let db = db.lock().ok()?;
+            db.workflow_journal_revision(request.project_id, &request.run_id)
+                .ok()
+        });
+        if now == Some(self.revision()) {
+            return Ok(claim);
+        }
+        let _ = claim.unlock();
+        Err("its checkpoint has changed. Reopen Bruk and check the run again.".into())
+    }
+
+    /// Goes on with the run. `settled` is the decision it goes on with, which is reported once the
+    /// runner has saved it.
+    pub(crate) fn start(self, settled: Option<Settlement>) {
+        let Self {
+            held,
+            launch,
+            config,
+            retried,
+        } = self;
+        let saved = &held.saved;
+        let action = if retried { "retry" } else { "resume" };
+        super::audit::record(
+            &saved.id,
+            super::audit::request(action, "run")
+                .field("step_index", held.record.before_step.index.to_string()),
+        );
+        if let Some(key) = queues()
+            .with_untracked(|queues| held.queue_key(queues.work_queues.get(&saved.project_name)?))
+            && (!retried || retry_queue_item(&saved.project_name, &key, saved.run_number))
+            && let Ok(mut reg) = runner_registry().lock()
+        {
+            reg.queue_items.insert(
+                saved.id.clone(),
+                QueueItem::new(launch.db.as_ref(), &saved.project_name, &key),
+            );
+        }
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.resume_requested run_id={} run_number={} started={} retried={retried}",
+            saved.id,
+            saved.run_number,
+            held.record.resume.is_some()
+        );
+        // Keep the Inbox open for any follow-up questions after a restart.
+        start_machine(launch, !saved.view.waiting_for_answers(), config, settled);
+    }
+}
+
+fn not_waiting(number: u32) -> String {
+    format!("Run #{number} no longer waits for this change. Reopen Bruk and check the run again.")
 }
 
 /// Takes the work queue item of issue `issue` in `project_name`, which run `run_number` failed
@@ -1108,6 +1234,7 @@ fn start_machine(
     launch: RunLaunch,
     open_run_view: bool,
     config: factory_runner_api::Launch,
+    mut settled: Option<Settlement>,
 ) -> (String, u32) {
     let record = launch.active_record();
     let RunLaunch {
@@ -1126,6 +1253,13 @@ fn start_machine(
     let pull_request = request.pull_request.clone();
     let checkout_retry = request.checkout_retry;
     let resume = request.resume.clone();
+    let resumes = config.journal.is_some();
+    // A worker can fail before saving the operator's choice, or while
+    // another lane still waits. Keep ordinary failures on their usual path.
+    let mut protects_settings = config
+        .journal
+        .as_ref()
+        .is_some_and(|journal| !journal.checkpoint().host().pending_settings.is_empty());
     // Whether Retry Step runs again the step the run failed at (BRUK-250).
     let retried = resume.as_ref().is_some_and(RunResume::retries_failed_step);
     let run_id = request.run_id.clone();
@@ -1224,10 +1358,17 @@ fn start_machine(
             let mut held_report: Option<Box<RunHoldReport>> = None;
             // Where the step it failed at started, when Retry Step can run it again (BRUK-250).
             let mut retry_report: Option<Box<RunRetryReport>> = None;
+            // The hold in this burst is the one the run had: its worker couldn't take it over.
+            let put_back = std::cell::Cell::new(false);
             // Applies one of the run's events. Once the run has ended, says so, with the worktree
             // to remove, if it goes.
             let mut apply_event = |event: RunnerEvent| -> Option<Option<RunCheckout>> {
                 work.landed(&event);
+                if matches!(event, RunnerEvent::RunResumed { .. })
+                    && let Some(settled) = settled.take()
+                {
+                    settled.accepted(&run_id, run_number);
+                }
                 let is_finished = matches!(event, RunnerEvent::RunFinished { .. });
                 if let RunnerEvent::RunFailedAtStep { report } = &event {
                     retry_report = Some(report.clone());
@@ -1237,7 +1378,8 @@ fn start_machine(
                     // Its step found its agent signed out (BRUK-117): its chats and the workflows
                     // that need it follow at once, and the agent is checked again. Other runs stop
                     // for it only once that check confirms it (BRUK-125).
-                    if report.needs_sign_in() && access.hold_for(&report.blocked.agent).is_none()
+                    // One put back as it was says nothing new about the account.
+                    if report.needs_sign_in() && !put_back.get() && access.hold_for(&report.blocked.agent).is_none()
                         && let Some(account) = access.accounts().and_then(|a| a.selected(&report.blocked.agent.provider)) {
                         account_found_signed_out(&account.id);
                     }
@@ -1566,6 +1708,7 @@ fn start_machine(
                                     settings_changed: report.settings_changed,
                                     merge_conflict: report.merge_conflict,
                                 },
+                                checkpoint_waits: false,
                             });
                         let held = if status == RunExecutionState::Paused {
                             let paused = s.core.db.as_ref()
@@ -1607,6 +1750,7 @@ fn start_machine(
                                     settings_changed: false,
                                     merge_conflict: None,
                                 },
+                                checkpoint_waits: false,
                             });
                         if record_is_ours
                             && let Some(kept) = held.as_ref().or(retryable.as_ref())
@@ -1662,6 +1806,10 @@ fn start_machine(
                         if status == RunExecutionState::Interrupted {
                             if record_is_ours {
                                 super::recovery::keep_interrupted(s.core.db.as_ref(), s.held, persisted);
+                                if let Some(item) = s.held.interrupted.get(&run_id) {
+                                    let notification = s.inbox.file_interrupted_run(item);
+                                    post_mcp_notifications(notification.into_iter().collect());
+                                }
                                 s.shell.status_message = Some(summary.clone());
                                 s.run_views.background_run_views.remove(&run_id);
                             }
@@ -1847,7 +1995,21 @@ fn start_machine(
                 None
             };
             // Each burst is on its way to the window until it has been applied (`_landing`).
-            while let Some((burst, _landing)) = events.next_batch().await {
+            while let Some((mut burst, _landing)) = events.next_batch().await {
+                // A hold and the failed attempt to save it can arrive in
+                // separate batches, including on a run's first hold.
+                protects_settings = protects_settings || burst.iter().any(|event| {
+                    matches!(event, RunnerEvent::RunHeld { report } if report.settings_changed
+                        || report.resume.as_ref().is_some_and(|r| r.waiting_settings().next().is_some()))
+                });
+                let kept = if protects_settings {
+                    keep_unended_run(
+                        history_db.as_ref(), project_id, &run_id, &mut burst, resumes, resume.as_ref(),
+                    )
+                } else {
+                    None
+                };
+                put_back.set(matches!(kept, Some(Kept::Waiting(_))));
                 // Stress runs pause a run's end before it's saved, with the burst it came in.
                 if burst
                     .iter()
@@ -1873,6 +2035,30 @@ fn start_machine(
                 let finished =
                     nsh_core::element::batch(|| burst.into_iter().find_map(&mut apply_event));
                 if let Some(worktree) = finished {
+                    match &kept {
+                        Some(Kept::Waiting(why)) => {
+                            log::warn!(target: "bruk::workflow",
+                                "workflow.run.resume_refused run_id={run_id} reason=worker_refused");
+                            let still_waits = settled.as_ref().map_or("", Settlement::still_waits);
+                            set_status_message(format!(
+                                "Run #{run_number} couldn't go on and still waits. {why}{still_waits}"
+                            ));
+                        }
+                        Some(Kept::Interrupted { reason, taken_over }) => {
+                            log::error!(target: "bruk::workflow",
+                                "workflow.run.end_unconfirmed run_id={run_id} resumed={resumes} taken_over={taken_over} reason={reason}");
+                            if *taken_over && let Some(settled) = settled.take() {
+                                settled.saved(&run_id);
+                            }
+                        }
+                        None => {}
+                    }
+                    if let Some(settled) = settled.take() {
+                        let held = held_runs().with_untracked(|held| {
+                            held.runs.contains_key(&run_id) || held.interrupted.contains_key(&run_id)
+                        });
+                        settled.refused(&run_id, held);
+                    }
                     if let Some(checkout) = worktree {
                         work.removing_worktree();
                         clean_up_finished_run_worktree(&run_id, checkout, ssh_auth_sock.clone())
@@ -1894,6 +2080,57 @@ fn start_machine(
     });
 
     launched
+}
+
+/// What a run is instead of failed, as its checkpoint doesn't say that it ended.
+enum Kept {
+    /// Held or paused as it was. Its worker couldn't go on with it, for this reason.
+    Waiting(String),
+    Interrupted {
+        reason: &'static str,
+        taken_over: bool,
+    },
+}
+
+/// When `burst` ends with a worker that failed and the run's checkpoint doesn't say the run ended,
+/// puts how the run is in place of the failure. Ending it would release its work item and its
+/// files, which the next queued work could start in with a change to the agents' settings that
+/// nobody reviewed (BRUK-924).
+fn keep_unended_run(
+    db: Option<&Arc<std::sync::Mutex<ProjectDatabase>>>,
+    project: factory_types::ProjectId,
+    run_id: &str,
+    burst: &mut Vec<RunnerEvent>,
+    resumes: bool,
+    resume: Option<&RunResume>,
+) -> Option<Kept> {
+    use super::recovery::{AfterFailure, after_failure};
+    let (at, why) = burst
+        .iter()
+        .enumerate()
+        .find_map(|(at, event)| match event {
+            RunnerEvent::RunFinished {
+                status: RunExecutionState::Failed,
+                summary,
+                ..
+            } => Some((at, summary.clone())),
+            _ => None,
+        })?;
+    match after_failure(db, project, run_id, &burst[at], resumes, resume) {
+        AfterFailure::Ended => None,
+        AfterFailure::Waits(events) => {
+            burst.splice(at..=at, events);
+            Some(Kept::Waiting(why))
+        }
+        AfterFailure::Interrupted {
+            end,
+            reason,
+            taken_over,
+        } => {
+            burst[at] = *end;
+            Some(Kept::Interrupted { reason, taken_over })
+        }
+    }
 }
 
 /// Has a run's work done ([`RunWork::done`]) once dropped.

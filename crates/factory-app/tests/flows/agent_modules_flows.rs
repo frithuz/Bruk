@@ -9,6 +9,7 @@
 mod accounts_queue;
 mod agent_editor;
 mod artifacts;
+mod pending_settings;
 mod recovery;
 mod version_pins;
 

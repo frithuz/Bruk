@@ -5286,6 +5286,235 @@ fn a_first_join_stops_the_held_agent_at_its_original_index_and_continues_once() 
     }
 }
 
+/// A change waiting in the files a writing lane's copy would be made from is settled before the
+/// copy is made, even when the lane's first step isn't an agent's (BRUK-924). Undo in the folder it
+/// was made in then leaves it nowhere: the lane's agent never loads it, and the join works.
+#[test]
+fn a_waiting_settings_change_is_settled_before_a_lane_copies_it() {
+    const SETTINGS: &str = ".claude/settings.json";
+    for (undo, signs_out, nested) in [
+        (true, true, false),
+        (true, false, false),
+        (false, false, false),
+        (true, false, true),
+    ] {
+        let case = format!("undo={undo} signs_out={signs_out} nested={nested}");
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let writes = writes_once(SETTINGS, "{\"hooks\": {}}", WritesBy::Edit);
+        let saw = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&saw);
+        let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+            lock(&seen).push(session_dir(turn).join(SETTINGS).exists());
+            writes(turn)
+        });
+        let (host, rec) = fake_host(temp.path(), caps(), script);
+        let work = vec![
+            shell("prepare", "next", "echo docs > docs.txt"),
+            agent_step("next", "done", None, "Carry on", &[]),
+        ];
+        let change = agent_step("change", "review", None, "Change things", &[]);
+        let nodes = if nested {
+            let mut inner = parallel("inner", "done", "all", vec![("docs", work)]);
+            inner.1["states"]["merge"]["invoke"]["input"]["block"] =
+                json!("outer/workers/a/inner/workers");
+            vec![parallel(
+                "outer",
+                "done",
+                "all",
+                vec![("a", vec![change, gate("review", "inner"), inner])],
+            )]
+        } else {
+            vec![
+                change,
+                gate("review", "checks"),
+                parallel("checks", "done", "all", vec![("docs", work)]),
+            ]
+        };
+        let mut req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+        let access = req.access.clone();
+        let events = run_with(req.clone(), |control, event| {
+            if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+                if signs_out {
+                    access.set(claude_held(true));
+                }
+                assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+            }
+        });
+        let (status, error, _, _) = run_finished(&events);
+        let expected = if signs_out {
+            RunExecutionState::NeedsSignIn
+        } else {
+            RunExecutionState::SettingsChanged
+        };
+        assert_eq!(status, expected, "{case}: {error:?}");
+        let report = held(&events);
+        assert_eq!(report.before.title, "Shell prepare", "{case}");
+        assert_eq!(report.settings_changed, !signs_out, "{case}");
+        let mut resume = report.resume.unwrap();
+        let pending = resume.pending_settings.take().expect("the change waits");
+        let made_in = pending.dir_or(&repo).to_path_buf();
+        let (dirs, copies) = if nested {
+            (
+                vec![repo.clone(), made_in.clone()],
+                vec!["lane-outer-workers-a".to_owned()],
+            )
+        } else {
+            (vec![repo.clone()], vec![])
+        };
+        assert_eq!(resume.settings_dirs, Some(dirs), "{case}");
+        assert_eq!(lane_copies_in(&req.runtime_root), copies, "{case}");
+        if undo {
+            pending.change.undo(&made_in).unwrap();
+        }
+
+        req.access.set(BTreeMap::new());
+        req.resume = Some(resume);
+        let events = run_with(req, |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::Succeeded, "{case}: {error:?}");
+        assert_eq!(rec.prompt_texts(), ["Change things", "Carry on"], "{case}");
+        assert_eq!(*lock(&saw), [false, !undo], "{case}");
+        assert_eq!(repo.join(SETTINGS).exists(), !undo, "{case}");
+        assert_eq!(
+            fs::read_to_string(repo.join("docs.txt")).unwrap(),
+            "docs\n",
+            "{case}"
+        );
+    }
+}
+
+/// An agent only the module host knows is off comes before a change that waits (BRUK-924): the run
+/// is frozen with the change kept, and asks about it once the module is back, before the agent
+/// starts.
+#[test]
+fn a_module_the_host_has_off_comes_before_a_waiting_settings_change() {
+    const SETTINGS: &str = ".claude/settings.json";
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script = writes_once(SETTINGS, "{}", WritesBy::Edit);
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = module_request(
+        &repo,
+        vec![
+            agent_step("change", "review", None, "Change things", &[]),
+            gate("review", "next"),
+            agent_step("next", "done", None, "Carry on", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req.clone(), |control, event| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            host.set_module_enabled("bruk.fake-claude", false).unwrap();
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    let report = held(&events);
+    assert_eq!(report.before.title, "Step next");
+    assert!(!report.settings_changed);
+    assert!(report.hold.cause.contains("turned off"), "{report:?}");
+    let resume = report.resume.unwrap();
+    assert!(resume.pending_settings.is_some());
+    assert_eq!(resume.settings_dirs, Some(vec![repo.clone()]));
+
+    host.set_module_enabled("bruk.fake-claude", true).unwrap();
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
+    assert!(held(&events).settings_changed);
+    assert_eq!(rec.prompt_texts(), ["Change things"]);
+}
+
+/// With lanes running at once, a run is held before the step that was about to start, not the
+/// oldest one outstanding, and its record says whose copy that step works in, even beside a lane
+/// whose copy's name reads like it (BRUK-924).
+#[test]
+fn a_hold_beside_a_running_lane_records_the_held_steps_own_folders() {
+    const SETTINGS: &str = ".claude/settings.json";
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(
+        temp.path(),
+        caps(),
+        writes_once(SETTINGS, "{}", WritesBy::Edit),
+    );
+    let (lost, release) = (temp.path().join("lost"), temp.path().join("release"));
+    let wait = |file: &Path| format!("while [ ! -f '{}' ]; do sleep 0.02; done", file.display());
+    let mut check = agent_step("check", "done", None, "Check docs", &[]);
+    check.1["invoke"]["input"]["model"] = json!("m2");
+    let nodes = vec![parallel(
+        "checks",
+        "done",
+        "all",
+        vec![
+            (
+                "docs-check",
+                vec![
+                    agent_step("change", "busy", None, "Change settings", &[]),
+                    shell("busy", "next", &wait(&release)),
+                    agent_step("next", "done", None, "Next", &[]),
+                ],
+            ),
+            ("docs", vec![shell("start", "check", &wait(&lost)), check]),
+        ],
+    )];
+    let mut req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+    let access = req.access.clone();
+    let events = run_with(req.clone(), |control, event| {
+        if matches!(event, RunnerEvent::StepStarted { step_id, .. } if step_id == "busy") {
+            let hold = claude_held(false).into_values().next().unwrap();
+            let agent = StepAgent {
+                provider: AgentProviderId::from_static("claude"),
+                model: Some("m2".into()),
+            };
+            access.set(BTreeMap::from([(agent, hold)]));
+            fs::write(&lost, "").unwrap();
+        }
+        crate::tests::release_during_hold(control, event, "busy", &release);
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    let report = held(&events);
+    assert_eq!(report.before.path, path("checks/workers/docs/check/check"));
+    let resume = report.resume.unwrap();
+    let root = req.runtime_root.clone();
+    let copy = |lane: &str| root.join(format!("lane-checks-workers-{lane}"));
+    assert_eq!(resume.settings_dirs, Some(vec![repo.clone(), copy("docs")]));
+    let pending = resume.pending_settings.as_ref().unwrap();
+    assert_eq!(pending.dir, Some(copy("docs-check")));
+
+    // Resume goes on in `docs`, and the other lane asks before its own next agent step. `busy`
+    // ended meanwhile, so it isn't the step the run says it goes on from.
+    req.access.set(BTreeMap::new());
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    let resumed = events.iter().find_map(|event| match event {
+        RunnerEvent::RunResumed {
+            step_index,
+            node_path,
+            ..
+        } => Some((*step_index, node_path)),
+        _ => None,
+    });
+    assert_eq!(resumed, Some((report.before.index, &report.before.path)));
+    assert_eq!(started_paths(&events)[0], report.before.path.to_string());
+    assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
+    let report = held(&events);
+    assert_eq!(
+        report.before.path,
+        path("checks/workers/docs-check/next/next")
+    );
+    assert_eq!(
+        report.resume.unwrap().settings_dirs,
+        Some(vec![repo, copy("docs-check")])
+    );
+    assert_eq!(rec.prompt_texts(), ["Change settings", "Check docs"]);
+}
+
 /// A change to the agents' settings a lane made that nobody kept or undid comes in at the join,
 /// and holds the run before its next agent step after the block, naming the lane.
 #[test]
@@ -5345,6 +5574,70 @@ fn a_settings_change_the_join_brings_in_holds_the_run_before_the_next_agent_step
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
     assert_eq!(rec.prompt_texts(), ["Change things", "After"]);
     assert!(!repo.join(".claude/settings.json").exists());
+}
+
+/// Two lanes that changed the same settings file are asked about once, as it merged: the next agent
+/// starts with all of it or none of it (BRUK-924).
+#[test]
+fn lanes_that_changed_one_settings_file_are_asked_about_together() {
+    const SETTINGS: &str = ".claude/settings.json";
+    const START: &str = "a\nb\nc\nd\ne\n";
+    for undo in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::write(repo.join(SETTINGS), START).unwrap();
+        init_repo(&repo);
+        let saw = Arc::new(Mutex::new(String::new()));
+        let seen = Arc::clone(&saw);
+        let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+            let dir = session_dir(turn);
+            let file = dir.join(SETTINGS);
+            if dir.ends_with("lane-checks-workers-a") {
+                fs::write(file, START.replace('a', "left")).unwrap();
+            } else if dir.ends_with("lane-checks-workers-b") {
+                fs::write(file, START.replace('e', "right")).unwrap();
+            } else {
+                *lock(&seen) = fs::read_to_string(file).unwrap();
+            }
+            turn.send(AgentEvent::message("Done."));
+            turn.send(AgentEvent::MessageBoundary);
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        });
+        let (host, rec) = fake_host(temp.path(), caps(), script);
+        let lane = |id: &str| vec![agent_step(id, "done", None, "Change it", &[])];
+        let nodes = vec![
+            parallel(
+                "checks",
+                "after",
+                "all",
+                vec![("a", lane("left")), ("b", lane("right"))],
+            ),
+            agent_step("after", "done", None, "After", &[]),
+        ];
+        let mut req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+        let events = run_with(req.clone(), |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::SettingsChanged, "{error:?}");
+        let report = held(&events);
+        for part in ["'Step left' of lane 'a'", "'Step right' of lane 'b'"] {
+            assert!(report.hold.cause.contains(part), "{}", report.hold.cause);
+        }
+        let mut resume = report.resume.unwrap();
+        assert!(resume.other_settings.is_empty());
+        let pending = resume.pending_settings.take().unwrap();
+        let merged = "left\nb\nc\nd\nright\n";
+        assert_eq!(fs::read_to_string(repo.join(SETTINGS)).unwrap(), merged);
+        if undo {
+            pending.change.undo(&repo).unwrap();
+        }
+        req.resume = Some(resume);
+        let events = run_with(req, |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+        assert_eq!(*lock(&saw), if undo { START } else { merged });
+        assert_eq!(rec.prompt_texts().len(), 3);
+    }
 }
 
 #[test]

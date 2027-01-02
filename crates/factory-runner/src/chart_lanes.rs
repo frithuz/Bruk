@@ -118,6 +118,40 @@ impl ChartLanes {
         }
     }
 
+    /// Checks that lanes read from a checkpoint are this run's own before anything is looked at or
+    /// written in them: in its folder `root` and its `checkout`, with no copy but those the
+    /// checkpoint lists in `copies` (BRUK-924).
+    pub(crate) fn check_folders(
+        &mut self,
+        root: &Path,
+        checkout: &Path,
+        copies: &[LaneCopy],
+    ) -> Result<(), String> {
+        let own = self.copies();
+        if self.blocks.is_empty() && own.is_empty() {
+            // Nothing is there yet. Copies go in the run's folder as it is now.
+            self.root = root.to_path_buf();
+        }
+        let is_copy = |dir: &Path| own.iter().any(|copy| copy.dir == dir);
+        let is_own = |dir: &Path| dir == checkout || is_copy(dir);
+        let fits = self.root == root
+            && self.checkout == checkout
+            && own.iter().all(|copy| {
+                factory_runner_api::is_run_lane(root, &copy.dir)
+                    && copies.iter().any(|listed| listed.dir == copy.dir)
+            })
+            && self.blocks.values().all(|block| {
+                let conflict = block.merge.as_ref().and_then(|merge| merge.conflict());
+                is_own(&block.parent) && conflict.is_none_or(|c| c.dir == block.parent)
+            })
+            && self.active.iter().all(|job| is_own(&job.dir));
+        if fits {
+            Ok(())
+        } else {
+            Err("The saved lane folders aren't this run's own.".into())
+        }
+    }
+
     pub(crate) fn set_redactor(&mut self, redactor: &SecretRedactor) {
         self.redactor = redactor.clone();
     }
@@ -154,6 +188,91 @@ impl ChartLanes {
             });
         }
         Ok(())
+    }
+
+    /// The folders a step in `lanes` works in or takes its files from: the run's checkout, then
+    /// the copy of each writing lane, outermost first. Also whether starting the step would first
+    /// make a lane's copy of the last one.
+    pub(crate) fn workspaces(&self, lanes: &[Lane]) -> (Vec<PathBuf>, bool) {
+        let mut dirs = vec![self.checkout.clone()];
+        for lane in lanes.iter().filter(|lane| lane.writes) {
+            let copy = self
+                .blocks
+                .get(&lane.block)
+                .filter(|block| block.visit == lane.visit)
+                .and_then(|block| block.copies.get(&lane.id));
+            let Some(copy) = copy else {
+                return (dirs, true);
+            };
+            dirs.push(copy.dir.clone());
+        }
+        (dirs, false)
+    }
+
+    /// The lanes still going that undoing `change` in `dir` would leave with it, or unable to merge.
+    /// Their copies come from `dir`, at any depth, and don't have its files as they were before it,
+    /// or their block started from `dir` with the change, which a merge then expects to find there.
+    /// Only a checkpoint an older Bruk saved has them: a change is settled before a copy is made of
+    /// it. A copy that can't be checked is an error.
+    pub(crate) fn with_change(
+        &self,
+        dir: &Path,
+        change: &factory_types::AgentSettingsChange,
+    ) -> Result<Vec<String>, String> {
+        let mut from = vec![dir];
+        let mut found = vec![];
+        // A block's path sorts before those of the blocks within its lanes.
+        for block in self.blocks.values().filter(|block| block.merge.is_none()) {
+            if !from.contains(&block.parent.as_path()) {
+                continue;
+            }
+            let mut without = vec![];
+            for (id, copy) in &block.copies {
+                if block.stopped.contains(id) {
+                    continue;
+                }
+                from.push(&copy.dir);
+                let differing = change
+                    .differing_in(&copy.dir)
+                    .map_err(|err| format!("the copy of lane '{id}' can't be checked: {err}"))?;
+                let lanes = if differing.is_empty() {
+                    &mut without
+                } else {
+                    &mut found
+                };
+                lanes.push(id.clone());
+            }
+            if !without.is_empty() && block.parent == dir && self.undo_moves_start(block, change)? {
+                found.extend(without);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether `block`'s parent still is as the block started, as its merge needs, and undoing
+    /// `change` there would end that. What git ignores is in no tree, so it doesn't count.
+    fn undo_moves_start(
+        &self,
+        block: &Block,
+        change: &factory_types::AgentSettingsChange,
+    ) -> Result<bool, String> {
+        let Some(start) = &block.start else {
+            return Ok(false);
+        };
+        let differing = change.differing_in(&block.parent)?;
+        if differing.is_empty() {
+            return Ok(false);
+        }
+        let scratch = self.root.join("undo.index");
+        if lanes::tree_of(&block.parent, &scratch, &[])? != *start {
+            return Ok(false);
+        }
+        for path in differing {
+            if !lanes::is_ignored(&block.parent, path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn begin(

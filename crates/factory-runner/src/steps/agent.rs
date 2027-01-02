@@ -2853,6 +2853,7 @@ fn note_settings_change(
         change.files.len(),
     );
     Some(StepSettingsChange {
+        also: vec![],
         step: step.name.clone(),
         agent: label,
         change,
@@ -3312,6 +3313,7 @@ mod tests {
             .unwrap();
         let host = HostState {
             pending_settings: vec![StepSettingsChange {
+                also: vec![],
                 step: "Implement".to_owned(),
                 agent: "Test".to_owned(),
                 change,

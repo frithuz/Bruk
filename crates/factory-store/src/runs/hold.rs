@@ -45,13 +45,20 @@
 //! back as they were before that step and then goes on, and Stop Run, which leaves them as they
 //! are. Keep and Undo are offered once nothing else holds it. A change a step made in the copy a
 //! parallel block's writing lane works in names the lane, and Keep and Undo act on that copy
-//! (BRUK-176).
+//! (BRUK-176). A run held for an agent or model instead, while such a change waits, asks about the
+//! change once the agent is back when the step it is held before would load it, and else says that
+//! it waits and offers Resume. Restart Fresh isn't offered while any change waits (BRUK-924).
 //!
 //! And a run whose parallel block's lanes changed files in ways that conflict, at the block's end
 //! (BRUK-176): its banner names the files and the lanes, and offers Keep <lane>'s version for each
 //! lane that changed one, which puts that lane's version of the files it changed in place, then
 //! goes on; Resume, once people have resolved the conflicts themselves; and Stop Run. Resume with
 //! conflict markers still in a file holds it again, for the files that still have them.
+
+mod settings;
+pub(crate) use settings::Settlement;
+use settings::settings_message;
+pub use settings::{keep_held_run_settings, undo_held_run_settings};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -99,6 +106,9 @@ pub(crate) struct HeldRun {
     pub(crate) saved: PersistedWorkflowRun,
     /// What it keeps to go on from where it stopped, or to start again.
     pub(crate) record: HeldRunRecord,
+    /// Its checkpoint has a change to the agents' settings waiting that `record` lacks, or can't be
+    /// read to say that it hasn't: no fresh run is offered then either (BRUK-924).
+    pub(crate) checkpoint_waits: bool,
 }
 
 impl HeldRun {
@@ -166,11 +176,13 @@ impl HeldRun {
         }
     }
 
-    /// What it is held as now: frozen, or needing sign-in, as what keeps it from going on says;
-    /// as it was held, once nothing does.
+    /// Show an access problem first. Once it's resolved, the run may still need a settings decision.
     pub(crate) fn live_state(&self, core: &Core) -> RunExecutionState {
-        self.locked_step(core)
-            .map_or(self.saved.status, |(_, lock)| lock_state(&lock))
+        match self.locked_step(core) {
+            Some((_, lock)) => lock_state(&lock),
+            None if self.needs_settings_review() => RunExecutionState::SettingsChanged,
+            None => self.saved.status,
+        }
     }
 
     /// Whether it timed out at its step, rather than stopping before it (BRUK-116).
@@ -197,34 +209,14 @@ impl HeldRun {
         }
     }
 
-    /// The run as it goes on once someone keeps what its step changed in the agents' settings
-    /// (Keep), or puts those files back as they were before that step (Undo): no longer waiting
-    /// for the change (BRUK-154). An error says what couldn't be put back, and the run waits as
-    /// it was.
-    pub(crate) fn settle_settings(&self, undo: bool) -> Result<HeldRun, String> {
-        let mut run = self.clone();
-        let resume = run.record.resume.as_mut();
-        let Some((pending, working_dir)) = resume.and_then(|resume| {
-            let pending = resume.pending_settings.take()?;
-            // One made in a writing lane's copy is undone there (BRUK-176).
-            let dir = pending.dir_or(&resume.working_dir).to_path_buf();
-            Some((pending, dir))
-        }) else {
-            return Err(format!(
-                "Run #{} has no change to the agents' settings to keep or undo",
-                self.saved.run_number
-            ));
+    /// Why it can't go on while step `step` can't run for `lock`, and what gives it back, without
+    /// suggesting a fresh run while a change to the agents' settings waits.
+    fn locked_message(&self, step: &str, lock: &ChatLock) -> String {
+        let held_at = match self.held_at() {
+            HeldAt::Before if self.settings_wait() => HeldAt::SettingsChanged,
+            held_at => held_at,
         };
-        if undo {
-            pending.change.undo(&working_dir).map_err(|problems| {
-                format!(
-                    "Run #{} couldn't undo the change: {problems}",
-                    self.saved.run_number
-                )
-            })?;
-        }
-        run.record.settings_changed = false;
-        Ok(run)
+        held_message(&self.record.before_step.title, step, lock, held_at)
     }
 
     /// The agent of the step it is held at or before, as people read it.
@@ -241,17 +233,24 @@ impl HeldRun {
         let started = self.record.resume.is_some();
         let held_at = self.held_at();
         let retries_step = held_at.retries_step();
+        let settings_wait = self.settings_wait();
+        let review = self.reviewed_settings();
         if held_at == HeldAt::Checkout {
             return HeldRunBanner {
                 run_id: self.saved.id.clone(),
                 state: self.saved.status,
                 message: format!(
-                    "{} After fixing the problem, choose Retry Checkout to fetch both branches again. If the worktree path is occupied, save its files and choose Restart Fresh for a new path.",
-                    self.saved.summary
+                    "{} After fixing the problem, choose Retry Checkout to fetch both branches again.{}",
+                    self.saved.summary,
+                    if settings_wait {
+                        ""
+                    } else {
+                        " If the worktree path is occupied, save its files and choose Restart Fresh for a new path."
+                    }
                 ),
                 action: None,
                 can_resume: true,
-                offers_restart_fresh: true,
+                offers_restart_fresh: !settings_wait,
                 retries_checkout: true,
                 retries_step: false,
                 settings_diffs: Vec::new(),
@@ -345,49 +344,54 @@ impl HeldRun {
                 offers_keep_or_undo: false,
                 keep_lane_versions: Vec::new(),
             },
-            None if held_at == HeldAt::SettingsChanged => HeldRunBanner {
+            None if let Some(pending) = review => HeldRunBanner {
                 run_id: self.saved.id.clone(),
-                state: self.saved.status,
-                message: settings_message(before, self.record.pending_settings()),
+                state: RunExecutionState::SettingsChanged,
+                message: settings_message(before, pending),
                 action: None,
                 can_resume: false,
                 // A fresh run in the same checkout would load the change too.
                 offers_restart_fresh: false,
                 retries_checkout: false,
                 retries_step: false,
-                settings_diffs: self
-                    .record
-                    .pending_settings()
-                    .map(|pending| pending.change.diffs())
-                    .unwrap_or_default(),
+                settings_diffs: pending.change.diffs(),
                 offers_keep_or_undo: true,
                 keep_lane_versions: Vec::new(),
             },
             None => HeldRunBanner {
                 run_id: self.saved.id.clone(),
                 state: self.saved.status,
-                message: if AgentHold::is_session_model(&self.saved.summary) {
-                    // The account's models don't show what the session found (BRUK-909).
-                    format!(
-                        "{}. Resume tries step '{before}' again, or restart it fresh with a model its agent offers.",
-                        self.saved.summary
-                    )
-                } else if AgentHold::is_session_not_reopened(&self.saved.summary) {
-                    format!(
-                        "{}. Resume tries again and keeps the step's session, or restart the run fresh.",
-                        self.saved.summary
-                    )
-                } else if started {
-                    format!(
-                        "Everything this run needs is reachable again. Resume to go on from step '{before}', or restart it fresh."
-                    )
-                } else {
-                    "Everything this run needs is reachable again. Resume to start it, or restart it fresh."
-                        .to_owned()
+                message: {
+                    let or_restart = |restart| if settings_wait { "" } else { restart };
+                    let resumes = if AgentHold::is_session_model(&self.saved.summary) {
+                        // The account's models don't show what the session found (BRUK-909).
+                        format!(
+                            "{}. Resume tries step '{before}' again{}.",
+                            self.saved.summary,
+                            or_restart(", or restart it fresh with a model its agent offers")
+                        )
+                    } else if AgentHold::is_session_not_reopened(&self.saved.summary) {
+                        format!(
+                            "{}. Resume tries again and keeps the step's session{}.",
+                            self.saved.summary,
+                            or_restart(", or restart the run fresh")
+                        )
+                    } else if started {
+                        format!(
+                            "Everything this run needs is reachable again. Resume to go on from step '{before}'{}.",
+                            or_restart(", or restart it fresh")
+                        )
+                    } else {
+                        format!(
+                            "Everything this run needs is reachable again. Resume to start it{}.",
+                            or_restart(", or restart it fresh")
+                        )
+                    };
+                    self.with_waiting_settings(resumes)
                 },
                 action: None,
                 can_resume: true,
-                offers_restart_fresh: true,
+                offers_restart_fresh: !settings_wait,
                 retries_checkout: false,
                 retries_step: false,
                 settings_diffs: Vec::new(),
@@ -396,14 +400,19 @@ impl HeldRun {
             },
             // A sign-out a step or chat found that the agent's check can't verify stands until
             // people try again, which Retry Step (or Resume) is (BRUK-157).
-            Some((step, lock)) if lock.is_refused() && held_at != HeldAt::SettingsChanged => {
+            Some((step, lock)) if lock.is_refused() && review.is_none() => {
+                let message = self.locked_message(&step.title, &lock);
                 HeldRunBanner {
                     run_id: self.saved.id.clone(),
                     state: lock_state(&lock),
-                    message: held_message(before, &step.title, &lock, held_at),
+                    message: if retries_step {
+                        message
+                    } else {
+                        self.with_waiting_settings(message)
+                    },
                     action: None,
                     can_resume: true,
-                    offers_restart_fresh: !retries_step,
+                    offers_restart_fresh: !retries_step && !settings_wait,
                     retries_checkout: false,
                     retries_step,
                     settings_diffs: Vec::new(),
@@ -414,14 +423,12 @@ impl HeldRun {
             Some((step, lock)) => HeldRunBanner {
                 run_id: self.saved.id.clone(),
                 state: lock_state(&lock),
-                message: held_message(before, &step.title, &lock, held_at),
+                message: self.locked_message(&step.title, &lock),
                 action: lock.action(),
                 can_resume: false,
-                // A run held at its step offers Retry Step and Stop Run only, and one held for a
-                // change to the agents' settings doesn't start fresh in the same checkout either.
-                offers_restart_fresh: !retries_step
-                    && held_at != HeldAt::SettingsChanged
-                    && lock.offers_start_fresh(),
+                // A run held at its step offers Retry Step and Stop Run only, and one with a
+                // change to the agents' settings waiting doesn't start fresh either.
+                offers_restart_fresh: !retries_step && !settings_wait && lock.offers_start_fresh(),
                 retries_checkout: false,
                 retries_step,
                 settings_diffs: Vec::new(),
@@ -484,6 +491,9 @@ impl HeldRun {
             why_text: why.clone(),
             deadline_badge: None,
             timeout_footer: match self.held_at() {
+                HeldAt::Checkout if self.settings_wait() => {
+                    "Retry checkout or stop the run.".to_owned()
+                }
                 HeldAt::Checkout => "Retry checkout, restart fresh or stop the run.".to_owned(),
                 HeldAt::SettingsChanged => {
                     "Clears once you keep or undo the change, or stop the run.".to_owned()
@@ -494,6 +504,9 @@ impl HeldRun {
                 }
                 held_at if held_at.retries_step() => {
                     "Clears once the step is retried or the run is stopped.".to_owned()
+                }
+                _ if self.settings_wait() => {
+                    "Clears once the run goes on or is stopped.".to_owned()
                 }
                 _ => "Clears once the run is resumed, restarted or stopped.".to_owned(),
             },
@@ -547,29 +560,6 @@ fn conflict_message(conflict: &factory_workflows::MergeConflict) -> String {
         "{cause}. Keep one lane's version of the files it changed, or resolve the conflicts yourself in {}, then Resume: the run goes on after the block.",
         conflict.dir.display()
     )
-}
-
-/// What a run held before step `before` for a change to the agents' settings says, naming the
-/// step that changed them and the files, and what Keep and Undo do.
-fn settings_message(
-    before: &str,
-    pending: Option<&factory_workflows::StepSettingsChange>,
-) -> String {
-    let instructions = format!(
-        "No later session loads them until you agree. Keep goes on from step '{before}' with the change; Undo puts those files back as they were before that step, then goes on."
-    );
-    let Some(pending) = pending else {
-        return format!("An earlier step changed the agents' settings. {instructions}");
-    };
-    let cause = pending.cause();
-    let message = if pending.change.files.is_empty() {
-        format!(
-            "{cause}. Review the settings before step '{before}'. Keep continues with the current settings. Undo restores any changes Bruk could check, then continues."
-        )
-    } else {
-        format!("{cause}: {}. {instructions}", pending.change.listed())
-    };
-    pending.change.with_limit_notes(message)
 }
 
 /// The state a run held for `lock` is in.
@@ -636,25 +626,40 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
             ),
         };
     }
+    // A fresh run could load a change to the agents' settings that still waits (BRUK-924).
+    let or_restart = |alone, or_fresh| {
+        if held_at == HeldAt::SettingsChanged {
+            alone
+        } else {
+            or_fresh
+        }
+    };
     let fix = match lock {
         ChatLock::Frozen(FrozenChat::UnavailableAccount { .. }) => {
             "Restore access or change accounts before resuming."
         }
-        ChatLock::Frozen(FrozenChat::NotAdded(_)) => "Add it to resume, or restart fresh.",
-        ChatLock::Frozen(FrozenChat::ModuleOff { .. }) => {
-            "Turn the module on to resume, or restart fresh."
+        ChatLock::Frozen(FrozenChat::NotAdded(_)) => {
+            or_restart("Add it to resume.", "Add it to resume, or restart fresh.")
         }
-        ChatLock::Frozen(FrozenChat::NoModule(_)) => {
-            "Settings \u{203a} Modules says why a module didn't load. Or restart fresh."
-        }
-        ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
-            "Resume once it offers the model again, or restart fresh with a model it offers."
-        }
+        ChatLock::Frozen(FrozenChat::ModuleOff { .. }) => or_restart(
+            "Turn the module on to resume.",
+            "Turn the module on to resume, or restart fresh.",
+        ),
+        ChatLock::Frozen(FrozenChat::NoModule(_)) => or_restart(
+            "Settings \u{203a} Modules says why a module didn't load.",
+            "Settings \u{203a} Modules says why a module didn't load. Or restart fresh.",
+        ),
+        ChatLock::Frozen(FrozenChat::ModelGone { .. }) => or_restart(
+            "Resume once it offers the model again.",
+            "Resume once it offers the model again, or restart fresh with a model it offers.",
+        ),
         ChatLock::Frozen(FrozenChat::ModelUnverified { .. }) => {
             "Check it on its page in Settings \u{203a} Providers to resume."
         }
         // Only a chat is saved with an agent id Bruk can't read.
-        ChatLock::Frozen(FrozenChat::UnreadableAgent { .. }) => "Restart fresh.",
+        ChatLock::Frozen(FrozenChat::UnreadableAgent { .. }) => {
+            or_restart("Stop the run.", "Restart fresh.")
+        }
         ChatLock::NeedsSignIn { reason, .. } => match reason {
             SignInNeeded::SignedOut => {
                 "Sign in on its page in Settings \u{203a} Providers to resume."
@@ -663,7 +668,10 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
                 "Install it on its page in Settings \u{203a} Providers to resume."
             }
             SignInNeeded::Installing => "This run can resume once it's installed.",
-            SignInNeeded::Refused => "Resume once that's fixed, or restart fresh.",
+            SignInNeeded::Refused => or_restart(
+                "Resume once that's fixed.",
+                "Resume once that's fixed, or restart fresh.",
+            ),
         },
     };
     if step == before {
@@ -688,18 +696,18 @@ pub struct HeldRunBanner {
     /// Everything it needs is reachable again, so Resume goes on from where it stopped.
     pub can_resume: bool,
     /// Restart Fresh is offered: not while an agent it needs is signed out, nor for a run held at
-    /// its step.
+    /// its step, nor while a change to the agents' settings waits for Keep or Undo.
     pub offers_restart_fresh: bool,
     /// The run is held at its step, which timed out (BRUK-116) or found its agent signed out
     /// (BRUK-117), so Resume runs that step again: Retry Step.
     pub retries_step: bool,
     /// Retry Checkout starts this run again from a fresh fetch.
     pub retries_checkout: bool,
-    /// For a run held for a change to the agents' settings (BRUK-154): how each file changed, as
+    /// For a run that offers Keep and Undo (BRUK-154): how each file of that change changed, as
     /// the Diff tab shows a file.
     pub settings_diffs: Vec<DiffFileChange>,
-    /// Keep and Undo are offered in place of Resume: the run waits for a change to the agents'
-    /// settings, and nothing else holds it.
+    /// Keep and Undo are offered in place of Resume: the step the run is held before would load a
+    /// change to the agents' settings, and nothing else holds it.
     pub offers_keep_or_undo: bool,
     /// For a run held for a merge conflict (BRUK-176): the lanes whose versions of the files that
     /// conflict it offers to keep (Keep <lane>'s version), by id, in lane order.
@@ -735,7 +743,12 @@ impl HeldRuns {
             runs.into_iter()
                 .map(|(mut saved, record)| {
                     saved.view.work_key = saved.work_key.clone();
-                    (saved.id.clone(), HeldRun { saved, record })
+                    let run = HeldRun {
+                        saved,
+                        record,
+                        checkpoint_waits: false,
+                    };
+                    (run.saved.id.clone(), run)
                 })
                 .collect()
         };
@@ -759,6 +772,13 @@ impl HeldRuns {
         log::info!(target: "bruk::workflow", "workflow.held_runs.loaded held={} retryable={}", held.runs.len(), held.failed.len());
         if let Some(db) = db.as_ref() {
             super::recovery::discover(db, &mut held);
+            // Discovery checks each hold against its checkpoint. If discovery
+            // failed, a run can still be here with only its saved hold.
+            if held.recovery_read_failed {
+                for run in held.runs.values_mut() {
+                    run.check_checkpoint(db);
+                }
+            }
         } else {
             held.recovery_read_failed = true;
         }
@@ -893,12 +913,59 @@ fn held_run_item_id(run_id: &str) -> String {
 }
 
 impl Inbox {
+    /// Brings held run `run`'s Inbox item, if it has one, up to date with what it offers.
+    fn refresh_held_run(&mut self, run: &HeldRun) {
+        let now = run.attention_request();
+        if let Some(item) = self.inbox.pending.iter_mut().find(|r| r.id == now.id) {
+            *item = now;
+        }
+    }
+
     /// Files `run`'s Inbox item, unless it has one, and returns the notification to post for it.
     pub(crate) fn file_held_run(
         &mut self,
         run: &HeldRun,
     ) -> Option<nsh_core::notifications::Notification> {
         self.file_saved_request(run.attention_request())
+    }
+
+    /// Files interrupted run `item`'s Inbox item, in place of the one it had while it was held.
+    pub(crate) fn file_interrupted_run(
+        &mut self,
+        item: &super::recovery::Interrupted,
+    ) -> Option<nsh_core::notifications::Notification> {
+        let run = &item.saved;
+        let why = item.error.as_ref().unwrap_or(&run.summary).clone();
+        let title = format!("Run #{} was interrupted", run.run_number);
+        let state = run.status.label().to_owned();
+        let id = held_run_item_id(&run.id);
+        self.inbox.pending.retain(|pending| pending.id != id);
+        self.file_saved_request(AttentionRequest {
+            id,
+            kind: AttentionRequestKind::Setup,
+            agent: default_provider(),
+            project_name: run.project_name.clone(),
+            workflow_name: run.workflow_name.clone(),
+            context_label: super::run_context(&run.workflow_name, run.work_key.as_ref()),
+            run_number: run.run_number,
+            machine_name: "This Mac".to_owned(),
+            inbox_title: title.clone(),
+            inbox_subtitle: why.clone(),
+            menubar_title: format!("{} · {title}", run.project_name),
+            menubar_subtitle: format!("{} #{}", run.workflow_name, run.run_number),
+            waiting_minutes: 0,
+            past_reminder_threshold: false,
+            status_pill: state.clone(),
+            why_text: why.clone(),
+            deadline_badge: None,
+            timeout_footer: "Open the run to check its last saved work, or stop it.".into(),
+            note_placeholder: String::new(),
+            body: AttentionRequestBody::RunHeld(RunHeldDetail {
+                run_id: run.id.clone(),
+                state_label: state,
+                message: why,
+            }),
+        })
     }
 
     pub(crate) fn file_saved_request(
@@ -1135,39 +1202,10 @@ pub(crate) fn file_held_run_items(
     db: Option<&ProjectDatabase>,
 ) {
     for item in held.interrupted.values() {
-        let run = &item.saved;
         if let Some(journal) = &item.journal {
-            inbox.restore_questions(run, journal);
+            inbox.restore_questions(&item.saved, journal);
         }
-        let why = item.error.as_ref().unwrap_or(&run.summary).clone();
-        let title = format!("Run #{} was interrupted", run.run_number);
-        let state = run.status.label().to_owned();
-        let _ = inbox.file_saved_request(AttentionRequest {
-            id: held_run_item_id(&run.id),
-            kind: AttentionRequestKind::Setup,
-            agent: default_provider(),
-            project_name: run.project_name.clone(),
-            workflow_name: run.workflow_name.clone(),
-            context_label: super::run_context(&run.workflow_name, run.work_key.as_ref()),
-            run_number: run.run_number,
-            machine_name: "This Mac".to_owned(),
-            inbox_title: title.clone(),
-            inbox_subtitle: why.clone(),
-            menubar_title: format!("{} · {title}", run.project_name),
-            menubar_subtitle: format!("{} #{}", run.workflow_name, run.run_number),
-            waiting_minutes: 0,
-            past_reminder_threshold: false,
-            status_pill: state.clone(),
-            why_text: why.clone(),
-            deadline_badge: None,
-            timeout_footer: "Open the run to check its last saved work, or stop it.".into(),
-            note_placeholder: String::new(),
-            body: AttentionRequestBody::RunHeld(RunHeldDetail {
-                run_id: run.id.clone(),
-                state_label: state,
-                message: why,
-            }),
-        });
+        let _ = inbox.file_interrupted_run(item);
     }
     for run in held.runs.values() {
         let journal = db.and_then(|db| {
@@ -1342,8 +1380,9 @@ pub fn resume_held_run(run_id: &str) {
         return;
     };
     let held_at = run.held_at();
-    // A run held for a change to the agents' settings goes on through Keep or Undo (BRUK-154).
-    if held_at == HeldAt::SettingsChanged {
+    // A run whose next step would load a change to the agents' settings goes on through Keep or
+    // Undo (BRUK-154).
+    if run.needs_settings_review() {
         log::warn!(target: "bruk::workflow",
             "workflow.run.resume_refused run_id={run_id} reason=settings_decision_needed");
         return;
@@ -1357,7 +1396,7 @@ pub fn resume_held_run(run_id: &str) {
     {
         log::warn!(target: "bruk::workflow",
             "workflow.run.resume_refused run_id={run_id} reason=agent_locked state={:?}", lock_state(&lock));
-        let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
+        let message = run.locked_message(&step.title, &lock);
         shell().update(|shell| shell.status_message = Some(message));
         return;
     }
@@ -1454,93 +1493,26 @@ pub fn keep_held_run_lane_version(run_id: &str, lane: &str) {
     );
 }
 
-/// Goes on with held run `run_id`, held for what a step changed in the agents' settings, hooks or
-/// rules (BRUK-154), with the change: Keep.
-pub fn keep_held_run_settings(run_id: &str) {
-    settle_held_run_settings(run_id, false);
-}
-
-/// Puts back the files a step of held run `run_id` changed in the agents' settings, hooks or rules
-/// as they were before that step, then goes on with the run (BRUK-154): Undo.
-pub fn undo_held_run_settings(run_id: &str) {
-    settle_held_run_settings(run_id, true);
-}
-
-fn settle_held_run_settings(run_id: &str, undo: bool) {
-    if crate::pause::refuse_start() {
-        return;
-    }
-    let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
-        return;
-    };
-    if run.held_at() != HeldAt::SettingsChanged {
-        return;
-    }
-    let held_at = run.held_at();
-    run.try_kept_sign_outs_again();
-    let locked = core().with_untracked(|core| run.locked_step(core));
-    if let Some((step, lock)) = locked {
-        log::warn!(target: "bruk::workflow",
-            "workflow.run.resume_refused run_id={run_id} reason=agent_locked state={:?}", lock_state(&lock));
-        let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
-        shell().update(|shell| shell.status_message = Some(message));
-        return;
-    }
-    let run_number = run.saved.run_number;
-    use super::audit;
-    audit::record(
-        run_id,
-        audit::request("settings_decision", "hold")
-            .field("choice", if undo { "undo" } else { "keep" }),
-    );
-    let settled = match run.settle_settings(undo) {
-        Ok(settled) => settled,
-        Err(err) => {
-            log::warn!(
-                target: "bruk::workflow",
-                "workflow.run.settings_undo_failed run_id={run_id}"
-            );
-            shell().update(|shell| shell.status_message = Some(err));
-            return;
+/// Held run `run_id`, compared with its checkpoint again: a fresh run could load a change to the
+/// agents' settings that waits only there. What the run view and its Inbox item offer follows.
+fn recheck_held_run(run_id: &str) -> Option<HeldRun> {
+    let mut run = held_runs().with_untracked(|held| held.runs.get(run_id).cloned())?;
+    let before = run.checkpoint_waits;
+    if let Some(db) = core().with_untracked(|core| core.db.clone()) {
+        match db.lock() {
+            Ok(db) => run.check_checkpoint(&db),
+            Err(_) => run.checkpoint_waits = true,
         }
-    };
-    log::info!(
-        target: "bruk::workflow",
-        "workflow.run.settings_settled run_id={run_id} run_number={run_number} undo={undo}"
-    );
-    let (outcome, status) = if undo {
-        (
-            "Undid the change",
-            run.record
-                .pending_settings()
-                .expect("settled pending settings")
-                .change
-                .with_limit_notes(format!("Undo finished and run #{run_number} resumed.")),
-        )
-    } else {
-        (
-            "Kept the change",
-            format!("Kept the agents' settings change and resumed run #{run_number}"),
-        )
-    };
-    match resume_run(settled) {
-        Ok(()) => {
-            let mut closed = None;
-            batch(|| {
-                held_runs().update(|held| {
-                    held.runs.remove(run_id);
-                });
-                inbox().update(|inbox| closed = inbox.settle_held_run(run_id, outcome));
-                shell().update(|shell| {
-                    shell.status_message = Some(status);
-                });
+    }
+    if run.checkpoint_waits != before {
+        batch(|| {
+            held_runs().update(|held| {
+                held.runs.insert(run_id.to_owned(), run.clone());
             });
-            close_notifications(closed.into_iter().collect());
-        }
-        Err(err) => {
-            shell().update(|shell| shell.status_message = Some(err));
-        }
+            inbox().update(|inbox| inbox.refresh_held_run(&run));
+        });
     }
+    Some(run)
 }
 
 /// Starts a new run of held run `run_id`'s workflow with the inputs it was started with, for the
@@ -1550,39 +1522,52 @@ pub fn restart_held_run_fresh(run_id: &str) {
     if crate::pause::refuse_start() {
         return;
     }
-    let Some((project, keys, workflow, prior)) = held_runs().with_untracked(|held| {
-        let run = held.runs.get(run_id)?;
-        // Older records only carry the primary work key.
-        let mut keys = run.record.input_keys.clone();
-        keys.extend(run.record.work_key.clone());
-        Some((
-            run.saved.project_name.clone(),
-            keys,
-            run.saved.workflow_id.clone(),
-            run.saved
-                .view
-                .accounts
-                .as_ref()
-                .map(RunAccounts::choices)
-                .unwrap_or_default(),
-        ))
-    }) else {
+    let Some(run) = recheck_held_run(run_id) else {
         return;
     };
+    if run.settings_wait() {
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.restart_fresh_refused run_id={run_id} reason=settings_decision_needed");
+        set_status_message(
+            "Review the pending agent settings before restarting. A fresh run could load them without your approval.",
+        );
+        return;
+    }
+    let HeldRun { saved, record, .. } = run;
+    // Older records only carry the primary work key.
+    let mut keys = record.input_keys.clone();
+    keys.extend(record.work_key.clone());
+    let accounts = saved.view.accounts.as_ref();
+    let prior = accounts.map(RunAccounts::choices).unwrap_or_default();
+    let (project, workflow) = (saved.project_name, saved.workflow_id);
     let id = run_id.to_owned();
     crate::manual_start::request_with_accounts(
         project,
         keys,
         workflow,
         prior,
-        move |_, choices| restart_confirmed(&id, choices),
+        move |_, choices| restart_confirmed(&id, &record, choices),
     );
 }
 
-fn restart_confirmed(run_id: &str, choices: AccountChoices) {
-    let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
+/// Restarts held run `run_id` once the accounts are confirmed, which can be much later: only as it
+/// was held then (`asked`), and with no change to the agents' settings waiting (BRUK-924).
+pub(crate) fn restart_confirmed(run_id: &str, asked: &HeldRunRecord, choices: AccountChoices) {
+    let Some(run) = recheck_held_run(run_id) else {
         return;
     };
+    let waits = run.settings_wait();
+    if waits || run.record != *asked {
+        let reason = if waits {
+            "settings_decision_needed"
+        } else {
+            "hold_changed"
+        };
+        log::warn!(target: "bruk::workflow",
+            "workflow.run.restart_fresh_refused run_id={run_id} reason={reason}");
+        set_status_message("The run changed. Open it and check what it needs.");
+        return;
+    }
     let saved = &run.saved;
     use super::audit;
     audit::record(run_id, audit::request("restart_fresh", "run"));
@@ -2061,3 +2046,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod settings_tests;

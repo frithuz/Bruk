@@ -116,7 +116,7 @@ pub(crate) fn resume_recovered(
         view: Some(view),
     };
     let config = prepare(&launch, Some(journal))?;
-    start_machine(launch, true, config);
+    start_machine(launch, true, config, None);
     Ok(())
 }
 

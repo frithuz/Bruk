@@ -1,4 +1,5 @@
 use super::*;
+use factory_workflow_runtime::execution::Lane;
 
 pub fn agents(
     request: &WorkflowRunRequest,
@@ -32,13 +33,23 @@ pub(super) fn preflight(
     for agent in &ahead {
         if let Some(hold) = request.access.hold_for(&agent.agent) {
             let mut report = preflight_hold(&[], agent.clone(), hold, ahead);
-            if let Some(first) = session.execution.pending().first() {
+            if let Some(first) = next_work(session, host) {
                 report.before = before(host, first, history::pending_title(session, first));
             }
             return Ok(Some(Box::new(report)));
         }
     }
     Ok(None)
+}
+
+/// The oldest step outstanding that runs next. A result that came in while the run was held or paused
+/// is settled first, so its step isn't the one.
+pub(super) fn next_work<'s>(session: &'s Session, host: &HostState) -> Option<&'s Work> {
+    let pending = session.execution.pending();
+    pending
+        .iter()
+        .find(|work| !host.buffered.iter().any(|(id, _)| *id == work.id))
+        .or(pending.first())
 }
 
 fn before(host: &HostState, work: &Work, title: String) -> HeldStep {
@@ -54,6 +65,43 @@ fn before(host: &HostState, work: &Work, title: String) -> HeldStep {
 }
 
 impl Driver<'_> {
+    /// The parallel lanes around `id`'s step, outermost first.
+    pub(super) fn lane_stack(&self, id: &WorkId) -> Result<Vec<Lane>, String> {
+        let request = self.env.request;
+        self.session.execution.lane_stack_with(id, |name| {
+            let sandbox = name
+                .and_then(|name| request.catalog.resolve_agent(name).ok())
+                .and_then(|agent| agent.sandbox)
+                .unwrap_or(request.default_sandbox);
+            sandbox == factory_types::ProjectSandboxMode::ReadOnly
+        })
+    }
+
+    /// The folders a change to the agents' settings has to be settled in before `work` starts in
+    /// `lanes`: those an agent step would load them from, or those a lane's copy would take them
+    /// from, whatever its first step is.
+    fn settings_dirs(&self, work: &Work, lanes: &[Lane]) -> Vec<PathBuf> {
+        let (dirs, makes_copy) = self.lanes.workspaces(lanes);
+        if makes_copy || work.src == "bruk.agent" {
+            dirs
+        } else {
+            vec![]
+        }
+    }
+
+    /// [`Self::settings_dirs`] for the step at `path` the run is held before, for its record.
+    pub(super) fn held_settings_dirs(&self, path: &NodePath) -> Option<Vec<PathBuf>> {
+        let execution = &self.session.execution;
+        let work = execution.pending().iter().find(|w| w.id.path == *path)?;
+        if matches!(
+            execution.descriptor(&work.id).ok()?.operation,
+            Operation::Merge | Operation::VerifyResolution | Operation::AwaitStops
+        ) {
+            return Some(vec![]);
+        }
+        Some(self.settings_dirs(work, &self.lane_stack(&work.id).ok()?))
+    }
+
     pub(super) fn workspace_hold(
         &self,
         work: &Work,
@@ -82,37 +130,49 @@ impl Driver<'_> {
     pub(super) fn check_access(
         &self,
         work: &Work,
-        env: &StepEnv<'_>,
+        lanes: &[Lane],
     ) -> Result<Option<Box<RunHeldAt>>, String> {
-        if let Some(held) = preflight(env.request, &self.session, &self.host)? {
+        let request = self.env.request;
+        if let Some(mut held) = preflight(request, &self.session, &self.host)? {
+            // With lanes running at once, the oldest step outstanding can be another lane's.
+            held.before = before(&self.host, work, self.title(work));
             return Ok(Some(held));
         }
+        let dirs = self.settings_dirs(work, lanes);
+        let settings = self.host.pending_settings.iter().find(|change| {
+            let dir = change.dir_or(&self.env.working_dir);
+            dirs.iter().any(|loaded| loaded == dir)
+        });
         if work.src != "bruk.agent" {
-            return Ok(None);
+            let Some(change) = settings else {
+                return Ok(None);
+            };
+            let mut held = self.workspace_hold(work, change.cause())?;
+            held.settings_changed = true;
+            return Ok(Some(held));
         }
         let step = dispatch::arguments::<AgentTaskStepDef>(work, &self.title(work))
             .map_err(|e| e.to_string())?;
-        let blocked = agent_defaults(env.request)
+        let blocked = agent_defaults(request)
             .agent_step(&step)
             .ok_or("Unknown agent")?;
-        let settings = self.host.pending_settings.iter().find(|change| {
-            let dir = change.dir_or(&self.env.working_dir);
-            dir == env.working_dir || dir == self.env.working_dir
+        // An agent that can't be used comes first, also when only the module host knows: the change
+        // is asked about once it's back.
+        let unavailable = request.access.hold_for(&blocked.agent).or_else(|| {
+            request
+                .agent_modules
+                .not_provided(&blocked.agent.provider)
+                .map(|why| not_provided_hold(&why))
         });
-        let why = settings
-            .map(|s| AgentHold {
+        let settings = settings.filter(|_| unavailable.is_none());
+        let why = unavailable.or_else(|| {
+            settings.map(|s| AgentHold {
                 needs_sign_in: false,
                 cause: s.cause(),
             })
-            .or_else(|| env.request.access.hold_for(&blocked.agent))
-            .or_else(|| {
-                env.request
-                    .agent_modules
-                    .not_provided(&blocked.agent.provider)
-                    .map(|why| not_provided_hold(&why))
-            });
+        });
         let Some(hold) = why else { return Ok(None) };
-        let mut report = preflight_hold(&[], blocked, hold, agents(env.request, &self.session)?);
+        let mut report = preflight_hold(&[], blocked, hold, agents(request, &self.session)?);
         report.before = before(&self.host, work, self.title(work));
         report.settings_changed = settings.is_some();
         Ok(Some(Box::new(report)))

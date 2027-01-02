@@ -330,6 +330,7 @@ pub fn resume_info(host: &HostState) -> RunResume {
         other_settings: host.pending_settings.iter().skip(1).cloned().collect(),
         gate_answers: host.gate_answers.clone(),
         lane_copies: host.lane_copies.iter().map(|c| c.dir.clone()).collect(),
+        settings_dirs: None,
         failed_step: None,
     }
 }

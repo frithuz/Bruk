@@ -132,6 +132,7 @@ fn execute(
         .resume
         .as_ref()
         .is_some_and(RunResume::retries_failed_step);
+    let mut settings_before = 0;
     let (mut session, mut host, mut journal) = if let Some(journal) = journal {
         journal.verify()?;
         let saved = journal.checkpoint();
@@ -149,6 +150,11 @@ fn execute(
         }
         let session = saved.restore(&registry)?;
         let mut host = saved.host().clone();
+        if host.pull_request.is_some() {
+            // Whether its worktree needs checking is the checkpoint's to say.
+            request.pull_request.clone_from(&host.pull_request);
+        }
+        settings_before = host.pending_settings.len();
         if let Some(accounts) = &host.accounts {
             if Some(accounts) != request.access.accounts() {
                 return Err("The saved account selection has changed. Reopen the run.".into());
@@ -177,12 +183,7 @@ fn execute(
                     host.gate_answers.insert(gate.clone(), answer.clone());
                 }
             }
-            host.pending_settings = resume
-                .pending_settings
-                .iter()
-                .chain(&resume.other_settings)
-                .cloned()
-                .collect();
+            host.pending_settings = resume.waiting_settings().cloned().collect();
         }
         host.held_reason = None;
         request.validate_workspace(&host)?;
@@ -299,13 +300,17 @@ fn execute(
     host.diff_base_snapshot = checkout.diff_base.snapshot.clone();
     if resumed {
         journal.commit(&session, &host, Phase::Running, &*store, &[])?;
+        // A decision takes one change off the list, and nothing else does.
+        log::info!(target:"bruk::workflow",
+            "workflow.machine.resume_accepted run_id={} revision={} settings_before={settings_before} settings_after={}",
+            request.run_id.escape_debug(), journal.revision(), host.pending_settings.len());
     }
     for (id, answer) in &host.gate_answers {
         control.keep_gate_decision(id, GateDecision::from(answer));
     }
     let diagram = history::diagram(&session, &registry)?;
     if resumed && request.resume.is_some() {
-        let first = session.execution.pending().first();
+        let first = controls::next_work(&session, &host);
         let index = first
             .and_then(|w| {
                 host.rows
@@ -387,7 +392,10 @@ fn execute(
     };
     let mut lanes = match host.lane_state.take() {
         Some(saved) => {
-            serde_json::from_value(saved).map_err(|e| format!("Invalid lane workspace: {e}"))?
+            let mut lanes: ChartLanes = serde_json::from_value(saved)
+                .map_err(|e| format!("Invalid lane workspace: {e}"))?;
+            lanes.check_folders(&root, &host.working_dir, &host.lane_copies)?;
+            lanes
         }
         None => ChartLanes::new(root, host.working_dir.clone()),
     };
@@ -491,6 +499,7 @@ impl Driver<'_> {
                 let mut r = resume_info(&self.host);
                 r.next_step_index = h.before.index;
                 r.held_at_step = h.step_status();
+                r.settings_dirs = self.held_settings_dirs(&h.before.path);
                 r
             });
             let report = RunHoldReport {
