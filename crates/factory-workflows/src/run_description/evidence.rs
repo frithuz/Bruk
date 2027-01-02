@@ -76,6 +76,7 @@ impl Description {
         }
         let mut previous = HashMap::<usize, usize>::new();
         let mut intervals = Vec::new();
+        let mut returns = HashSet::new();
         for (i, v) in self.visits.iter_mut().enumerate() {
             let record = v.record(view);
             let waiting = record
@@ -117,10 +118,13 @@ impl Description {
             if let Some(index) = v.record
                 && let Some(prior) = previous.insert(v.step, index)
                 && let Some(chart) = &view.chart
+                && let Some((reason, attempt)) =
+                    reason(chart, taken, &view.facts.tries[prior], t, |p| {
+                        first.get(p).is_some_and(|&i| i <= prior)
+                    })
             {
-                v.returned_by = reason(chart, taken, &view.facts.tries[prior], t, |p| {
-                    first.get(p).is_some_and(|&i| i <= prior)
-                });
+                v.returned_by = reason;
+                returns.extend(attempt);
             }
             for (n, interval) in t.intervals.iter().enumerate() {
                 if interval.wait.is_some() {
@@ -137,6 +141,11 @@ impl Description {
                 if end > start.tick_ms {
                     intervals.push((start.segment, start.tick_ms, end, i));
                 }
+            }
+        }
+        for visit in &mut self.visits {
+            if let VisitId::Attempt(id) = &visit.id {
+                visit.consequence.sent_back = returns.contains(id.as_str());
             }
         }
         // The longest open interval witnesses every overlap in a segment.
@@ -236,15 +245,16 @@ fn ends_in_failure(scope: &Diagram, edge: &Edge) -> bool {
     false
 }
 
-fn reason(
+fn reason<'a>(
     chart: &Diagram,
-    taken: &[Taken],
+    taken: &'a [Taken],
     prior: &TryRecord,
     t: &TryRecord,
     seen: impl Fn(&NodePath) -> bool,
-) -> Option<String> {
+) -> Option<(Option<String>, Option<&'a str>)> {
     let slice = taken.get(prior.route_start?..t.route_start?)?;
     let mut decision = None;
+    let mut attempt = None;
     // Find the first recorded decision between these visits in the
     // same lane or an enclosing scope. Unconditional hops aren't causes.
     for event in slice {
@@ -276,6 +286,7 @@ fn reason(
             .filter(|e| e.trigger == edge.trigger && e.invoke_id == edge.invoke_id)
             .count();
         if alternatives > 1 || edge.guard.is_some() || edge.trigger == "onError" {
+            attempt = event.attempt.as_deref();
             if let Some(words) = edge.route_words() {
                 decision = Some(format!("{} — {words}", card.title));
             } else if let [target] = edge.targets.as_slice()
@@ -294,7 +305,7 @@ fn reason(
             .iter()
             .any(|target| seen(&qualify(&event.frame, target)))
         {
-            return decision;
+            return Some((decision, attempt.or(event.attempt.as_deref())));
         }
     }
     None

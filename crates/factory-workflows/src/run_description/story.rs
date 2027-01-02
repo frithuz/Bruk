@@ -1,6 +1,8 @@
 //! Plain language over recorded visits and the saved configuration.
 //! Build text and addresses together. A renderer need never locate an
 //! occurrence by matching its title or a phrase in a paragraph.
+mod summary;
+
 use super::{Description, Status, StepKey, View, Visit, VisitId, upcoming::Next};
 use crate::{NodePath, RunExecutionState as State};
 
@@ -83,6 +85,7 @@ impl Paragraph {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Story {
     pub past: Paragraph,
+    pub expandable: bool,
     pub now: Paragraph,
     pub next: Paragraph,
     pub past_range: Option<(i64, i64)>,
@@ -319,6 +322,9 @@ impl Description {
                 story.say(another(v));
             }
 
+            if !passed && let Some(choice) = &v.consequence.choice {
+                story.say(format!(" (choice {})", quoted(choice)));
+            }
             if let Some(reason) = &v.returned_by {
                 story.say(format!(" (retry reason — {reason})"));
             }
@@ -508,6 +514,10 @@ impl Description {
     }
 
     pub fn story(&self, view: &View, now_ms: i64) -> Story {
+        self.story_with_history(view, now_ms, false)
+    }
+
+    pub fn story_with_history(&self, view: &View, now_ms: i64, expanded: bool) -> Story {
         let past = self
             .visits
             .iter()
@@ -524,8 +534,12 @@ impl Description {
             .iter()
             .filter_map(|v| v.record(view)?.intervals.last().map(|i| i.start.unix_ms))
             .min();
+        let summary = self.summarize_history(view, &past);
         Story {
-            past: self.past(view, &past),
+            expandable: summary.is_some(),
+            past: summary
+                .filter(|_| !expanded)
+                .unwrap_or_else(|| self.past(view, &past)),
             now: self.now(view, &current, now_ms),
             next: self.future(view),
             past_range: start.zip(end).filter(|(start, end)| start <= end),

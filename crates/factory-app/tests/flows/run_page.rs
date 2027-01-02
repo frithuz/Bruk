@@ -898,3 +898,40 @@ fn a_future_link_follows_its_visit_and_a_removed_link_returns_to_the_section() {
     assert!(!app.screen().matches(running).unwrap());
     assert!(app.has_focus_ring("id:rp-right-now-heading"));
 }
+
+#[test]
+fn long_story_expands_at_the_same_position_and_stays_open_on_return() {
+    let mut run = fixture(1);
+    run.steps = (0..100)
+        .map(|n| RunStepDetail {
+            title: format!("Incident number {n}"),
+            number: n + 1,
+            node_path: format!("items/incident{n}").parse().unwrap(),
+            status: if n % 3 == 0 {
+                RunStepStatus::Skipped
+            } else {
+                RunStepStatus::Done
+            },
+            ..Default::default()
+        })
+        .collect();
+    let dir = setup(run);
+    let mut app = start(&dir);
+    let toggle = "id:rp-whole-story";
+    let links = "id:rp-so-far-step";
+    app.wait_for("Show the whole story").unwrap();
+    assert_eq!(app.screen().count(links).unwrap(), 4);
+    app.tab_to(toggle);
+    let start = Layout::of(app.screen()).edges(toggle).top;
+    app.press_key("space").unwrap();
+    app.wait_for("Show the short story").unwrap();
+    assert!(app.has_focus_ring(toggle));
+    assert_eq!(Layout::of(app.screen()).edges(toggle).top, start);
+    assert_eq!(app.screen().count(links).unwrap(), 100);
+    app.press_key("mod+2").unwrap();
+    app.press_key("mod+1").unwrap();
+    app.wait_for("Show the short story").unwrap();
+    assert_eq!(app.screen().count(links).unwrap(), 100);
+    app.press(toggle).unwrap();
+    assert_eq!(app.screen().count(links).unwrap(), 4);
+}

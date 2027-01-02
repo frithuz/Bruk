@@ -68,9 +68,13 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
             now.set(current_unix_millis());
         }
     });
+    let id = page.id.get_untracked();
+    let expanded = signal(nav::recall(&id, |m| m.folds.contains("story")));
     let story = computed(move || {
-        page.description
-            .with(|d| page.run.with(|r| d.story(r, now.get())))
+        page.description.with(|d| {
+            page.run
+                .with(|r| d.story_with_history(r, now.get(), expanded.get()))
+        })
     });
     let reading = links::Reading::track(page, story);
     remembered_scroll(&page.id.get_untracked(), "story")
@@ -82,6 +86,44 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
                 .pt(px(10.))
                 .pb(px(24.))
                 .gap(px(7.))
+                .child(when(
+                    move || story.with(|s| s.expandable),
+                    move || {
+                        let id = id.clone();
+                        let title = move || {
+                            if expanded.get() {
+                                "Show the short story"
+                            } else {
+                                "Show the whole story"
+                            }
+                        };
+                        button()
+                            .test_id("rp-whole-story")
+                            .self_start()
+                            .ml(px(12.))
+                            .p(px(4.))
+                            .rounded(px(5.))
+                            .hover(|s| s.bg(palette::sidebar_hover_bg()))
+                            .expanded(move || Some(expanded.get()))
+                            .accessibility_label(move || Some(SharedString::from(title())))
+                            .on_press(move || {
+                                let show = !expanded.get();
+                                nav::remember(&id, |m| {
+                                    if show {
+                                        m.folds.insert("story".into());
+                                    } else {
+                                        m.folds.remove("story");
+                                    }
+                                });
+                                expanded.set(show);
+                            })
+                            .child(
+                                text(title)
+                                    .text_size(px(14.))
+                                    .text_color(palette::accent_text()),
+                            )
+                    },
+                ))
                 .child(section(page, story, Band::Past, reading.clone()))
                 .child(section(page, story, Band::Current, reading.clone()))
                 .child(section(page, story, Band::Next, reading.clone())),

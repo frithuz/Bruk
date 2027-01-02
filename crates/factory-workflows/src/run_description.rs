@@ -58,6 +58,8 @@ pub struct Visit {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Consequence {
     pub adverse: bool,
+    /// This particular decision led back to previously visited work.
+    pub sent_back: bool,
     pub route: Option<String>,
     pub exit_code: Option<i64>,
     pub choice: Option<String>,

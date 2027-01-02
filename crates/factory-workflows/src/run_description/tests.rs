@@ -263,6 +263,22 @@ fn implement_feature_groups_the_repair_and_repeated_reviewers_at_their_full_path
             .unwrap()
             .contains("one repair")
     );
+    let brief = described.story(&view, 45);
+    let whole = described.story_with_history(&view, 45, true);
+    assert!(brief.expandable);
+    assert!(
+        brief
+            .past
+            .text()
+            .contains("Build it, tests first — 3 completed, 1 sent work back"),
+        "{brief:?}"
+    );
+    assert!(brief.past.text().contains("one repair"), "{brief:?}");
+    assert_eq!(
+        whole.past.words.iter().filter(|w| w.link.is_some()).count(),
+        11
+    );
+    assert!(brief.past.words.iter().filter(|w| w.link.is_some()).count() <= 4);
     for step in &described.steps[2..] {
         assert_eq!(step.visits.len(), 2);
         assert!(step.part.is_some());
@@ -446,7 +462,14 @@ fn use_measured_overlap_not_adjacency_and_join_consecutive_work_by_actor() {
     end(&mut r, 0, "first", 30, Status::Done);
     start(&mut r, 1, "second", 40, None);
     end(&mut r, 1, "second", 50, Status::Done);
-    assert_eq!(story(&r), "Codex wrote the fix and wrote the fix again.");
+    assert!(story(&r).contains("finished on the second try"));
+    assert_eq!(
+        Description::from_view(&r)
+            .story_with_history(&r, 600, true)
+            .past
+            .text(),
+        "Codex wrote the fix and wrote the fix again."
+    );
 }
 
 #[test]
@@ -475,4 +498,82 @@ fn missing_or_awkward_words_fall_back_to_the_title_and_you_takes_are() {
     assert!(!d.headline(&r).text.contains("DO THIS"));
     r.chart = None;
     assert!(d.story(&r, 500).now.text().contains("Implement fix"));
+}
+
+#[test]
+fn a_hundred_incidents_keep_the_latest_reason_and_expand_to_every_decision() {
+    let mut view = View::default();
+    for i in 0..100 {
+        let mut row = agent(&format!("group/step{i}"), "Maker");
+        row.status = [
+            Status::Done,
+            Status::Skipped,
+            Status::Failed,
+            Status::Stopped,
+        ][i % 4];
+        row.title = format!("Check {i}");
+        if row.status == Status::Failed {
+            row.transcript.push(Entry::Failure {
+                record: None,
+                message: format!("Problem {i}"),
+            });
+        }
+        view.steps.push(row);
+    }
+    let mut d = Description::from_view(&view);
+    for (i, v) in d.visits.iter_mut().enumerate().step_by(4) {
+        v.consequence.choice = Some(format!("Answer {i}"));
+        v.consequence.sent_back = true;
+    }
+    let brief = d.story(&view, 0);
+    let text = brief.past.text();
+    assert!(brief.expandable);
+    assert!(text.starts_with("Earlier — 24 completed, 24 failed, 24 skipped, 24 stopped, 24 sent work back, 24 decisions"), "{text}");
+    assert!(text.contains("Problem 94"), "{text}");
+    assert!(!text.contains("Answer 92"));
+    assert!(text.contains("Answer 96"));
+    assert_eq!(
+        brief.past.words.iter().filter(|w| w.link.is_some()).count(),
+        4
+    );
+    let full = d.story_with_history(&view, 0, true);
+    let ids: Vec<_> = full
+        .past
+        .words
+        .iter()
+        .filter_map(|w| w.link.as_ref().map(|l| l.target.clone()))
+        .collect();
+    assert_eq!(
+        ids,
+        d.visits
+            .iter()
+            .map(|v| story::Target::Try(v.id.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(full.past.text().matches("Answer ").count(), 25);
+    assert_eq!(full.now, brief.now);
+}
+
+#[test]
+fn third_try_keeps_both_failed_checks_in_the_tally() {
+    let mut view = View::default();
+    for i in 0..3 {
+        if i != 0 {
+            let mut fix = agent("repair/work", "Maker");
+            fix.title = "Repair".into();
+            fix.status = Status::Done;
+            view.steps.push(fix);
+        }
+        let mut row = agent("tests/run", "Tests");
+        row.title = "The tests".into();
+        row.status = if i == 2 { Status::Done } else { Status::Failed };
+        view.steps.push(row);
+    }
+    let mut d = Description::from_view(&view);
+    d.visits[4].consequence.route = Some("The tests pass".into());
+    let s = d.story(&view, 0);
+    assert!(s.past.text().contains("passed on the third try"), "{s:?}");
+    assert!(s.past.text().contains("2 failed"));
+    assert!(s.past.text().contains("Repair"));
+    assert_eq!(s.past.words.iter().filter(|w| w.link.is_some()).count(), 2);
 }
