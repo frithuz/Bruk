@@ -6,6 +6,7 @@ use line::{Line, stamp};
 use rows::Row;
 
 mod line;
+mod output;
 mod rows;
 
 #[derive(Clone, Copy)]
@@ -13,6 +14,7 @@ struct Log {
     page: Page,
     rows: Memo<Arc<Vec<Row>>>,
     list: ElementRef,
+    expanded: Signal<std::collections::BTreeSet<EntryKey>>,
 }
 
 impl Log {
@@ -53,6 +55,9 @@ impl Log {
             page,
             rows,
             list: element_ref(),
+            expanded: signal(nav::recall(&page.id.get_untracked(), |m| {
+                m.expanded.clone()
+            })),
         }
     }
     fn row(self, position: usize) -> Option<Row> {
@@ -90,7 +95,7 @@ impl Log {
     fn render(self, row: Row) -> AnyElement {
         let page = self.page;
         match row {
-            Row::Entry(i) => entry(page, i).into_element(),
+            Row::Entry(i) => entry(self, i).into_element(),
             Row::Heading(i) => dynamic(move || {
                 page.description.with(|d| {
                     page.run.with(|r| {
@@ -225,7 +230,18 @@ fn files(page: Page, attempt: String) -> impl IntoElement {
         ))
 }
 
-fn entry(page: Page, i: usize) -> impl IntoElement {
+fn entry(log: Log, i: usize) -> impl IntoElement {
+    let page = log.page;
+    let key = computed(move || {
+        page.description
+            .with(|d| d.entries.get(i).map(|e| e.key.clone()))
+    });
+    let open = computed(move || {
+        key.with(|key| {
+            key.as_ref()
+                .is_some_and(|key| log.expanded.with(|set| set.contains(key)))
+        })
+    });
     let line = computed(move || {
         page.description
             .with(|d| page.run.with(|r| Line::new(r, d.entries.get(i)?)))
@@ -239,16 +255,21 @@ fn entry(page: Page, i: usize) -> impl IntoElement {
                 .animated(false),
         )
     });
-    button()
+    let control = button()
         .element_ref(&anchor)
+        .expanded(move || Some(open.get()))
         .test_id("rp-log-entry")
         .accessibility_label(move || Some(SharedString::from(line.with(Line::sentence))))
         .on_press(move || {
-            if let Some(id) = page
-                .description
-                .with(|d| d.visits.get(d.entries.get(i)?.visit?).map(|v| v.id.clone()))
-            {
-                nav::inspect(nav::Selection::Visit(id));
+            if let Some(key) = key.get() {
+                log.expanded.update(|expanded| {
+                    if !expanded.remove(&key) {
+                        expanded.insert(key);
+                    }
+                    nav::remember(&page.id.get_untracked(), |m| {
+                        m.expanded.clone_from(expanded)
+                    });
+                });
             }
         })
         .min_w(px(0.))
@@ -311,7 +332,13 @@ fn entry(page: Page, i: usize) -> impl IntoElement {
                                 }),
                         )
                         .child(dynamic(move || line.with(|l| l.since).map(latest::elapsed)))
-                        .child(icons::chevron_right(palette::text_secondary())),
+                        .child(dynamic(move || {
+                            if open.get() {
+                                icons::chevron_down(palette::text_secondary())
+                            } else {
+                                icons::chevron_right(palette::text_secondary())
+                            }
+                        })),
                 )
                 .child(when(
                     move || line.with(|l| !l.note.is_empty()),
@@ -322,7 +349,11 @@ fn entry(page: Page, i: usize) -> impl IntoElement {
                             .text_color(palette::warning_text())
                     },
                 )),
-        )
+        );
+    view().min_w(px(0.)).child(control).child(when(
+        move || open.get(),
+        move || output::details(page, i, key),
+    ))
 }
 
 pub(super) fn panel(page: Page) -> impl IntoElement {

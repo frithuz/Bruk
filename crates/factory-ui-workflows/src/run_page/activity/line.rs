@@ -22,13 +22,15 @@ pub(super) struct Line {
 }
 
 fn start(text: &str) -> String {
-    text.trim_start()
+    let first = text
+        .trim_start()
         .lines()
         .next()
         .unwrap_or_default()
         .chars()
         .take(240)
-        .collect()
+        .collect::<String>();
+    store::tool_output::reader::plain_text(&first)
 }
 
 fn action(tool: &str) -> &'static str {

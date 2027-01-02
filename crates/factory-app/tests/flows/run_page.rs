@@ -35,6 +35,11 @@ fn RunWindow() -> impl IntoElement {
                 .shortcut("alt+mod+i")
                 .on_select(store::toggle_workflow_run_inspector),
         );
+        commands.push(
+            MenuItem::new("Refresh output")
+                .shortcut("alt+mod+r")
+                .on_select(store::tool_output::refresh),
+        );
         commands.push(find_menu_item(matches!(nav::screen(), Screen::Activity(_))));
         set_application_menu(vec![MenuItem::submenu("View", commands)]);
     });

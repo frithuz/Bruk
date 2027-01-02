@@ -11119,3 +11119,103 @@ states:
     wait_for_run_saved(&mut app, 1, factory_workflows::RunExecutionState::Succeeded);
     assert!(!app.screen().matches("id:wf-mcp-gate").unwrap());
 }
+
+#[test]
+fn direct_run_page_reads_a_multi_file_edit_and_late_output_by_id() {
+    use factory_module_api::agent::{EditOperation, FileDiff};
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    add_agents(
+        &temp.path().join("factory.db"),
+        &[AgentProviderId::from_static("claude")],
+    );
+    init_repo(&temp.path().join("project"));
+    let (go, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    fake.script(move |turn| {
+        turn.emit(AgentEvent::ToolCallStarted(
+            ToolCall::new("read", "plan.txt", ToolKind::Read)
+                .with_status(ToolCallStatus::InProgress),
+        ));
+        turn.emit(AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new("read").with_output_text("earlier body"),
+        ));
+        turn.emit(AgentEvent::ToolCallStarted(
+            ToolCall::new("edit", "both files", ToolKind::Edit)
+                .with_status(ToolCallStatus::InProgress),
+        ));
+        factory_store::wait_outside(|| lock(&gate).recv_timeout(WAIT)).unwrap();
+        let mut late = ToolCallUpdate::new("read")
+            .with_output_text("replacement body")
+            .with_status(ToolCallStatus::Completed);
+        late.unsupported_output = true;
+        turn.emit(AgentEvent::ToolCallUpdated(late));
+        let mut update = ToolCallUpdate::new("edit").with_status(ToolCallStatus::Completed);
+        let mut text = "a".repeat(1_100_000);
+        text.push_str("\npatch middle\n");
+        text.push_str(&"z".repeat(1_100_000));
+        text.push_str("\npatch end\n");
+        update.diffs = vec![
+            FileDiff::new("first.txt", "title\n").with_old_text("heading\n"),
+            FileDiff::new("image.png", "").with_binary(true),
+            FileDiff::unavailable("not-supplied"),
+            FileDiff::new("large.txt", text).with_operation(EditOperation::Create),
+        ];
+        turn.emit(AgentEvent::ToolCallUpdated(update));
+        turn.reply("Ready.");
+        done()
+    });
+    let mut app = crate::run_page::launch(
+        &temp,
+        r#"id: release
+meta: {bruk: {name: Release}}
+initial: edit
+states:
+  edit:
+    invoke:
+      id: writer
+      src: bruk.agent
+      input: {provider: claude, prompt: Update the plan}
+      onDone: {target: done}
+  done: {type: final}
+"#,
+    );
+    app.wait_for_within("id:rp-current-call", WAIT).unwrap();
+    app.press_key("mod+4").unwrap();
+    app.wait_for_within("id:rp-log-entry >> text:both files", WAIT)
+        .unwrap();
+    let read = "id:rp-log-entry >> nth=0";
+    app.press(read).unwrap();
+    let before = app.screen().id(read).unwrap();
+    go.send(()).unwrap();
+    wait_for_run_saved(&mut app, 1, factory_workflows::RunExecutionState::Succeeded);
+    assert_eq!(app.screen().id(read).unwrap(), before);
+    app.wait_for("id:rp-output >> text:replacement body")
+        .unwrap();
+    app.press("id:rp-copy-output").unwrap();
+    app.wait_for("Copied partial output.").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("replacement body"));
+    app.press(read).unwrap();
+    app.press("id:rp-log-entry >> nth=1").unwrap();
+    app.wait_for("id:rp-output >> text:Reported edits").unwrap();
+    app.tab_to("id:rp-output");
+    app.press_key("end").unwrap();
+    app.wait_until("end of patch", WAIT, |s| {
+        s.texts().iter().any(|t| t.contains("+patch end"))
+    })
+    .unwrap();
+    app.press("id:rp-copy-output").unwrap();
+    app.wait_for_within("Copied.", WAIT).unwrap();
+    let text = app.screen().clipboard().unwrap();
+    for marker in [
+        "--- a/first.txt",
+        "Binary file",
+        "not-supplied",
+        "+++ b/large.txt",
+        "+patch middle",
+        "+patch end",
+    ] {
+        assert!(text.contains(marker), "missing {marker}");
+    }
+}

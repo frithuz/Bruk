@@ -265,6 +265,7 @@ pub struct Memory {
     pub steering: Option<VisitId>,
     pub scroll: BTreeMap<String, Point<Points>>,
     pub folds: BTreeSet<String>,
+    pub expanded: BTreeSet<EntryKey>,
     pub drafts: BTreeMap<String, String>,
     pub focus: BTreeMap<String, String>,
 }

@@ -1,5 +1,7 @@
 //! Shared invalidation for an open result. Only the current real
 //! profile participates, including when the profile changes in a session.
+pub mod reader;
+
 use crate::{artifacts::database, jobs::run_in_background};
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
