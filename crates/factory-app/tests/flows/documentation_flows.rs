@@ -463,6 +463,35 @@ fn outside_links_stay_here_and_nested_links_resolve_from_their_page() {
 }
 
 #[test]
+fn run_guide_opens_from_both_indexes_and_the_original_section() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = reader(&tmp);
+    let guide = "workflows/following-a-run";
+    app.press("id:docs-article >> text:Following a run")
+        .unwrap();
+    app.wait_for("id:docs-heading-keyboard-shortcuts").unwrap();
+    assert!(selected_topic(&app, guide));
+    app.press("id:docs-article >> text:phrases and part names")
+        .unwrap();
+    app.wait_for("id:docs-heading-words-for-a-run").unwrap();
+    assert!(selected_topic(&app, "workflows/statecharts"));
+    app.press("id:docs-topic-workflows").unwrap();
+    app.press("id:docs-outline").unwrap();
+    app.press("role:option[A run's view]").unwrap();
+    app.settle();
+    check_reference(&mut app, "bruk://manual/workflows#a-runs-view");
+    app.press("id:docs-article >> text:manage stored output")
+        .unwrap();
+    app.wait_for("id:docs-heading-storage-pauses-and-cleanup")
+        .unwrap();
+    assert!(selected_topic(&app, guide));
+    check_reference(
+        &mut app,
+        "bruk://manual/workflows/following-a-run#storage-pauses-and-cleanup",
+    );
+}
+
+#[test]
 fn same_page_visits_restore_offsets_without_recording_scrolls() {
     use nsh_core::prelude::px;
     let tmp = TempDir::new().unwrap();

@@ -115,13 +115,12 @@ that can write, work in the working directory itself.
 
 ## Seeing what subagents do
 
-- **In the transcript.** Each subagent shows in the step's transcript, or in the chat, where the
-  agent started it: a folded line naming it, "Subagent Reviewer (reviewer-1)", with its task and
-  how it stands (queued, running, finished, failed or stopped) and, once it has ended, how long it
-  ran, its tokens and its cost, or "stopped before it reported its tokens" for one Bruk gave up on
-  (see **Stop** below). Open it to see its whole task, what it said, the tool calls it made
-  (each opens to its output in a step), anything Bruk noted about it, such as a question it asked,
-  and its report. A queued subagent says it's waiting for another to finish.
+- **In a run**, open [Activity](../workflows/following-a-run.md#activity).
+  Each subagent has its own entry with its task and status. Its tool calls appear in
+  the same list under its name. Select any call directly to see its output or edit.
+  A queued subagent waits for another to finish.
+- **In a chat**, open the subagent's folded line where the agent started it.
+  Check the task, what the subagent said and did, any notices and its report.
 - **Waits.** Each time the agent waits for its subagents, the transcript says which reports it got
   and which subagents were still running or queued, so a long one shows up in several waits before
   its report.
@@ -129,9 +128,9 @@ that can write, work in the working directory itself.
   Bruk ran and handed back to the agent, not what the agent shows of its calls: Antigravity shows a
   summary its model wrote in place of a call's result. The agent's own lines for the start and wait
   calls are left out.
-- **The step inspector** lists the step's subagents, each with its status, how long it ran, its
-  tokens and its cost, or that it stopped before it reported its tokens. The step's **Tokens** and **Cost** include them, counting each one as it
-  ends.
+- In the step inspector, open **Technical details** for each subagent's status, time,
+  tokens and cost. A subagent can stop before reporting its tokens. The step's
+  **Tokens** and **Cost** include each subagent as it finishes.
 - **Kept with the run or chat.** A run's history keeps each subagent's run with its step's
   transcript, and a chat keeps them in its transcript, so opening the run or chat later shows them
   as they were.

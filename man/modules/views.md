@@ -182,8 +182,8 @@ copies of what it showed when the module asked, which don't change afterwards.
 | `selected_project()` | The project selected in the sidebar (`ProjectSnapshot`: id, name, checkout, default branch). |
 | `active_run()` | The run open in the run view, whatever page the window shows (`RunSnapshot`: project and workflow, number, state, branch, worktree, time and cost so far, the step it's on, and its steps). |
 | `selected_step()` | The step selected in the run view (`StepSnapshot`: number from 1, title, state, its id and kind when Bruk knows them, agent, provider, model, duration, inputs and outputs). |
-| `step_output(number)` | What a step of that run has done, as its Output tab shows it (`StepOutput`: the agent's messages, tool calls with their output, steering and Bruk's notices), up to 512 KiB, the newest kept. |
-| `run_diff()` | What that run changed, as its Diff tab shows it (`DiffSnapshot`: each file's path, counts and patch), up to 1 MiB of patches; every file is listed regardless. |
+| `step_output(number)` | A bounded view of a step’s entries in Activity (`StepOutput`: the agent's messages, tool calls with their output, steering and Bruk's notices), up to 512 KiB, the newest kept. |
+| `run_diff()` | A bounded view of the run’s file changes (`DiffSnapshot`: each file's path, counts and patch), up to 1 MiB of patches; every file is listed regardless. |
 
 Each answers `None` when there's nothing to give (no project selected, no run open). Bruk removes
 every live secret from what it gives. Read it in `render_view`, which Bruk calls again when the
@@ -208,7 +208,7 @@ ModuleManifest::new(ModuleId::from_static("acme.coverage"), "Coverage Watch", "1
     .with_view(ViewContribution::new(ViewId::from_static("cost"), "Step cost"))
     // A section under Projects in the sidebar, for the selected project.
     .with_sidebar_section(SidebarSectionContribution::new(ViewId::from_static("deploys")))
-    // A tab beside Output and Diff in the run view.
+    // A tab on the run page, also available from the View menu.
     .with_run_tab(RunTabContribution::new(ViewId::from_static("coverage")))
     // A card in the step inspector, for agent tasks and Acme's own post steps, in the run view only.
     .with_inspector_panel(
@@ -222,7 +222,7 @@ ModuleManifest::new(ModuleId::from_static("acme.coverage"), "Coverage Watch", "1
 | Place | Contribution | Where it shows | What the view is for |
 |---|---|---|---|
 | `sidebar.section` | `SidebarSectionContribution` | A group under *Projects* in the sidebar, on every page, while a project is selected and its `when` holds. People can fold it away (`with_collapsed(true)` starts it folded), and a folded section's view isn't drawn. | The selected project: `request.context.project`. |
-| `run.tab` | `RunTabContribution` | A tab beside *Output* and *Diff* on the Workflow Run page, while the page shows a run and its `when` holds. People switch to it from the tab bar, the command palette ("Switch to Coverage tab") and the *From modules* group of the `View` menu; while it isn't available, the run view shows *Output*. | The open run and its selected step: `request.context.step`, and `WorkspaceReadService` for the run, the step's output and the run's changes. |
+| `run.tab` | `RunTabContribution` | A tab on the [run page](../workflows/following-a-run.md), under **More** when space is tight. Its `when` must hold. Choose it there, from the command palette or under **View › From modules**. When it becomes unavailable the main view returns. | The open run and its selected step: `request.context.step`, and `WorkspaceReadService` for the run, the step's output and the run's changes. |
 | `inspector.panel` | `InspectorPanelContribution` | A card in the step inspector of the Workflow Run and Workflow Editor pages, below Bruk's own sections, for a step of one of its `step_kinds` (every step while it lists none), while its `when` holds. | The selected step: `request.context.step`. |
 
 Each view shows in a card, or a sidebar group, with its title and the module's badge, and a view

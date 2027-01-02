@@ -26,13 +26,14 @@ review and look for **Changes requested**. Select the second and look for **Appr
 Use **Preview** to read the plan or **Save a copy…** to keep a verified copy. The
 preview is limited and displays text without executing it.
 
-Open **Output** on each final check. **report · v1** records the transient failure
+In [Activity](following-a-run.md#activity), choose **Local files** for each try
+of the final check. **report · v1** records the transient failure
 and **report · v2** records the successful retry. The optional log has no version.
 This history remains available after worktree and log cleanup. To keep the plan and both
 reports together, [export the selected versions](exporting-artifacts.md).
 
 By default, Bruk keeps the files for 90 days from run completion. Held and recoverable
 runs are protected. After cleanup, **Local file expired** replaces the preview. The
-version, checksum and decision remain until you remove the project or reset its data.
+version, checksum and decision remain until you delete the run, remove the project or reset its data.
 Files you saved yourself remain under your control.
 See [Keeping local artifacts](README.md#keeping-local-artifacts).

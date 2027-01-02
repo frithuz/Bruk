@@ -42,7 +42,7 @@ states:
 `review` is a state key. The result belongs to `frontend_review`, the invocation ID.
 Keep that ID when renaming or moving the state so `steps.frontend_review.output` keeps
 working. It must be unique across the machine, including nested states and parallel regions.
-A composite has its own scope. An execution of the same invocation on a later visit gets a
+A composite has its own scope. A later try of the same invocation gets a
 fresh runtime identity. See [Authoring a workflow](../workflows/statecharts.md).
 
 If validation reports `Unknown or unavailable invocation source`, check the full source,
@@ -168,7 +168,7 @@ An undeclared output from a local executable makes its reply invalid. The host r
 
 `StepExecRequest` includes the invocation ID as `step_id`, display name, run ID, working directory,
 project information and any issue number. Use [`operation_id`](verification.md) to correlate a
-request with a provider receipt. The optional `attempt` counts visits to this invocation path
+request with a provider receipt. The optional `attempt` counts tries of this invocation path
 starting at 1. Use the operation ID for deduplication, since a rewind can reuse a number.
 
 The call-scoped `env_token` grants access to the project's variables and "Agent and steps"

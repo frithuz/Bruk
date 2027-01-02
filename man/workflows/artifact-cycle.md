@@ -18,8 +18,8 @@ actual implementation, independent verification and a decision about shipping ch
 2. Give the two parallel reviewers separate copies of the first plan. Each returns
    **findings**. The invocation identifies which reviewer produced each file.
 3. At the [review gate](reviewing-artifacts.md), present the saved plan directly.
-   Requesting changes returns to **Draft**. The second visit creates a new plan and a
-   new review. In this example the chart expects exactly one revision.
+   Requesting changes returns to **Draft**. The second try in [Activity](following-a-run.md#activity)
+   creates a new plan and a new review. In this example the chart expects exactly one revision.
 4. On approval, save the plan's version ID. For every implementation step, select
    [that version](statecharts.md#earlier-versions-and-composites) as the input. The
    identifier lets the workflow choose a file without putting its contents in a prompt.

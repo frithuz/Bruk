@@ -97,7 +97,8 @@ To pause just one run, open it and choose **Run › Pause** (⌘.) or **Pause Ru
 the header or command palette. This covers all its lanes. Other runs and chats can
 keep working. Once the run says **Paused**, Bruk has saved the results so far,
 the time left on workflow timers and the run's place in the queue. An unanswered
-approval stays open. An answer belongs to that visit alone.
+approval stays open. Each answer belongs to just that request. Bruk checks a
+[review saved for resume](following-a-run.md#answer-a-review) before applying it.
 
 Open the same run from Run history and choose **Run › Resume** (⌘.). While it says
 **Resuming**, Bruk checks the workspace and access. It uses the saved workflow and
@@ -137,8 +138,8 @@ gone quiet too ("Claude did nothing but wait for its subagent Reviewer (reviewer
 nothing for 30 minutes"), and so does its Inbox item ("Run #12 timed out"), which opens it; the
 Workflows page and the sidebar count it.
 
-It doesn't go on by itself. **Retry Step** runs the step again, as the same step of the run view
-and with what the steps before it gave, and the run carries on from there. What the step used
+It doesn't go on by itself. **Retry Step** starts another try with what the steps before
+it gave. Read each try in [Activity](following-a-run.md#activity). What the step used
 before it timed out still counts toward the run's tokens and cost (see [Costs](../costs/README.md)).
 **Stop Run** ends it, as it would any run. Restart Fresh isn't offered. While the step's agent or
 model can't be reached, the run shows as Frozen or Needs sign-in instead, and offers what gives it
@@ -182,8 +183,7 @@ it. Checking again from the agent's page says so, rather than that it's signed i
 While the account is signed out, open its page in Settings › Providers or check for
 [a replacement](#account-changes). **Stop Run** also stays available.
 Once the account is ready, **Retry Step** runs
-the whole step again, its subagents included, as the same step of the run view and with what the
-steps before it gave. Restart Fresh isn't offered.
+the whole step again, including its subagents, with what the steps before it gave. Restart Fresh isn't offered.
 
 A step going back to its session, with your answers or after a pause, is held before it instead
 while its agent has none of what it was to get, and **Resume** goes on in that session. If the agent
@@ -224,8 +224,8 @@ keeps its finished steps, their outputs, its worktree and what it has spent. The
 moved, and so does its Inbox item ("Run #12's checkout moved"), which opens it.
 
 Put the checkout back as it was (check out the branch it was on, or move the branch back to where
-it was), then **Retry Step** runs the step again, as the same step of the run view and with what
-the steps before it gave; Bruk doesn't check that you put the checkout back. **Stop Run** ends it, as it would any
+it was), then choose **Retry Step** to run the step again with the same inputs.
+Bruk doesn't check that you put the checkout back. **Stop Run** ends it, as it would any
 run. Restart Fresh isn't offered.
 
 ## Parallel blocks
@@ -265,8 +265,9 @@ If the folder was already over the limit, the transcript warns and the run conti
 Bruk found a change. File permission changes count even when the contents stay the same.
 The review names each affected folder. Undo can only act on changes Bruk could check.
 
-When a step changes these files, its transcript lists them. Open the run from the Inbox to
-see which step changed them and review each file. Bruk saves the finished steps, outputs,
+When a step changes these files, its transcript lists them. Open the run from the Inbox
+to see which step changed them. The banner shows each file's edits in the same format
+as [Changes](following-a-run.md#changes). Bruk saves the finished steps, outputs,
 worktree and cost. The work queue item stays in progress, even if you quit and reopen Bruk.
 
 **Restart Fresh** stays unavailable while any settings change needs review, whether in the
@@ -394,7 +395,7 @@ An explicit **Stop Run** is terminal.
 A run interrupted during an action may have lost the reply even though the action took effect.
 **Recover Run** checks what happened without repeating the action. **Continue** delivers confirmed
 results to the workflow. A pending approval still waits for your answer. A saved answer belongs
-to that particular visit to the gate. A finished composite keeps its declared outputs.
+to that particular request. A finished composite keeps its declared outputs.
 
 A module can confirm an operation if its provider keeps a receipt for the exact request and
 returns the complete original result or error. It can also confirm that the request never ran.

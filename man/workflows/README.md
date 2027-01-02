@@ -8,7 +8,8 @@ Follow a [two-slice example](artifact-cycle.md), [review the files behind a deci
 or [export and verify selected versions offline](exporting-artifacts.md).
 To publish through a module, [choose what an archive can receive](publishing-artifacts.md).
 
-To compare occurrences across runs, see the [workflow event format](events.md).
+[Follow a run](following-a-run.md) from start to finish. To compare occurrences across runs,
+see the [workflow event format](events.md).
 
 ## Sharing a workflow
 
@@ -127,7 +128,7 @@ Forks work without push access to the author's branch. The built-in workflow nev
 
 At **Review findings**, read the proposed comment in the Inbox. **Approve** posts those findings
 as one conversation comment on the selected pull request. Your gate note stays out of the comment.
-**Request Changes** fails the run without posting. Stopping at the gate also leaves the findings
+**Decline and end run** fails the run without posting. Stopping at the gate also leaves the findings
 unpublished. This decision controls publication only and doesn't submit a formal GitHub review.
 
 To adapt the workflow, edit a project copy and check the target of every outcome. In the
@@ -152,8 +153,8 @@ them, for a run that ended), its issue and branch, why it's held and the approva
 From there:
 
 - **Open Run** opens it in its run view, whether it's still going, in the background, held or
-  saved. The run view's right sidebar shows the run's issue, branch and accounts, then the step
-  selected, then the run's [audit evidence](audit-evidence.md).
+  saved. Select a step and open **Technical details** in the inspector for the run's issue,
+  branch, accounts and [audit evidence](audit-evidence.md).
 - **Stop Run** stops one still going, or ends a held one where it stopped.
 - A held run offers **Resume** (**Retry Step** for one held at its step) and **Restart Fresh**, as
   its run view does. One held for a change to the agents' settings or a merge conflict offers
@@ -181,7 +182,7 @@ a spinner while one goes or waits for approval; otherwise it counts the project'
 Runs going and held come first, then the saved ones, newest first. Each row gives the run's number
 and summary (its workflow's name, without one), its workflow, issue and branch, its status, when it
 started and how long it took, and the tokens and cost it used, an estimate or an unreported cost
-marked as the run view's footer marks it (see [Costs](../costs/README.md)). Rows change as their
+marked as in the run's footer (see [Costs](../costs/README.md)). Rows change as their
 runs do, a run joining the list as it starts. Pressing a row opens that run in its run view,
 whether it's still going, in the background, held or saved; on the Workflows page, pressing one of
 a workflow's **Recent runs** opens that run too.
@@ -224,58 +225,11 @@ other runs stay. Bruk won't reuse the number. Old links show that the run was de
 
 ## A run's view
 
-Open a run from the workflow, Run history or the Inbox. The diagram shows the saved machine.
-Nested states and repeated names are identified by their full path. Use the visits to see which
-attempt ran, the result it returned and the route taken. A skipped path differs from a step that
-ran and failed. Follow a wait to its gate, timer or held operation. A new run picks up edits
-to the source. Earlier runs keep their diagram and history.
-
-In a shell step's **Output**, expand **Run** to see the command's output. The `stderr`
-label marks the stream many tools use for progress and warnings. Check the exit code
-on the command to see whether it succeeded. For long output, Bruk shows the beginning
-and end of each stream and counts the lines omitted in between.
-
-**Settings › Advanced › Log retention** controls how long Bruk keeps full tool results and
-edits, including source code. The default is 30 days from when a run succeeds, fails or
-stops. Bruk checks at startup, hourly while open and when you change this setting.
-Extending the period can't restore removed output. A paused, held or interrupted run keeps
-its output until it ends. You can still **Retry Step** after a failed run's output expires.
-
-Run history keeps the short previews and the full redacted final diff. Review snapshots
-stay available for pending decisions. [Local artifacts](#keeping-local-artifacts) have
-their own retention setting. Removing a project or [resetting Bruk](../projects/resetting.md)
-also removes its saved output and edits.
-
-To free space sooner, open **Settings › Advanced › Stored tool output** or choose
-**Manage stored tool output…** on a storage pause. Check the listed runs and bytes,
-then choose **Clean up…** and **Remove Output**. This permanently removes full results
-and edits for the listed runs, even recent ones. History, previews, final diffs, reviews,
-local artifacts and **Retry Step** stay. If the list changes, review it again. Once
-space is available, choose **Resume** on the paused run.
-
-For a run with agents, compare **Configured** at launch with **Used** for actual attempts.
-An account on a skipped path can be configured without being used. Check any
-[account changes](held-runs.md#account-changes) and select a step to see its **Account**
-or **Accounts** across attempts.
-
-Select a visit and open **Output** to see its **Local files**. The list shows the producer,
-attempt, version, media type, size and availability. A [review gate](statecharts.md#files-at-a-review-gate)
-also shows its files in the Inbox. Open a past gate to check which versions you approved
-or sent back. The saved files remain available after the worktree is removed.
-
-**Preview** shows a limited amount of text or JSON as plain text. **Compare with previous**
-shows the changes from the preceding version of the same output. Large comparisons show
-only part of the change. Use **Save a copy…** to save the full verified file to a new
-`.txt` or `.bin` file. Binary files have no preview. Treat saved copies as private and
-check their source before opening them in another app. If a required file cannot be
-verified, approval is blocked. Choose **Refresh** to check the same version again.
-
-Choose **Run › Pause** (⌘.) to [pause this run](held-runs.md#pausing-work).
-Before quitting, choose **Pause All Work** in the Inbox or menu bar and wait for Bruk to
-confirm it is safe to quit. Use **Resume All Work** after reopening. **Stop**
-ends the run, including outstanding gates, and cancels active work. Effects such as comments and
-pushed branches may already have happened. Closing Bruk can leave
-[interrupted work](held-runs.md#checking-interrupted-work) to review on restart.
+[Follow a run](following-a-run.md) in Story, Route map or Timeline.
+Use [Activity](following-a-run.md#activity) to read a tool's full result
+or inspect a step's files. Open [Changes](following-a-run.md#changes) to
+review the original version and answer. See how to
+[manage stored output](following-a-run.md#storage-pauses-and-cleanup).
 
 ### Keeping local artifacts
 
@@ -305,7 +259,7 @@ backends in place.
 
 Read ordered conditions from the top. A shell exit code or a reviewer's choice reaches
 `invoke.onDone`. The first true guard picks a target. Put an unconditional fallback last.
-A branch can return to an earlier state. Each visit has its own history.
+A branch can return to an earlier state. Check **Tries** for each return to the same step.
 
 ## Parallel blocks
 
@@ -352,17 +306,18 @@ choose to fail with `bruk.fail`. See [Failure and bounded retries](statecharts.m
 
 ### Retry Step on a failed run
 
-When **Retry Step** is available, read the failed attempt's transcript and check the workspace
+When **Retry Step** is available, read the failed try in **Activity** and check the workspace
 and any external effects first. Retrying restores the machine at the saved invocation and starts
-a new attempt in the same run. It reuses the step row and keeps prior events in history. It cannot take back
+a new attempt in the same run. The new try and earlier events stay in history. Retrying cannot take back
 a push or comment. Successful, stopped and unrecoverable runs have no failed step to retry.
 An interrupted action needs a [separate recovery decision](held-runs.md#checking-interrupted-work).
 
 ## Sending work back from a review
 
-**Request Changes** returns the note to the workflow. In **Fix issue** the agent can revise
-the change and ask again, up to three review rounds. In **Review a pull request** that answer
-ends the run without posting. To design a different route see
+Check the explanation beside the [review choice](following-a-run.md#answer-a-review).
+In **Fix issue**, **Ask for changes** can send a note back while review rounds remain.
+After three rounds, declining ends the run. In **Review a pull request**, declining ends
+the run without posting. To design a different route see
 [Approval and waiting cycles](statecharts.md#approval-and-waiting-cycles).
 
 ## Agent steps
@@ -384,8 +339,8 @@ When the step has an isolated worktree to itself, Bruk checks it after every tur
 changed files or made commits, Bruk reverts those changes, fails the step and records what
 happened in its transcript. Switching branches or rewriting branch history holds the run at that
 step (see [Held runs](held-runs.md#read-only-steps-that-move-their-checkout)). A step whose agent declares subagents can
-hand them work, each in a session of its own; the step's transcript shows what each did, and the
-step inspector what each used (see [Subagents](../agents/subagents.md)).
+hand them work, each in a session of its own. **Activity** shows what each did. Open
+**Technical details** for what each used (see [Subagents](../agents/subagents.md)).
 
 By default an agent finishes its step in one turn. Set `conversation: true` in the invocation's
 `input` to let it ask questions in the Inbox and continue in the same session. Add a separate

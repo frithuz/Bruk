@@ -14,7 +14,7 @@ Administrators can also [enroll repositories](audit-delivery.md#enroll-repositor
 
 Open **Project Settings** → **General** → **Audit evidence** to see the
 current repository settings. Select a run in the Workspace inspector, or
-open it from Run history and scroll to the end of the right sidebar
+open it from Run history and expand **Technical details** in the inspector
 (**View › Show Inspector**, ⌥⌘I, if it's hidden). **Audit evidence** shows the run ID,
 local record count, state, settings and known gaps separately from the
 workflow result. **Refresh** reads current status. It never starts a
@@ -134,7 +134,7 @@ repository, an isolated worktree and a test tracker.
 1. Start **Fix issue** for issue 637 from a local Mac account. Use a
    distinct Git author and a separate publishing account. Configure a
    test that fails once, then passes after an edit. Deny a permission
-   request, request changes at the review gate, then approve the new
+   request, choose **Ask for changes** and **Send request**, then approve the new
    snapshot. Export the run and follow each attempt. The earlier denial,
    check failure and first reviewed state should still be visible.
 2. In a test environment, interrupt publication after the remote accepts

@@ -118,7 +118,7 @@ reviewer, or show whether they read the file.
 
 Each line of `manifest.jsonl` is one JSON object with `manifest_version` 1.
 `project_ref`, `run_ref`, `producer_ref`, `attempt_ref` and `output_ref`
-identify the project in this profile, run, producing step, visit and output.
+identify the project in this profile, run, producing step, try and output.
 `version_id` identifies the original version. `review_refs` lists answered
 review occurrences pinned to that version. An empty list means no such
 reference was recorded. The manifest omits answers and original filenames.

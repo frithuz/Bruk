@@ -13,8 +13,9 @@ Each agent step's and chat turn's tokens, by kind (input, cache reads and writes
 reasoning), and its cost come from the agent's own usage reports, a failed turn's included, with
 each token counted once (cached tokens apart from the input, reasoning apart from the output). A
 step's or chat turn's count includes what its [subagents](../agents/subagents.md) used, a stopped
-subagent's too; the step inspector and each subagent's line in the transcript show what each one
-used and cost. A module step that reports what it used of a paid service, such as OpenRouter's
+subagent's too. For each subagent's usage and cost, check its entry in
+[Activity](../workflows/following-a-run.md#activity) or open **Technical details**
+in the step inspector. A module step that reports what it used of a paid service, such as OpenRouter's
 *Model call*, counts toward its run the same way, with the cost the service reported.
 
 Claude reports what a turn cost before its reply ends, and Bruk doesn't wait for more once the

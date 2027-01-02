@@ -29,7 +29,7 @@ A successful invocation can report that the document failed its quality check.
 | `category` | One of 1–32 distinct public IDs listed in `values`. Use this for reviewer roles, criteria and other comparisons. |
 | `count` | Integer from 0 to 4,294,967,295. Count whole items, with the item defined by the field. |
 | `boolean` | True or false. |
-| `reference` | Opaque 32-digit hexadecimal token for a local key within one run and field. Reuse it across visits and event names. |
+| `reference` | Opaque 32-digit hexadecimal token for a local key within one run and field. Reuse it across tries and event names. |
 | `artifact_version` | The host-resolved UUID of an exact visible file version, when authorized. It grants no file access. |
 
 A declaration set contains at most 64 events and 128 step mappings. A local
@@ -162,7 +162,7 @@ for operations and accounting. Keep occurrence IDs out of metric labels.
   The host supplies trace and span IDs together when available.
 - Use `bruk.schema_version` (1), `bruk.run_id` and `bruk.event_id` on every
   record. Deduplicate by run and event ID. Redelivery preserves both IDs.
-  A second visit gets a fresh event ID. These opaque 32-digit lowercase hex
+  A second try gets a fresh event ID. These opaque 32-digit lowercase hex
   IDs remain usable without traces.
 - The host supplies `bruk.kind` (`completion` or `transition`) and
   `bruk.provenance` (`workflow_assertion`, `agent_claim`, `operator_choice` or

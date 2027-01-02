@@ -38,7 +38,7 @@ The full suite should exercise the real user path.
 
 Choose **Start**. In the Inbox, check the worktree, branch and brief. Save the
 command for [holding a phase](#inspect-a-phase-before-it-advances). Choose
-**Approve** to begin or **Request Changes** to stop and start with a revised brief.
+**Approve** to begin or **Decline and end run** to stop and start with a revised brief.
 
 The interviewer reads the repository and asks about unresolved decisions.
 Choose **Send Answers** to reply. For the example, confirm that CLI users expect
@@ -48,13 +48,14 @@ command's arguments. Answering questions never approves a ticket or plan.
 ## Revise the ticket and plan
 
 1. Compare **ticket** with **brief** and **intent**. Check the exclusions and
-   measurable criteria. Try “Name the CLI” in the note and choose **Request Changes**.
+   measurable criteria. Choose **Ask for changes**, enter “Name the CLI” and choose
+   **Send request**.
    The editor resumes the conversation. Check the revised title and the IDs of
    unchanged criteria before approving.
 2. Check **plan** for a test and slice for each criterion, the end-to-end path,
    assumptions and open decisions. Check the commands in **checks**. To revise the
-   plan, try “Use a pure function” and choose **Request Changes**. Approve the
-   version you want implemented.
+   plan, choose **Ask for changes**, enter “Use a pure function” and choose
+   **Send request**. Approve the version you want implemented.
 
 Approval binds the displayed versions to the implementation. The plan can have
 one to 50 slices. The editor can split a slice during RED by distributing its tests
@@ -101,9 +102,9 @@ For example, if the last slice handles formatting, enter “Cover repeated space
 between words” and choose **Back to RED**. The workflow reopens that slice with
 your note, keeps earlier checkpoints, then repeats integration and review.
 
-For a smaller correction choose **Targeted edit**. At the next gate enter your
-note and choose **Request Changes**. The integration editor starts with a failing
-regression test. **Approve** at this second gate accepts the displayed revision
+For a smaller correction choose **Targeted edit**. At the next gate choose
+**Ask for changes**, enter your note and choose **Send request**. The integration
+editor starts with a failing regression test. **Approve** at this second gate accepts the displayed revision
 without requesting an edit.
 
 ## Accept and find the local result
@@ -112,8 +113,9 @@ Choose **Approve implementation**. If the branch, revision or files changed,
 preserve any separate edits and restore the reviewed checkout before answering
 again. Wait for the run to succeed.
 
-In [Run history](README.md#a-projects-run-history), open the last approval step
-and choose **Output › Local files › approval**. The receipt lists the branch,
+In [Run history](README.md#a-projects-run-history), open the run.
+In [Activity](following-a-run.md#activity), find the last approval step and
+choose **Local files › approval**. The receipt lists the branch,
 commit, retained reference and evidence versions. The reference under
 `refs/bruk/retained/` keeps the commit available after worktree cleanup.
 Use `git show <revision>` with the commit from the receipt to inspect it.

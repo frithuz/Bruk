@@ -67,7 +67,7 @@ Steps** in that list, can switch it to "Agent and steps".
 
 **Narrowing.** An agent or step can name the servers it needs (`mcp: [linear]`); it then gets
 only those, the agent's and the step's lists together, and each of them has to work. The step
-inspector's **Config** row lists the servers chosen for a step (`MCP: linear`, or `MCP: none`).
+inspector's **Technical details › Agent › Config** row lists the servers chosen for a step (`MCP: linear`, or `MCP: none`).
 
 **Tool lists.** An agent's tool allow list (`tools.allow`) leaves out the servers it doesn't
 mention (`mcp__linear`), unless something names them. The built-in agents' allow lists mention no

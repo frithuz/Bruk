@@ -88,8 +88,9 @@ Do not send it yourself. Use the diagram to see possible routes, and
 
 ## Approval and waiting cycles
 
-Here the state is `review` and its invocation is `frontend_review`. Request Changes completes the
-gate and sends the note to the agent. The loop waits for work and another decision each time.
+Here the state is `review` and its invocation is `frontend_review`. **Ask for changes** followed by
+**Send request** completes the gate and sends the note to the agent. The loop waits for work
+and another decision each time.
 Approval publishes the latest answer as the machine's output.
 
 ```yaml
@@ -190,7 +191,7 @@ states:
 ```
 
 `revise` names the earlier **invocation** (`planner`). The planner must finish successfully
-on every path to the review gate. Route **Request Changes** back to its
+on every path to the review gate. Route the `request_changes` answer back to its
 **state** (`plan`) in the same lane. Bruk sends your note to the planner's original session,
 then runs the reviewer again. You can repeat this cycle until you choose **Approve**.
 Without an explicit revision reference, visiting the same state again starts a fresh session.
@@ -359,8 +360,8 @@ A gate accepts inputs only.
 Bruk checks the files before opening the gate and again when resuming the invocation.
 An invalid required input takes `onError`. Once the gate opens, Bruk verifies the required
 versions again before accepting **Approve** or a custom choice. A failed check leaves
-the review open. **Request Changes** still works. Each visit has its own answer and file
-references. A later revision leaves the earlier review intact.
+the review open. A standard `request_changes` answer is still available.
+Each try has its own answer and file references. A later revision leaves the earlier review intact.
 
 With a file declaration, `steps.review.review_id` identifies the decision made by the
 invocation named `review`. This opaque reference contains no review note or file data.
@@ -387,7 +388,8 @@ each boundary. The version ID stays the same through nested calls.
 
 ### Repeated visits and parallel results
 
-Each attempt keeps its own files. To group related attempts, put
+Each try in [Activity](following-a-run.md#activity) keeps its own files.
+To group related attempts, put
 `group: "{{ context.slice }}"` beside `inputs` and `outputs` in the invocation's
 `artifacts` mapping. Use a short local label such as a slice number or ID. Bruk records
 it when the invocation starts. Returning to a slice or choosing **Retry Step** creates
@@ -533,6 +535,13 @@ See [Parallel blocks](README.md#parallel-blocks) for workspace choices.
 
 ## Words for a run
 
+On the canvas, select a state and open **Details › How people see this**.
+Enter **Doing**, **Done** and **Next**. The example shows the running
+phrase or its fallback while you type. Enter a **Part** or choose **Use
+an existing part**. Under **Transitions**, use **When this happens** for
+a route note. Clear a field to remove it, then choose **Save**. These
+words appear in [the run views](following-a-run.md).
+
 Give a state up to three short phrases under `meta.bruk.story`. Write what someone is
 doing now, what they did and what they will do next. Leave out the person's name.
 For example, Bruk can put “Claude is” before “writing tests that fail”.
@@ -590,6 +599,9 @@ invoke:
     description: "Release report for {{ inputs.subject }}"  # sent to the module
 ```
 
-Read notes in the source. The run diagram follows the executable states and their visits.
+On a transition, use `description` to explain the condition in the
+[Route map](following-a-run.md#route-map). For example, write
+`description: The tests pass` beside the guard. Editing **When this happens**
+edits this same note. Only the guard controls the route.
 See [composite inputs and outputs](../projects/definitions.md#composites) and
 [a real module operation](module-steps.md) for complete examples.

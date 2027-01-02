@@ -9,8 +9,8 @@ from.
 - **Shell steps** run their command with `/bin/sh -c` in the run's working directory without a
   sandbox, whatever the project's sandbox mode. They get Bruk's own environment with the `PATH`
   below, and the project's variables and "Agent and steps" secrets over it, without Bruk's own
-  credentials or the secrets the project leaves out. The step inspector shows **None** for the
-  sandbox, and its **Config** row says which `PATH` the step had.
+  credentials or the secrets the project leaves out. In the step inspector,
+  **Technical details** shows **None** for the sandbox. **Config** says which `PATH` the step had.
 - **Agents**, in workflow steps and chats, and the commands they run, get the project's variables,
   its "Agent and steps" secrets and the `PATH` below, and of Bruk's own environment only `HOME`,
   `LANG` and `TMPDIR` (see [What an agent sees](../agents/README.md#what-an-agent-sees)). So do

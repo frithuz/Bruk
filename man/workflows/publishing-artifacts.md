@@ -48,7 +48,8 @@ each one. A module with permission to read a file can retain a copy.
 
 ## Check one version
 
-Open the step's **Output** in a run, or pick the project under **Artifact
+In [Activity](following-a-run.md#activity), open **Local files** for the
+step, or pick the project under **Artifact
 access** in the module's settings. **Archive delivery** shows the version ID,
 module, recipient ID, payload and last attempt in UTC. Match the recipient
 ID with the destination you reviewed. **Refresh** checks local records

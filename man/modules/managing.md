@@ -158,8 +158,8 @@ Opening a workflow from a repository gives its modules no new credential access.
   module has one there; pressing one runs a command or opens one of the module's views above it.
 - **Views** are drawn by Bruk with its own controls, in a card with the module's badge: in a status
   bar item's popover, in foldable sidebar sections under Projects for the selected project, in run
-  view tabs beside Output and Diff (which the command palette and the View menu's *From modules*
-  group switch to too), and in step inspector panels below Bruk's own sections in the run view and
+  view tabs (under **More** in narrow windows, in the command palette and under
+  **View › From modules**), and in step inspector panels below Bruk's own sections in the run view and
   the Workflow Editor. A view that fails shows its error and *Try Again* in its card, without
   touching the rest of the window. A view is drawn again when it opens, when the selected project,
   page, run, the run's state or the selected step changes, and when its module asks.

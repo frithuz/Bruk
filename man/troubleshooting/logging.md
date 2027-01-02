@@ -76,7 +76,7 @@ log stream --info --debug --predicate 'subsystem == "dev.frithuz.bruk" AND categ
    establish that Bruk dispatched work. Match `outcome` to the attempt. A nonzero exit
    can still be a completed outcome.
 3. In `transition`, follow `trigger`, the selected YAML location in `edge` and the targets in
-   `to`. A timer can trigger another visit to the same state with a new attempt. A withdrawn
+   `to`. A timer can return to the same state for a new try. A withdrawn
    attempt can produce a late result marked `stale`. Bruk ignores it.
 4. Check `end` for the phase, reason and hold. After an interruption, `recovery_review` and
    `verification` report checks without dispatching work. An unknown result requires an
