@@ -1,0 +1,289 @@
+builtin/fix-issue
+880 × 1029  None
+  137,113  plan/read_plan
+  339,113  fix/fix_loop/implement/implement
+  541,113  fix/fix_loop/test/run_tests
+  743,113  polish/polish
+  320,354  review/review_gate
+  560,354  publish/open_pr
+  440,672  fix/fix_loop/report/report_failure
+  440,932  report/report_review
+  Edge(1)  137,113 — 339,113
+  Edge(2)  339,113 — 541,113
+  Edge(6)  541,113 — 743,113
+  Edge(4)  541,113 → 541,203 → 339,203 → 339,113
+  Edge(9)  320,354 — 560,354
+  Edge(8)  743,113 → 872,113 → 872,229 → 8,229 → 8,354 → 320,354
+  Edge(3)  541,113 → 541,140 → 21,140 → 21,672 → 440,672
+  Edge(11)  320,354 → 320,381 → 21,381 → 21,932 → 440,932
+  440,170  Retry · limit 5
+  440,409  Back to Polish for review · Retry · limit 3
+  440,459  End at Open pull request · The pull request command succeeds
+  440,533  Choice at Run tests · The command cannot run or cannot be found (exit 126 or 127), so repairs are skipped or The tests still fail on the fifth attempt
+  440,727  Ends in failure · Depending on the result
+  440,793  Choice at Review gate · You decline on the last round, so the run reports the decision and ends
+  440,987  Ends in failure · Depending on the result
+
+builtin/local-feature
+880 × 4510  None
+  137,113  prepare/prepare
+  339,113  preparation/preparation
+  541,113  interview/interview
+  743,113  groom/groom
+  137,281  grooming/grooming
+  339,281  review_ticket/review_ticket
+  541,281  inspect_ticket_review/inspect_ticket_review
+  743,281  ticket_approval/ticket_approval
+  440,699  resume_ticket/resume_ticket
+  137,859  checks/checks
+  339,859  plan/plan
+  541,859  planning/planning
+  743,859  review_plan/review_plan
+  320,1100  inspect_plan_review/inspect_plan_review
+  560,1100  plan_approval/plan_approval
+  440,1468  resume_plan/resume_plan
+  201,1628  edit/edit
+  440,1628  inspect/inspect
+  679,1628  verify/verify
+  65,1965  reviewers/reviewers/reviewers/design/read/review_design
+  65,2067  reviewers/reviewers/reviewers/coverage/read/review_tests
+  440,2296  reviews/reviews
+  440,2600  hold/hold
+  440,2877  polish/polish
+  440,3081  checkpoint/checkpoint
+  320,3385  remaining/remaining
+  560,3385  slice_start/slice_start
+  201,3589  review_bundle/review_bundle
+  440,3589  implementation_review/implementation_review
+  679,3589  approve_local/approve_local
+  440,4053  back_to_red/back_to_red
+  440,4363  targeted_review/targeted_review
+  Edge(1)  137,113 — 339,113
+  Edge(3)  339,113 — 541,113
+  Edge(5)  541,113 — 743,113
+  Edge(7)  137,281 — 339,281
+  Edge(10)  339,281 — 541,281
+  Edge(11)  541,281 — 743,281
+  Edge(6)  743,113 → 872,113 → 872,156 → 8,156 → 8,281 → 137,281
+  Edge(13)  541,281 → 541,308 → 21,308 → 21,699 → 440,699
+  Edge(19)  137,859 — 339,859
+  Edge(21)  339,859 — 541,859
+  Edge(22)  541,859 — 743,859
+  Edge(23)  541,859 → 541,949 → 339,949 → 339,859
+  Edge(26)  320,1100 — 560,1100
+  Edge(25)  743,859 → 872,859 → 872,975 → 8,975 → 8,1100 → 320,1100
+  Edge(28)  320,1100 → 320,1127 → 21,1127 → 21,1468 → 440,1468
+  Edge(36)  201,1628 — 440,1628
+  Edge(37)  440,1628 — 679,1628
+  Edge(39)  440,1628 → 440,1718 → 201,1718 → 201,1628
+  Edge(40)  679,1628 → 679,1791 → 201,1791 → 201,1628
+  Lane { group: 0, lane: 0 }  19,1965 — 65,1965 — 65,2015 — 861,2015
+  Lane { group: 0, lane: 1 }  19,2067 — 65,2067 — 65,2117 — 861,2117
+  Split(0)  19,1923 — 19,2117
+  Join(0)  861,1923 — 861,2117
+  Edge(51)  440,2600 → 440,2631 → 546,2631 → 546,2690 → 334,2690 → 334,2631 → 440,2631 → 440,2600
+  Edge(60)  320,3385 — 560,3385
+  Edge(35)  560,3385 → 560,3411 → 872,3411 → 872,1654 → 201,1654 → 201,1628
+  Edge(49)  440,2296 → 440,2322 → 872,2322 → 872,1654 → 201,1654 → 201,1628
+  Edge(52)  440,2296 → 440,2322 → 872,2322 → 872,1654 → 201,1654 → 201,1628
+  Edge(54)  440,2877 → 440,2903 → 872,2903 → 872,1654 → 440,1654 → 440,1628
+  Edge(59)  440,3081 → 440,3107 → 872,3107 → 872,1654 → 201,1654 → 201,1628
+  Edge(62)  440,3081 → 440,3107 → 872,3107 → 872,1654 → 201,1654 → 201,1628
+  Edge(63)  201,3589 — 440,3589
+  Edge(65)  440,3589 — 679,3589
+  Edge(68)  440,3589 → 440,3620 → 546,3620 → 546,3679 → 334,3679 → 334,3620 → 440,3620 → 440,3589
+  Edge(75)  679,3589 → 679,3752 → 321,3752 → 321,3620 → 440,3620 → 440,3589
+  Edge(67)  440,3589 → 440,3616 → 21,3616 → 21,4053 → 440,4053
+  Edge(66)  440,3589 → 440,3616 → 21,3616 → 21,4363 → 440,4363
+  Edge(72)  440,4363 → 859,4363 → 859,3616 → 679,3616 → 679,3589
+  440,336  Back to Draft the local ticket · Retry
+  440,386  Back to Draft the local ticket · Retry
+  440,436  Back to Draft the local ticket · Retry
+  440,486  Back to Draft the local ticket · Retry
+  440,560  Choice at Check ticket findings · The review still has concerns
+  440,916  Retry
+  440,1155  Back to Map each criterion to tests and slices · Retry
+  440,1205  Back to Map each criterion to tests and slices · Retry
+  440,1255  Back to Map each criterion to tests and slices · Retry
+  440,1329  Choice at Check plan findings · The review still has concerns
+  320,1685  Retry
+  440,1758  Retry
+  440,1839  Choice at Run tests and verify the build · The checks finish with a test record
+  440,2151  After all lanes finish
+  440,2351  Back to Implement the approved phase · Retry
+  440,2401  Back to Implement the approved phase · Retry
+  440,2461  Choice · The reviewers need your decision or The reviewers found concerns · This is the third pass in a set of three
+  440,2657  Retry
+  440,2738  Choice · You choose Polish manually with a version ready to edit
+  440,2932  Back to Check the change against the working plan · Retry
+  440,3136  Back to Implement the approved phase · Retry
+  440,3186  Back to Implement the approved phase · Retry
+  440,3246  Choice · The reviewed version is saved · The cleanup is complete
+  440,3440  Back to Implement the approved phase · Retry
+  440,3646  Retry
+  500,3719  Retry
+  440,3790  Back to Implement the approved phase · Retry
+  440,3840  End at Retain the approved local revision · The local version matches the review and approval is recorded
+  440,3914  Choice at Review the implementation · You choose Back to RED and give a reason
+  440,4108  Continues at Select the next slice
+  440,4158  Ends in failure · The work could not be reopened
+  440,4224  Choice at Review the implementation · You choose Targeted edit to review a correction
+  440,4418  Rejoins at Retain the approved local revision
+  440,4468  Ends in failure · The answer is not recognized
+
+builtin/review-pr
+880 × 168  None
+  201,113  review/review_diff
+  440,113  decision/review_decision
+  679,113  post/post_findings
+  Edge(1)  201,113 — 440,113
+  Edge(2)  440,113 — 679,113
+
+composite/fix-until-tests-pass
+880 × 551  None
+  320,113  implement/implement
+  560,113  test/run_tests
+  440,454  report/report_failure
+  Edge(1)  320,113 — 560,113
+  Edge(4)  560,113 → 560,203 → 320,203 → 320,113
+  Edge(3)  560,113 → 560,140 → 21,140 → 21,454 → 440,454
+  440,170  Retry · limit 5
+  440,241  End at Run tests · The tests pass
+  440,315  Choice at Run tests · The command cannot run or cannot be found (exit 126 or 127), so repairs are skipped or The tests still fail on the fifth attempt
+  440,509  Ends in failure · Depending on the result
+
+composite/mergeability
+880 × 749  None
+  65,100  reviews/correctness/review/correctness
+  65,202  reviews/integration/review/integration
+  65,304  reviews/security_data/review/security_data
+  65,406  reviews/operations/review/operations
+  201,635  collect/collect
+  440,635  assess/assess
+  679,635  report/advice
+  Lane { group: 0, lane: 0 }  19,100 — 65,100 — 65,150 — 861,150
+  Lane { group: 0, lane: 1 }  19,202 — 65,202 — 65,252 — 861,252
+  Lane { group: 0, lane: 2 }  19,304 — 65,304 — 65,354 — 861,354
+  Lane { group: 0, lane: 3 }  19,406 — 65,406 — 65,456 — 861,456
+  Split(0)  19,58 — 19,456
+  Join(0)  861,58 — 861,456
+  Edge(8)  201,635 — 440,635
+  Edge(10)  440,635 — 679,635
+  Edge(13)  679,635 → 679,725 → 440,725 → 440,635
+  440,490  After all lanes finish
+  560,692  Retry · limit 1
+
+composite/review-and-open-pr
+880 × 218  None
+  320,113  review/review_gate
+  560,113  publish/open_pr
+  Edge(1)  320,113 — 560,113
+  440,168  End at Open pull request · The pull request command succeeds
+
+composite/review-local-change
+880 × 318  None
+  65,100  reviewers/design/read/review_design
+  65,202  reviewers/coverage/read/review_tests
+  Lane { group: 0, lane: 0 }  19,100 — 65,100 — 65,150 — 861,150
+  Lane { group: 0, lane: 1 }  19,202 — 65,202 — 65,252 — 861,252
+  Split(0)  19,58 — 19,252
+  Join(0)  861,58 — 861,252
+  440,286  After all lanes finish
+
+project/implement-feature
+880 × 3453  None
+  320,113  prepare/prepare
+  560,113  challenge/challenge
+  440,381  refine/refine
+  440,691  record_no_change/record_no_change
+  201,951  red/red
+  440,951  green/green
+  679,951  test_green/test_green
+  440,1141  correct_tests/correct_tests
+  320,1386  refactor/refactor
+  560,1386  test_refactor/test_refactor
+  440,1627  snapshot/snapshot
+  65,1818  mergeability/mergeability/reviews/correctness/review/correctness
+  65,1920  mergeability/mergeability/reviews/integration/review/integration
+  65,2022  mergeability/mergeability/reviews/security_data/review/security_data
+  65,2124  mergeability/mergeability/reviews/operations/review/operations
+  201,2353  mergeability/mergeability/collect/collect
+  440,2353  mergeability/mergeability/assess/assess
+  679,2353  mergeability/mergeability/report/advice
+  440,2630  fix_mergeability/fix_mergeability
+  440,2834  test_fixes/test_fixes
+  320,3038  pull_request/pull_request
+  560,3038  publish/publish
+  440,3306  approve_major/approve_major
+  Edge(1)  320,113 — 560,113
+  Edge(6)  560,113 → 560,140 → 21,140 → 21,381 → 440,381
+  Edge(5)  560,113 → 560,140 → 21,140 → 21,691 → 440,691
+  Edge(12)  201,951 — 440,951
+  Edge(14)  440,951 — 679,951
+  Edge(16)  440,951 → 440,982 → 546,982 → 546,1141 → 440,1141
+  Edge(18)  440,1141 → 334,1141 → 334,982 → 440,982 → 440,951
+  Edge(21)  679,951 → 679,1235 → 321,1235 → 321,982 → 440,982 → 440,951
+  Edge(23)  320,1386 — 560,1386
+  Edge(26)  560,1386 → 560,1476 → 320,1476 → 320,1386
+  Lane { group: 0, lane: 0 }  19,1818 — 65,1818 — 65,1868 — 861,1868
+  Lane { group: 0, lane: 1 }  19,1920 — 65,1920 — 65,1970 — 861,1970
+  Lane { group: 0, lane: 2 }  19,2022 — 65,2022 — 65,2072 — 861,2072
+  Lane { group: 0, lane: 3 }  19,2124 — 65,2124 — 65,2174 — 861,2174
+  Split(0)  19,1776 — 19,2174
+  Join(0)  861,1776 — 861,2174
+  Edge(38)  201,2353 — 440,2353
+  Edge(40)  440,2353 — 679,2353
+  Edge(42)  679,2353 → 679,2443 → 440,2443 → 440,2353
+  Edge(50)  440,2834 → 440,2860 → 872,2860 → 872,1653 → 440,1653 → 440,1627
+  Edge(54)  320,3038 — 560,3038
+  Edge(53)  320,3038 → 320,3065 → 21,3065 → 21,3306 → 440,3306
+  Edge(55)  440,3306 → 859,3306 → 859,3065 → 560,3065 → 560,3038
+  440,168  End at Challenge the issue · The result needs human review
+  440,242  Choice at Challenge the issue · The issue needs clarification and has questions and answers · Fewer than three refinements have been tried
+  440,436  Back to Challenge the issue · Retry · limit 3
+  440,486  End · A person needs to review the issue
+  440,552  Choice at Challenge the issue · The issue needs no change
+  440,746  End · Cancellation of this issue is confirmed
+  440,796  Ends in failure · The cancellation is unconfirmed
+  440,1008  Retry · limit 2
+  500,1202  Retry
+  440,1443  Retry
+  440,1692  Choice at Capture the tested worktree without staging it · The revision and its changes are recorded · Fewer than three review rounds have run
+  440,2208  After all lanes finish
+  560,2410  Retry · limit 1
+  440,2491  Choice · The report and supporting records pass validation · The review says HOLD or BLOCK, so the findings go to repair
+  440,2695  Choice · A fix passed its checks or no safe fix was found · The fix needs the full project checks
+  440,2889  Back to Capture the tested worktree without staging it · Retry · limit 3
+  440,3093  End at Commit · The open pull request is verified
+  440,3167  Choice at Prepare the pull request for the sealed changes · The pull request is ready for a version check · A breaking change needs your approval
+  440,3361  Rejoins at Commit
+  440,3411  Ends in failure · You decline and the run ends without publication
+
+project/pr-mergeability
+880 × 1003  None
+  320,113  pin/snapshot
+  560,113  prepare/prepare
+  65,304  reviews/advice/reviews/correctness/review/correctness
+  65,406  reviews/advice/reviews/integration/review/integration
+  65,508  reviews/advice/reviews/security_data/review/security_data
+  65,610  reviews/advice/reviews/operations/review/operations
+  137,839  reviews/advice/collect/collect
+  339,839  reviews/advice/assess/assess
+  541,839  reviews/advice/report/advice
+  743,839  publish/publish
+  Edge(1)  320,113 — 560,113
+  Lane { group: 0, lane: 0 }  19,304 — 65,304 — 65,354 — 861,354
+  Lane { group: 0, lane: 1 }  19,406 — 65,406 — 65,456 — 861,456
+  Lane { group: 0, lane: 2 }  19,508 — 65,508 — 65,558 — 861,558
+  Lane { group: 0, lane: 3 }  19,610 — 65,610 — 65,660 — 861,660
+  Split(0)  19,262 — 19,660
+  Join(0)  861,262 — 861,660
+  Edge(12)  137,839 — 339,839
+  Edge(14)  339,839 — 541,839
+  Edge(18)  541,839 — 743,839
+  Edge(16)  541,839 → 541,929 → 339,929 → 339,839
+  Edge(22)  743,839 → 743,865 → 872,865 → 872,139 → 560,139 → 560,113
+  440,178  Choice at Prepare the PR revision and merge-base diff · The revision and its changes are ready
+  440,694  After all lanes finish
+  440,896  Retry · limit 1
+  440,967  Back to Prepare the PR revision and merge-base diff · Retry · limit 3

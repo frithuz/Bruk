@@ -3,6 +3,8 @@
 //! visits and transitions supply their state without moving any boxes.
 mod layout;
 mod network;
+mod parallel;
+pub use parallel::{Lane, Parallel};
 mod progress;
 pub use progress::{Mark, Progress, State, Travel};
 #[cfg(test)]
@@ -16,7 +18,7 @@ use super::{
 use crate::{NodePath, chart::diagram::Diagram};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use layout::{Caption, Layout, Metrics, Point, Rect, Station, Track};
+pub use layout::{Caption, GroupHeader, Layout, Metrics, Point, Rect, Station, Track, TrackSource};
 
 pub type StopId = usize;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +90,7 @@ pub struct Plan {
     pub main: Vec<StopId>,
     pub loops: Vec<Loop>,
     pub progress: Progress,
+    pub parallel: Vec<Parallel>,
     pub simple: Option<Simple>,
 }
 

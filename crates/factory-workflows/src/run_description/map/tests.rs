@@ -95,6 +95,7 @@ pub(super) fn verify(layout: &Layout) {
         boxes.push(s.text);
     }
     boxes.extend(layout.captions.iter().map(|l| l.bounds));
+    boxes.extend(layout.groups.iter().map(|g| g.bounds));
     for (i, &a) in boxes.iter().enumerate() {
         assert!(
             a.x >= 0.
@@ -417,7 +418,7 @@ fn implement_feature_has_a_choice_with_a_rejoin_a_correction_and_an_early_end() 
         assert!(
             l.tracks
                 .iter()
-                .any(|t| t.connection == p.link(approve, publish).unwrap())
+                .any(|t| t.source == TrackSource::Edge(p.link(approve, publish).unwrap()))
         );
     }
 }
@@ -459,3 +460,6 @@ states:
     );
     verify(&l);
 }
+
+mod parallel;
+mod snapshots;

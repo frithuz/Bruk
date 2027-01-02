@@ -52,7 +52,13 @@ impl Plan {
                 continue;
             }
             let key = StepKey::Path(node.path.clone());
-            let visits = d.step(&key).map(|s| s.visits.clone()).unwrap_or_default();
+            let mut visits = d.step(&key).map(|s| s.visits.clone()).unwrap_or_default();
+            // Before definitions were frozen, the only reliable owner
+            // of a composite's internal visits was this exact call site.
+            if node.work.is_some_and(|w| w.src.starts_with("composite/")) {
+                visits.extend(d.steps.iter().filter(|s|matches!(&s.key,StepKey::Path(path) if path!=&node.path && path.is_within(&node.path))).flat_map(|s|s.visits.iter().copied()));
+                visits.sort_unstable();
+            }
             ids[i] = Some(plan.stops.len());
             plan.stops.push(Stop {
                 key,
@@ -76,6 +82,7 @@ impl Plan {
             plan.find_detours();
         }
         plan.progress = plan.progress(run, d);
+        plan.parallel = plan.groups(&graph, run, d);
         plan
     }
 
@@ -251,6 +258,7 @@ impl Plan {
         let mut dist = vec![usize::MAX; n];
         let mut parent = vec![None; n];
         let mut tied = vec![false; n];
+        let mut last_job = vec![None; n];
         let mut ends = vec![];
         dist[g.start] = 0;
         for &i in order {
@@ -270,8 +278,12 @@ impl Plan {
                 if next < dist[j] {
                     dist[j] = next;
                     parent[j] = Some(i);
+                    last_job[j] = ids[i].or(last_job[i]);
                     tied[j] = false;
-                } else if next == dist[j] && parent[j] != Some(i) && g.nodes[j].join.is_none() {
+                } else if next == dist[j]
+                    && last_job[j] != ids[i].or(last_job[i])
+                    && g.nodes[j].join.is_none()
+                {
                     tied[j] = true;
                 }
             }

@@ -62,8 +62,22 @@ pub struct Station {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub points: Vec<Point>,
-    pub connection: usize,
+    pub source: TrackSource,
     pub arrow: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackSource {
+    Edge(usize),
+    Lane { group: usize, lane: usize },
+    Split(usize),
+    Join(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupHeader {
+    pub group: usize,
+    pub bounds: Rect,
+    pub open: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Caption {
@@ -80,10 +94,12 @@ pub struct Layout {
     pub stations: Vec<Station>,
     pub tracks: Vec<Track>,
     pub captions: Vec<Caption>,
+    pub groups: Vec<GroupHeader>,
     pub simple: Option<Simple>,
 }
 
 mod choices;
+mod lanes;
 
 impl Layout {
     pub(super) fn place(plan: &Plan, m: Metrics, folded: &BTreeSet<String>) -> Self {
@@ -108,6 +124,10 @@ impl Layout {
                     p.y += layout.height;
                 }
             }
+            for g in &mut block.groups {
+                g.bounds.y += layout.height;
+            }
+            layout.groups.extend(block.groups);
             layout.stations.extend(block.stations);
             layout.captions.extend(block.captions);
             layout.tracks.extend(block.tracks);
@@ -130,6 +150,9 @@ impl Plan {
     }
 
     pub fn part(&self, m: Metrics, part: Option<&str>) -> Layout {
+        self.part_open(m, part, &BTreeSet::new())
+    }
+    pub fn part_open(&self, m: Metrics, part: Option<&str>, open: &BTreeSet<NodePath>) -> Layout {
         let m = Metrics {
             width: m.width.max(64.),
             line: m.line.max(12.),
@@ -142,6 +165,10 @@ impl Plan {
             ..Layout::default()
         };
         let ids = (0..self.stops.len()).filter(|&id| self.stops[id].part.as_deref() == part);
+        if ids.clone().any(|id| !self.stops[id].lanes.is_empty()) {
+            layout.parallel(self, m, ids.collect(), open);
+            return layout;
+        }
         if layout.simple.is_some() {
             layout.ordered(self, m, ids);
             return layout;
@@ -271,7 +298,7 @@ impl Layout {
     fn track(&mut self, connection: usize, arrow: bool, points: Vec<Point>) {
         self.tracks.push(Track {
             points,
-            connection,
+            source: TrackSource::Edge(connection),
             arrow,
         });
     }

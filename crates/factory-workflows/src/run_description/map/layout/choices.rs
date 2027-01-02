@@ -5,13 +5,30 @@ use super::*;
 
 impl Plan {
     pub fn reason(&self, c: &Connection) -> String {
-        // Prefer the decision nearest the destination. That decision
-        // can be in a hidden state after the step completed.
-        c.decisions
-            .iter()
-            .rev()
-            .find_map(|&i| self.decisions[i].words.clone())
-            .unwrap_or_else(|| "Depending on the result".into())
+        // Several guards can lead to the same step (for example,
+        // missing test command or exhausted attempts). Preserve both.
+        let mut parts: Vec<(&NodePath, Vec<&str>)> = Vec::new();
+        for &i in &c.decisions {
+            let d = &self.decisions[i];
+            let Some(words) = d.words.as_deref() else {
+                continue;
+            };
+            if let Some((_, alternatives)) = parts.iter_mut().find(|(path, _)| **path == d.from) {
+                if !alternatives.contains(&words) {
+                    alternatives.push(words);
+                }
+            } else {
+                parts.push((&d.from, vec![words]));
+            }
+        }
+        if parts.is_empty() {
+            return "Depending on the result".into();
+        }
+        parts
+            .into_iter()
+            .map(|(_, a)| a.join(" or "))
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 }
 impl Layout {
