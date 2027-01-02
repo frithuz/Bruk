@@ -1298,6 +1298,9 @@ fn start_machine(
     }
 
     batch(|| {
+        if retried {
+            crate::run_page::history::invalidate();
+        }
         core().with_untracked(|core| {
             shell().update(|shell| {
                 run_views().update(|run_views| {
@@ -1969,6 +1972,7 @@ fn start_machine(
                             keep
                         });
                     }
+                    crate::run_page::history::invalidate();
                     // Stop can arrive after the runner commits but before this
                     // batch reaches the UI. Stop the saved segment in that case.
                     if control_for_gates.is_stopped() && matches!(event, RunnerEvent::RunFinished { status: RunExecutionState::Paused, .. }) {

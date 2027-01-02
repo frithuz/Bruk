@@ -1,6 +1,7 @@
 //! Session-only navigation. The displayed run, a historical selection
 //! and the runner's live steering target have independent identities.
 pub use crate::runs::project_runs::ago;
+pub mod history;
 pub mod others;
 
 /// Borrow the selected run for the duration of a single reactive
@@ -483,10 +484,12 @@ pub fn remember(id: &str, f: impl FnOnce(&mut Memory)) {
     global::<Memories>().update(|m| f(m.0.entry(id.into()).or_default()));
 }
 pub(crate) fn reset() {
+    history::invalidate();
     nav().set(Navigation::default());
     global::<Memories>().set(Memories::default());
 }
 pub(crate) fn forget(id: &str) {
+    history::invalidate();
     global::<Memories>().update(|m| {
         m.0.remove(id);
     });

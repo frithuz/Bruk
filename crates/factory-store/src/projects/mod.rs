@@ -525,6 +525,7 @@ pub fn open_or_register_project_path(path: &Path) -> bool {
 /// Apply a committed removal to this profile. A project linked later under
 /// the same name must not inherit an Inbox item or recover an old run.
 fn project_removed(id: ProjectId, name: &str) {
+    crate::run_page::history::invalidate();
     let mut notifications = Vec::new();
     update_app_state(|s| {
         let managed_clone = s

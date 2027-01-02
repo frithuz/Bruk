@@ -1837,6 +1837,7 @@ fn end_saved_run(
         s.held.interrupted.remove(&run_id);
         s.workspace.saved_run_changed(s.core, saved.project_id);
         s.runs_overview.saved_run_changed(saved.project_id);
+        crate::run_page::history::invalidate();
         s.run_views
             .replace_shown_run(&key, saved.run_number, &saved.view);
         closed = s.inbox.settle_held_run(&run_id, outcome);

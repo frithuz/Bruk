@@ -49,6 +49,7 @@ mod audit;
 mod delivery;
 pub use audit::AuditStatus;
 pub use delivery::AuditPreferences;
+pub mod durations;
 pub mod inspection;
 mod journal;
 mod removal;

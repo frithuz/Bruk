@@ -199,6 +199,7 @@ pub fn set_demo_mode(enabled: bool) {
         }
 
         appearance_to_apply = Some(next.core.preferences.appearance.clone());
+        crate::run_page::history::invalidate();
         s.set(next);
     });
     if let Some(appearance) = appearance_to_apply {

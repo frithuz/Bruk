@@ -480,6 +480,7 @@ fn change(
                 s.run_views.workflow_run_selected_step = view.active_step_index;
             }
             s.refresh_demo_runs();
+            crate::run_page::history::invalidate();
         }
     });
     changed
