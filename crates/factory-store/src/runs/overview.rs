@@ -112,21 +112,34 @@ impl RunsFilters {
     }
 
     /// Whether they keep `run`, as it is now, as [`Self::saved_filter`] keeps the saved runs.
-    fn keeps(&self, run: &ProjectRun) -> bool {
+    fn keeps(&self, run: &ProjectRun, held: &HeldRuns) -> bool {
         let states = self.status.states();
-        (states.is_empty() || states.contains(&run.state))
-            && self
+        if (!states.is_empty() && !states.contains(&run.state))
+            || self
                 .workflow_id
                 .as_ref()
-                .is_none_or(|id| *id == run.workflow_id)
-            && run_matches_search(
+                .is_some_and(|id| *id != run.workflow_id)
+        {
+            return false;
+        }
+        let matches = |summary: &str| {
+            run_matches_search(
                 &self.search,
                 run.run_number,
                 run.work_key.as_ref().map(|key| key.number),
-                &run.summary,
+                summary,
                 &run.workflow_name,
                 &run.branch_name,
             )
+        };
+        // Held rows are excluded from the SQLite search. Keep matching
+        // their saved reason when the displayed action has changed.
+        matches(&run.summary)
+            || (run.kind == ProjectRunKind::Held
+                && held
+                    .runs
+                    .get(&run.id)
+                    .is_some_and(|h| h.saved.summary != run.summary && matches(&h.saved.summary)))
     }
 
     /// The filter that keeps the saved runs they keep, leaving out `listed`, the runs listed as
@@ -416,7 +429,10 @@ impl RunsOverview {
         }
         let mut listed: Vec<String> = going.iter().map(|run| run.id.clone()).collect();
         listed.sort();
-        let kept: Vec<&ProjectRun> = going.iter().filter(|run| filters.keeps(run)).collect();
+        let kept: Vec<&ProjectRun> = going
+            .iter()
+            .filter(|run| filters.keeps(run, held))
+            .collect();
         let saved = self.saved_runs(
             core,
             SavedRunsKey {

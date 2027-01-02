@@ -94,7 +94,22 @@ fn right_now(app: &App) -> String {
         .name
 }
 
-fn check_inbox_after_access_returns(app: &mut App, action: &str) {
+fn check_history_and_inbox_after_access_returns(app: &mut App, action: &str, recorded: &str) {
+    app.press_key("mod+y").unwrap();
+    app.wait_for("id:runs-row-1").unwrap();
+    let history = app.screen().texts().join(" ");
+    assert!(history.contains(action), "{history}");
+    assert!(
+        !history.contains("isn't signed in") && !history.contains("no longer offers"),
+        "{history}"
+    );
+    // Find the same hold by the original problem and by what can be done now.
+    for query in [recorded, action] {
+        app.type_text("id:runs-search", query).unwrap();
+        app.wait_for("id:runs-clear-filters").unwrap();
+        assert!(shows(app, "id:runs-row-1"), "didn't find run 1 by {query}");
+        app.press("id:runs-clear-filters").unwrap();
+    }
     app.press("id:sidebar-inbox-btn").unwrap();
     press_for(app, "label:/^Select Run #1 /", "id:inbox-held-open-run");
     let texts = app.screen().texts().join(" ");
@@ -250,7 +265,12 @@ states:
             !now.contains("no longer offers") && !now.contains("isn't signed in"),
             "{now}"
         );
-        check_inbox_after_access_returns(&mut app, "Keep");
+        let previous = if signs_out {
+            "isn't signed in"
+        } else {
+            "no longer offers"
+        };
+        check_history_and_inbox_after_access_returns(&mut app, "Keep", previous);
         if !signs_out {
             // Losing access again must withdraw the decision without
             // consuming it, even while the run remains on screen.
@@ -496,7 +516,7 @@ fn signing_back_in_updates_the_story_when_only_the_other_lane_needs_review() {
     }
     let now = right_now(&lanes.app);
     assert!(now.contains("Resume") && now.contains("backend"), "{now}");
-    check_inbox_after_access_returns(&mut lanes.app, "Resume");
+    check_history_and_inbox_after_access_returns(&mut lanes.app, "Resume", "isn't signed in");
     assert_eq!(saved_run(&lanes.db_path, 1).status, State::NeedsSignIn);
     lanes.app.press("id:wf-held-resume").unwrap();
     lanes.keep_backends_change_and_finish();

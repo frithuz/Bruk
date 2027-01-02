@@ -296,13 +296,16 @@ pub(crate) fn try_live_and_held_runs(
         .filter(|run| run.saved.project_id == project_id)
     {
         if listed.insert(run.saved.id.clone()) {
-            runs.push(ProjectRun {
-                state: run.live_state(core),
-                summary: run
-                    .live_summary(core)
-                    .unwrap_or_else(|| run.saved.summary.clone()),
-                ..ProjectRun::saved(&run.saved.to_summary(), ProjectRunKind::Held)
-            });
+            let mut shown = ProjectRun::saved(&run.saved.to_summary(), ProjectRunKind::Held);
+            shown.state = run.live_state(core);
+            // History searches the recorded title. Only replace it when
+            // the reason has changed or it leaves out a settings decision.
+            if (shown.state != run.saved.status || run.settings_wait())
+                && let Some(reason) = run.live_summary(core)
+            {
+                shown.summary = reason;
+            }
+            runs.push(shown);
         }
     }
     sort_newest_first(&mut runs);
