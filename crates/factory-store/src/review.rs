@@ -2,6 +2,7 @@
 //! the same target, draft, choice validation, redaction and acknowledgement.
 pub mod bookmarks;
 pub mod drafts;
+mod link;
 use crate::{
     inbox::{conversations::redact_answers, inbox},
     jobs::run_in_background,
@@ -21,6 +22,7 @@ use factory_workflows::{
     changes::ReviewSeal,
     run_description::review::{self, Effect, OptionShown},
 };
+pub use link::{Original, watch_inbox_answers};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,9 +73,14 @@ fn with_request<T>(gate: &str, read: impl FnOnce(&WorkflowRunViewData, Target) -
             )
         })
     });
+    // The same request can outlive the registration of its runner.
+    // Follow both transitions through Pause and Resume, including
+    // the gap before the new runner presents this occurrence again.
     if let Some((id, row, project, key)) = live {
+        held_runs().with(|_| ());
         return run_views().with(|v| bind(v.live_view(&key, &id)?, project, &id, row, false));
     }
+    run_views().with(|_| ());
     held_runs().with(|h| {
         let (r, row) = h.runs.values().find_map(|r| {
             let row = r
@@ -284,15 +291,7 @@ fn send(t: &Target, mut answer: GateAnswer, reply: Reply) {
         return;
     }
     if !matches!(answer, GateAnswer::RequestChanges { .. })
-        && with_request(id, |r, _| {
-            let changes = &r.facts.changes;
-            changes.gates.get(id).is_some_and(|s| {
-                s.files.iter().any(|f| {
-                    let patch = changes.patches.get(&f.file.version);
-                    !f.file.complete_patch(patch.map(|p| p.as_slice()))
-                })
-            })
-        }) == Some(true)
+        && t.review_data() == Original::Unreadable
     {
         reject(id, Failure::Unavailable);
         return;
@@ -438,11 +437,9 @@ fn send(t: &Target, mut answer: GateAnswer, reply: Reply) {
 
 fn accepted(t: &Target, answer: GateAnswer) {
     let id = &t.gate;
-    let status = if t.held {
-        "Saved for resume"
-    } else {
-        "Review submitted"
-    };
+    let status = t.acknowledgement();
+    let from_inbox = crate::active_view() == crate::ActiveView::Inbox
+        && crate::inbox_selected_id().as_ref() == Some(id);
     inbox().update(|s| {
         let answered = match answer {
             GateAnswer::Approve { note } => s.inbox.approve_review(id, note.as_deref()),
@@ -461,5 +458,11 @@ fn accepted(t: &Target, answer: GateAnswer) {
             s.sync_inbox_selection_and_drafts();
         }
     });
+    link::accepted(t, from_inbox);
+    acknowledgement(t);
+}
+
+fn acknowledgement(t: &Target) {
+    let status = t.acknowledgement();
     set_status_message(format!("{status} · Run #{} · {}", t.number, t.title));
 }

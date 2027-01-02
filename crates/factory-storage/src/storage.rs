@@ -1748,6 +1748,19 @@ impl ProjectDatabase {
             .optional()?)
     }
 
+    /// Restore the prompts, files and choices of suspended reviews
+    /// without loading their transcripts and patches a second time.
+    pub fn review_requests(&self, project: u64, run: &str) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT event_json FROM run_events
+             WHERE run_id = ?1 AND project_id = ?2
+             AND CASE WHEN json_valid(event_json) THEN json_extract(event_json, '$.kind') END = 'approval_requested'
+             ORDER BY seq DESC",
+        )?;
+        let rows = stmt.query_map(params![run, project as i64], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Run `run_id`'s history (BRUK-165): every event saved of it, oldest first.
     pub fn list_run_events(&self, run_id: &str) -> Result<Vec<SavedRunEvent>, StorageError> {
         let mut stmt = self.conn.prepare(

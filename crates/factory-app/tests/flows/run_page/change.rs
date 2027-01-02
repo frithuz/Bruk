@@ -91,11 +91,8 @@ fn reopen_the_final_version_and_read_the_agents_attributed_message() {
     assert_eq!(Layout::of(app.screen()).lines("id:rp-description"), 3);
 }
 
-#[test]
-fn latest_work_cannot_answer_a_gate_or_take_its_draft() {
-    let temp = TempDir::new().unwrap();
-    crate::agent_modules_flows::init_repo(&temp.path().join("project"));
-    let definition = review::REVIEW.replace(
+pub(super) fn report() -> String {
+    review::REVIEW.replace(
         "initial: review\nstates:",
         r#"initial: write
 states:
@@ -106,7 +103,14 @@ states:
       src: bruk.shell
       input: {command: 'echo done > report.txt', writes: true}
       onDone: {target: review}"#,
-    );
+    )
+}
+
+#[test]
+fn latest_work_cannot_answer_a_gate_or_take_its_draft() {
+    let temp = TempDir::new().unwrap();
+    crate::agent_modules_flows::init_repo(&temp.path().join("project"));
+    let definition = report();
     let mut app = launch(&temp, &definition);
     app.wait_for("id:wf-approve-gate-btn").unwrap();
     app.press("id:rp-look").unwrap();

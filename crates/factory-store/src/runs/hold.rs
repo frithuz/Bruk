@@ -1244,35 +1244,34 @@ pub(crate) fn file_held_run_items(
         if !journal.as_ref().is_some_and(|j| j.waiting_for_answers()) {
             let _ = inbox.file_held_run(run);
         }
-        if let Some(journal) = journal {
-            inbox.restore_questions(&run.saved, &journal);
-        }
-        // Reconstruct the original review alongside the hold. Only the
-        // pending occurrence may reappear, never an earlier revision.
+        let (Some(db), Some(journal)) = (db, journal) else {
+            continue;
+        };
         let saved = &run.saved;
-        let Some(db) = db else { continue };
-        let mut pending = db
-            .artifact_attempts(saved.project_id, &saved.id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|attempt| attempt.ended_ms.is_none() && attempt.scope.inputs.is_some())
-            .filter_map(|attempt| attempt.review)
-            .filter(|review| review.choice.is_none())
-            .map(|review| review.gate_id)
+        inbox.restore_questions(saved, &journal);
+
+        // A held review need not declare local files. Match both the
+        // pending work in the checkpoint and the exact row presented.
+        let mut pending = journal
+            .checkpoint()
+            .unanswered_gates()
             .collect::<BTreeSet<_>>();
         if pending.is_empty() {
             continue;
         }
-        for event in db
-            .list_run_events(&saved.id)
+        for json in db
+            .review_requests(saved.project_id, &saved.id)
             .unwrap_or_default()
-            .iter()
-            .rev()
         {
-            if let Ok(event) = RunnerEvent::from_history_json(&event.event_json)
+            if let Ok(event) = RunnerEvent::from_history_json(&json)
                 && let Some(gate) = super::registry::ReviewGate::from_event(&event)
+                && saved.view.steps.get(gate.step_index).is_some_and(|step| {
+                    step.status == factory_workflows::RunStepStatus::NeedsApproval
+                        && step.gate_id.as_ref() == Some(&gate.gate_id)
+                })
                 && pending.remove(&gate.gate_id)
             {
+                let gate = gate.with_original_files(Some(&saved.view));
                 let _ = inbox.file_saved_request(gate.attention_request(
                     &saved.project_name,
                     &saved.workflow_name,

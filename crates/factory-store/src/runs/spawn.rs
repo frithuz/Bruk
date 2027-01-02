@@ -1610,6 +1610,9 @@ fn start_machine(
                             },
                         );
                     }
+                    let gate = run_views().with_untracked(|views| {
+                        gate.with_original_files(views.live_view(&run_key, &run_id))
+                    });
                     let req = gate.attention_request(&proj_name, &wf_name, run_number, work_key.as_ref());
                     inbox().update(|s| {
                         // A gate that waits again as its held run goes on (BRUK-175) has kept

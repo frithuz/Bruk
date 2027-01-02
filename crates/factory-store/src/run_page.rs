@@ -370,6 +370,11 @@ pub fn follow(to: Destination, selection: Option<Selection>, inbox: Option<Strin
         true
     })
 }
+pub(crate) fn reviewing_from_inbox(gate: &str) -> bool {
+    nav().with_untracked(|n| matches!(n.history.first(), Some(Origin::Inbox(id)) if id == gate))
+        && matches!(screen(), Screen::Changes(Some(id)) if id == gate)
+}
+
 pub fn linked() -> bool {
     let run = active_run_id();
     nav().with(|n| {
@@ -409,6 +414,7 @@ pub fn back() {
             Some(Origin::Inbox(id)) => {
                 nav().update(|n| {
                     n.depart();
+                    n.restore = Some(Focus::Named(format!("inbox-review-{id}")));
                     n.history.clear();
                     n.current = None;
                     n.filters = Filters::default();

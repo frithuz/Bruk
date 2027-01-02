@@ -317,6 +317,23 @@ impl ReviewGate {
         }
     }
 
+    /// When a waiting gate reopens, its event can describe a newer
+    /// checkout. Only the manifest reviewed at this occurrence may
+    /// supply Inbox file names and line counts.
+    pub(crate) fn with_original_files(mut self, view: Option<&WorkflowRunViewData>) -> Self {
+        self.files = view
+            .and_then(|v| v.facts.changes.gates.get(&self.gate_id))
+            .into_iter()
+            .flat_map(|snapshot| &snapshot.files)
+            .map(|reviewed| ReviewFileStat {
+                path: reviewed.file.path.clone(),
+                additions: u32::try_from(reviewed.file.additions).unwrap_or(u32::MAX),
+                deletions: u32::try_from(reviewed.file.deletions).unwrap_or(u32::MAX),
+            })
+            .collect();
+        self
+    }
+
     /// The gate's Inbox item, for run `run_number` of `workflow_name` in `project_name`.
     pub(crate) fn attention_request(
         self,
@@ -349,7 +366,7 @@ impl ReviewGate {
                 summary: self.prompt,
                 branch: self.branch_name,
                 base_branch: self.base_branch,
-                tests_summary: "Workflow paused at approval gate".to_owned(),
+                tests_summary: "Review requested".to_owned(),
                 files: self.files,
                 choices: self.choices,
             }),

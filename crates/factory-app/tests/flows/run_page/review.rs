@@ -69,7 +69,7 @@ fn repeated_review_has_an_empty_note_and_competing_approval_shortcuts_submit_onc
     }
 }
 
-fn worktree(project: &std::path::Path) -> std::path::PathBuf {
+pub(super) fn worktree(project: &std::path::Path) -> std::path::PathBuf {
     let list = std::process::Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .current_dir(project)
@@ -114,31 +114,7 @@ fn an_unreported_file_edit_blocks_approval_and_keeps_the_original_draft() {
 #[test]
 fn approval_shortcut_stays_on_the_selected_parallel_request() {
     let temp = TempDir::new().unwrap();
-    let mut app = launch(
-        &temp,
-        r#"id: release
-meta: {bruk: {name: Release}}
-initial: checks
-states:
-  checks:
-    type: parallel
-    states:
-      policy:
-        initial: terms
-        states:
-          terms:
-            invoke: {id: terms, src: bruk.gate, input: {prompt: Check the terms.}, onDone: {target: done}}
-          done: {type: final}
-      design:
-        initial: color
-        states:
-          color:
-            invoke: {id: color, src: bruk.gate, input: {prompt: Check the color.}, onDone: {target: done}}
-          done: {type: final}
-    onDone: {target: done}
-  done: {type: final}
-"#,
-    );
+    let mut app = launch(&temp, PARALLEL);
     app.wait_for("id:rp-request-1").unwrap();
     app.press("id:rp-request-0").unwrap();
     app.wait_for("id:review-row-0").unwrap();
@@ -166,3 +142,26 @@ states:
         );
     }
 }
+
+pub(super) const PARALLEL: &str = r#"id: release
+meta: {bruk: {name: Release}}
+initial: checks
+states:
+  checks:
+    type: parallel
+    states:
+      policy:
+        initial: terms
+        states:
+          terms:
+            invoke: {id: terms, src: bruk.gate, input: {prompt: Check the terms.}, onDone: {target: done}}
+          done: {type: final}
+      design:
+        initial: color
+        states:
+          color:
+            invoke: {id: color, src: bruk.gate, input: {prompt: Check the color.}, onDone: {target: done}}
+          done: {type: final}
+    onDone: {target: done}
+  done: {type: final}
+"#;

@@ -38,6 +38,18 @@ pub fn inbox_header_controls() -> impl IntoElement {
 
 /// Primary-window Inbox view: oldest-first master-detail split plus shortcut footer bar.
 pub fn inbox_view() -> impl IntoElement {
+    inbox(None)
+}
+
+/// Mounted directly until the new run page replaces the original layout.
+pub fn inbox_with_reviews() -> impl IntoElement {
+    store::review::watch_inbox_answers();
+    inbox(Some(review_link))
+}
+
+type ReviewLink = fn(store::review::Target) -> AnyElement;
+
+fn inbox(link: Option<ReviewLink>) -> impl IntoElement {
     bind_inbox_shortcuts();
 
     view()
@@ -59,7 +71,7 @@ pub fn inbox_view() -> impl IntoElement {
         .child(factory_ui_common::split::with_list(
             "Inbox list width",
             inbox_master_list(),
-            inbox_detail_pane(),
+            inbox_detail_pane(link),
             326.0,
             226.0,
             370.0,
@@ -668,7 +680,7 @@ fn answered_list_row(item: &AnsweredInboxItem, selected: bool) -> impl IntoEleme
 
 // --- Right Detail Pane ------------------------------------------------------------------
 
-fn inbox_detail_pane() -> impl IntoElement {
+fn inbox_detail_pane(link: Option<ReviewLink>) -> impl IntoElement {
     // Draft changes share the Inbox signal. Keep the question's radio group
     // mounted while its selection changes so the next arrow stays in it.
     let pending = computed(store::inbox_selected_pending);
@@ -683,7 +695,7 @@ fn inbox_detail_pane() -> impl IntoElement {
         .bg(palette::card_bg())
         .child(dynamic(move || {
             if let Some(req) = pending.get() {
-                pending_detail_surface(&req, feedback.get()).into_element()
+                pending_detail_surface(&req, feedback.get(), link).into_element()
             } else if let Some(ans) = store::inbox_selected_answered() {
                 answered_detail_surface(&ans).into_element()
             } else {
@@ -817,7 +829,11 @@ fn answered_detail_surface(item: &AnsweredInboxItem) -> impl IntoElement {
     )
 }
 
-fn pending_detail_surface(req: &AttentionRequest, feedback: Option<String>) -> impl IntoElement {
+fn pending_detail_surface(
+    req: &AttentionRequest,
+    feedback: Option<String>,
+    link: Option<ReviewLink>,
+) -> impl IntoElement {
     let mut body = view().p(px(26.0)).gap(px(16.0)).child(detail_header(req));
 
     if let Some(msg) = feedback {
@@ -865,7 +881,7 @@ fn pending_detail_surface(req: &AttentionRequest, feedback: Option<String>) -> i
             body = body.child(question_detail_section(req, detail));
         }
         AttentionRequestBody::Review(detail) => {
-            body = body.child(review_detail_section(req, detail));
+            body = body.child(review_detail_section(req, detail, link));
         }
         AttentionRequestBody::LoopExhausted(detail) => {
             body = body.child(loop_exhausted_detail_section(req, detail));
@@ -1816,7 +1832,11 @@ fn question_detail_section(req: &AttentionRequest, detail: &QuestionDetail) -> i
 
 // --- Review Gate Detail -----------------------------------------------------------------
 
-fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl IntoElement {
+fn review_detail_section(
+    req: &AttentionRequest,
+    detail: &ReviewDetail,
+    link: Option<ReviewLink>,
+) -> impl IntoElement {
     let mut files_list = view().gap(px(6.0));
     for file in &detail.files {
         files_list = files_list.child(review_file_row(
@@ -2017,11 +2037,72 @@ fn review_detail_section(req: &AttentionRequest, detail: &ReviewDetail) -> impl 
 
     view()
         .gap(px(16.0))
+        .child(link.map(|show| dynamic(move || current.get().map(show))))
         .child(summary_card)
         .child(files)
         .child(lane_choices)
         .child(actions)
         .child(is_demo.then(|| note_to_agent_section(note_label, &req.note_placeholder)))
+}
+
+fn review_link(t: store::review::Target) -> AnyElement {
+    use store::{review::Original, run_page as nav};
+    let mut body = view().gap(px(6.)).min_w(px(0.));
+    let info = match nsh_core::element::untracked(|| t.review_data()) {
+        Original::Empty => return body.into_element(),
+        Original::Available => None,
+        Original::Missing => {
+            Some("The original change wasn’t recorded. Start a new run for a fresh review.")
+        }
+        Original::Unreadable => Some(
+            "The original change can’t be read in full. Restore the checkout and start a new run for a fresh review.",
+        ),
+        Original::OutsideGit => {
+            Some("Git changes are unavailable. Check any required local files here.")
+        }
+    };
+    if let Some(message) = info {
+        body = body.child(
+            text(message)
+                .text_size(px(13.))
+                .text_color(palette::text_secondary()),
+        );
+    }
+    let anchor = element_ref();
+    anchor.on_focus_in(move || anchor.reveal(RevealOptions::default().animated(false)));
+    let key = nav::Focus::Named(format!("inbox-review-{}", t.gate));
+    if nav::arrival().2.as_ref() == Some(&key) {
+        after_answer(move || {
+            if anchor.node().is_some() && nav::arrival().2.as_ref() == Some(&key) {
+                anchor.focus();
+                anchor.set_accessibility_focus();
+                nav::arrived(&key);
+            }
+        });
+    }
+    body.child(
+        button()
+            .test_id("inbox-look-at-change")
+            .element_ref(&anchor)
+            .accessibility_label("Look at the change")
+            .accessibility_description(format!(
+                "Original review of {} in run #{}",
+                t.title, t.number
+            ))
+            .self_start()
+            .py(px(6.))
+            .px(px(4.))
+            .rounded(px(6.))
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .on_press(move || t.look_at_change())
+            .child(
+                text("Look at the change")
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::accent_text()),
+            ),
+    )
+    .into_element()
 }
 
 /// A file a review shows: its path, and how many lines it gained and lost. A path too long for

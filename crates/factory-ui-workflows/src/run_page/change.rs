@@ -91,9 +91,11 @@ impl Document {
                 self.live.get(&change.lane).map_or(&[], Vec::as_slice),
             ));
         } else if self.previews.is_empty() {
-            body = body.child(inspector::body(
-                "Git changes weren’t recorded for this version.",
-            ));
+            body = body.child(inspector::body(if ctx.gate.get().is_some() {
+                "Git changes weren’t recorded for this version. Start a new run for a fresh review."
+            } else {
+                "Git changes weren’t recorded for this version."
+            }));
         }
         for change in &self.lanes {
             body = body.child(parts::snapshot(
@@ -203,6 +205,14 @@ fn title(page: Page, gate: &str) -> String {
 }
 
 pub(super) fn panel(page: Page, gate: Option<String>) -> impl IntoElement {
+    nsh_core::element::on_key_with(
+        "escape",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::NotEditing,
+            ..Default::default()
+        },
+        |_| nav::back(),
+    );
     let ctx = Context::new(page, gate.clone());
     let read = move || {
         ctx.gate

@@ -16,6 +16,7 @@ struct Review {
     target: Option<store::review::Target>,
     snapshot: bool,
     changed: bool,
+    answered: bool,
 }
 
 impl Review {
@@ -48,6 +49,12 @@ impl Review {
                     .and_then(store::review::target)
                     .filter(|t| t.row == row && t.run == page.id.get()),
                 snapshot: snapshot.is_some(),
+                answered: step.gate_id.is_some()
+                    && (step.status == RunStepStatus::Done
+                        || page.description.with(|d| {
+                            d.at_row(row)
+                                .is_some_and(|v| v.consequence.choice.is_some())
+                        })),
                 changed,
             })
         })
@@ -56,7 +63,7 @@ impl Review {
     fn render(self, inside: Option<Surface>) -> AnyElement {
         let blocked = signal(true);
         let mut area = view().gap(px(8.)).min_w(px(0.));
-        if self.pending {
+        if self.pending && self.target.is_some() {
             area = area.child(inspector::label("Your review is needed"));
         }
         if inside.is_none() {
@@ -110,10 +117,19 @@ impl Review {
         if let Some(id) = self.gate
             && !self.pending
         {
-            area = area.child(when(
-                move || store::review::saved(&id).is_some(),
-                || inspector::body("Saved for resume"),
-            ));
+            area = area.child(dynamic(move || {
+                if store::review::saved(&id).is_some() {
+                    Some(inspector::body("Saved for resume"))
+                } else if self.answered {
+                    Some(inspector::body("This review has already been answered."))
+                } else if inside.is_some() {
+                    Some(inspector::body(
+                        "This request is closed. Open Inbox to check for a current review.",
+                    ))
+                } else {
+                    None
+                }
+            }));
         }
         area.into_element()
     }
@@ -168,5 +184,10 @@ pub(super) fn decision(page: Page, gate: &str, surface: Surface) -> impl IntoEle
         review.changed = false;
         Some(review)
     });
-    dynamic(move || shown.get().map(|r| r.render(Some(surface))))
+    dynamic(move || {
+        match shown.get() {
+        Some(r) => r.render(Some(surface)),
+        None => inspector::body("This review is unavailable. Check Inbox for the current request or start a new run for a fresh review.").into_element(),
+    }
+    })
 }

@@ -266,6 +266,21 @@ impl Checkpoint {
         Ok(())
     }
 
+    /// Open review occurrences, including gates without file inputs.
+    /// A buffered result is already a decision, even before dispatch
+    /// continues and the step has a recorded end.
+    pub fn unanswered_gates(&self) -> impl Iterator<Item = String> + '_ {
+        self.state
+            .snapshot
+            .history()
+            .iter()
+            .filter(|v| {
+                v.ended_ms.is_none() && !self.host.buffered.iter().any(|(id, _)| id == &v.work.id)
+            })
+            .filter_map(|v| v.work.gate_id())
+            .filter(|id| !self.host.gate_answers.contains_key(id))
+    }
+
     pub(crate) fn keep_gate_answer(
         &mut self,
         key: &str,

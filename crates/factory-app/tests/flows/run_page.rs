@@ -20,6 +20,7 @@ use tempfile::TempDir;
 
 mod activity;
 mod change;
+mod inbox;
 mod review;
 mod route;
 mod timeline;
@@ -27,8 +28,16 @@ mod timeline;
 #[component]
 pub(super) fn RunWindow() -> impl IntoElement {
     store::watch_window_for_module_views();
-    effect(|| {
-        let mut commands = view_menu_items(true);
+    let in_run = computed(|| store::active_view() != store::ActiveView::Inbox);
+    let activity = computed(|| matches!(nav::screen(), Screen::Activity(_)));
+    effect(move || {
+        let run = in_run.get();
+        let mut commands = view_menu_items(run);
+        commands.push(
+            MenuItem::new("Inbox")
+                .shortcut("mod+i")
+                .on_select(store::open_inbox),
+        );
         commands.push(
             MenuItem::new("Refresh fixture")
                 .shortcut("mod+r")
@@ -66,6 +75,7 @@ pub(super) fn RunWindow() -> impl IntoElement {
         commands.push(
             MenuItem::new("Approve displayed review")
                 .shortcut("mod+enter")
+                .disabled(!run)
                 .on_select(store::approve_selected_workflow_run_review_gate),
         );
         commands.push(
@@ -98,67 +108,96 @@ pub(super) fn RunWindow() -> impl IntoElement {
                     });
                 }),
         );
-        commands.push(find_menu_item(matches!(nav::screen(), Screen::Activity(_))));
+        commands.push(
+            MenuItem::new("Run again")
+                .shortcut("mod+alt+n")
+                .on_select(|| {
+                    store::open_workflows_for_project(1);
+                    store::open_workflows_run_form("release");
+                    assert!(store::start_run_from_form("release"));
+                }),
+        );
+        commands.push(
+            MenuItem::new("Go to review")
+                .shortcut("mod+alt+b")
+                .on_select(|| {
+                    let req = store::inbox_state()
+                        .pending
+                        .into_iter()
+                        .find(|r| store::review::target(&r.id).is_some())
+                        .unwrap();
+                    store::open_inbox_for_request(&req.id);
+                }),
+        );
+        commands.push(find_menu_item(run && activity.get()));
         set_application_menu(vec![MenuItem::submenu("View", commands)]);
     });
     window().id("run").content(|| {
-        view().flex_1().child(run_page_view()).child(
-            view()
-                .flex_row()
-                .gap(px(5.))
-                .child(
-                    nsh_base::button()
-                        .test_id("fixture-other")
-                        .on_press(|| store::open_workflow_run_by_id("run-2"))
-                        .child(text("Run two")),
-                )
-                .child(
-                    nsh_base::button()
-                        .test_id("fixture-first")
-                        .on_press(|| store::open_workflow_run_by_id("run-1"))
-                        .child(text("Run one")),
-                )
-                .child(
-                    nsh_base::button()
-                        .test_id("fixture-review")
-                        .on_press(|| {
-                            nav::follow(
-                                Destination {
-                                    run: "run-2".into(),
-                                    screen: Screen::Changes(Some("gate".into())),
-                                },
-                                Some(Selection::Gate("gate".into())),
-                                Some("request".into()),
-                            );
-                        })
-                        .child(text("Review")),
-                )
-                .child(
-                    nsh_base::button()
-                        .test_id("fixture-future")
-                        .on_press(|| {
-                            nav::inspect(Selection::Step(StepKey::Path(
-                                "future/job".parse().unwrap(),
-                            )))
-                        })
-                        .child(text("Future")),
-                )
-                .child(
-                    view()
-                        .test_id("fixture-selection")
-                        .child(text(|| format!("{:?}", nav::selection())).truncate()),
-                )
-                .child(
-                    view()
-                        .test_id("fixture-active")
-                        .child(text(|| format!("{:?}", store::active_view()))),
-                )
-                .child(
-                    view()
-                        .test_id("fixture-find")
-                        .child(text(|| nav::find_revision().to_string())),
-                ),
-        )
+        let inbox = computed(|| store::active_view() == store::ActiveView::Inbox);
+        view()
+            .flex_1()
+            .child(when(
+                move || inbox.get(),
+                factory_ui_ops::inbox::inbox_with_reviews,
+            ))
+            .child(when(move || !inbox.get(), run_page_view))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(5.))
+                    .child(
+                        nsh_base::button()
+                            .test_id("fixture-other")
+                            .on_press(|| store::open_workflow_run_by_id("run-2"))
+                            .child(text("Run two")),
+                    )
+                    .child(
+                        nsh_base::button()
+                            .test_id("fixture-first")
+                            .on_press(|| store::open_workflow_run_by_id("run-1"))
+                            .child(text("Run one")),
+                    )
+                    .child(
+                        nsh_base::button()
+                            .test_id("fixture-review")
+                            .on_press(|| {
+                                nav::follow(
+                                    Destination {
+                                        run: "run-2".into(),
+                                        screen: Screen::Changes(Some("gate".into())),
+                                    },
+                                    Some(Selection::Gate("gate".into())),
+                                    Some("request".into()),
+                                );
+                            })
+                            .child(text("Review")),
+                    )
+                    .child(
+                        nsh_base::button()
+                            .test_id("fixture-future")
+                            .on_press(|| {
+                                nav::inspect(Selection::Step(StepKey::Path(
+                                    "future/job".parse().unwrap(),
+                                )))
+                            })
+                            .child(text("Future")),
+                    )
+                    .child(
+                        view()
+                            .test_id("fixture-selection")
+                            .child(text(|| format!("{:?}", nav::selection())).truncate()),
+                    )
+                    .child(
+                        view()
+                            .test_id("fixture-active")
+                            .child(text(|| format!("{:?}", store::active_view()))),
+                    )
+                    .child(
+                        view()
+                            .test_id("fixture-find")
+                            .child(text(|| nav::find_revision().to_string())),
+                    ),
+            )
     })
 }
 
@@ -285,6 +324,10 @@ fn temporary_destinations_return_in_order_without_changing_the_main_preference()
     app.wait_for("id:rp-back >> text:Back to Inbox").unwrap();
     app.press("id:rp-back").unwrap();
     app.wait_for("id:fixture-active >> text:Inbox").unwrap();
+    app.wait_for("id:inbox-detail-pane").unwrap();
+    assert!(!app.screen().matches("id:rp-page").unwrap());
+    app.press("id:fixture-first").unwrap();
+    app.wait_for("id:rp-page").unwrap();
     selected(&app, "timeline");
     app.press_key("mod+1").unwrap();
     selected(&app, "story");
