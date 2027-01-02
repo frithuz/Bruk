@@ -4,6 +4,25 @@ pub use crate::runs::project_runs::ago;
 pub mod history;
 pub mod others;
 
+/// Keep elapsed labels and the times of the sample journal on one clock.
+pub fn now_ms() -> i64 {
+    #[cfg(feature = "testing")]
+    if let Some(now) = FIXED_TIME.get() {
+        return now;
+    }
+    factory_types::current_unix_millis()
+}
+
+#[cfg(feature = "testing")]
+thread_local! {
+    static FIXED_TIME: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "testing")]
+pub fn set_clock(millis: Option<i64>) {
+    FIXED_TIME.set(millis);
+}
+
 /// Borrow the selected run for the duration of a single reactive
 /// read. Only the exceptional credential-dependent hold can require
 /// a different display snapshot from the one in the store.

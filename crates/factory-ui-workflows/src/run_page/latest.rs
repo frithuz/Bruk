@@ -2,7 +2,6 @@
 //! the whole action, even for a command too wide to show in one line.
 use super::*;
 use chrono::{DateTime, Local};
-use factory_types::current_unix_millis;
 use factory_workflows::{
     RunStepStatus as Status, StepTranscriptEntry as Entry,
     output::Failure,
@@ -162,11 +161,11 @@ impl Line {
 /// The timer is scoped to this text leaf and only exists while there
 /// is an actual start time. The parent button supplies a stable name.
 pub(super) fn elapsed(since: i64) -> impl IntoElement {
-    let now = signal(current_unix_millis());
+    let now = signal(nav::now_ms());
     spawn(async move {
         loop {
             timer(std::time::Duration::from_secs(1)).await;
-            now.set(current_unix_millis());
+            now.set(nav::now_ms());
         }
     });
     view().accessibility_elements_hidden(true).child(

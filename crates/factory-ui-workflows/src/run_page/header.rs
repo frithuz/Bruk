@@ -1,6 +1,5 @@
 use super::*;
 use chrono::{DateTime, Local};
-use factory_types::current_unix_seconds;
 
 pub(super) fn toolbar(page: Page) -> impl IntoElement {
     let width = signal(0f32);
@@ -201,11 +200,11 @@ pub(super) fn heading(page: Page) -> impl IntoElement {
             }
         })
     });
-    let now = signal(current_unix_seconds());
+    let now = signal(nav::now_ms() / 1000);
     spawn(async move {
         loop {
             timer(std::time::Duration::from_secs(60)).await;
-            now.set(current_unix_seconds());
+            now.set(nav::now_ms() / 1000);
         }
     });
     let context = computed(move || {

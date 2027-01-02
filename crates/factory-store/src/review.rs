@@ -60,6 +60,22 @@ fn with_request<T>(gate: &str, read: impl FnOnce(&WorkflowRunViewData, Target) -
             },
         ))
     };
+    if crate::demo_mode() {
+        return run_views().with(|v| {
+            let (run, view, row) = v.demo_runs.iter().find_map(|run| {
+                let view = v.live_view(
+                    &(run.project_name.clone(), run.workflow_name.clone()),
+                    &run.id,
+                )?;
+                let row = view
+                    .steps
+                    .iter()
+                    .position(|s| s.gate_id.as_deref() == Some(gate))?;
+                Some((run, view, row))
+            })?;
+            bind(view, run.project_id, &run.id, row, false)
+        });
+    }
     let db = core().with_untracked(|s| s.db.clone());
     let live = runner_registry().lock().ok().and_then(|r| {
         let g = r.gates_by_id.get(gate)?;
@@ -169,6 +185,7 @@ pub fn saved(gate: &str) -> Option<GateAnswer> {
 pub(crate) fn by_row(run: &str, row: usize, presented: Option<&str>, choice: Option<&str>) {
     let gate = presented
         .map(String::from)
+        .or_else(|| crate::demo::runs::pending(run, Some(row)))
         .or_else(|| runner_registry().lock().ok()?.review_gate_for(run, row))
         .or_else(|| held_runs().with_untracked(|h| h.runs.get(run).map(|r| r.gate_id(row))));
     let Some(gate) = gate else {
@@ -321,6 +338,9 @@ fn send(t: &Target, mut answer: GateAnswer, reply: Reply) {
             }
         }
     }
+    if crate::demo_mode() {
+        return demo_answer(t, answer);
+    }
     let control = if t.held {
         None
     } else {
@@ -435,7 +455,30 @@ fn send(t: &Target, mut answer: GateAnswer, reply: Reply) {
     );
 }
 
+pub(crate) fn demo_answer(t: &Target, mut answer: GateAnswer) {
+    if !crate::demo_mode() || target(&t.gate).as_ref() != Some(t) {
+        return reject(&t.gate, Failure::Closed);
+    }
+    if !matches!(answer, GateAnswer::RequestChanges { .. })
+        && t.review_data() != Original::Available
+    {
+        return reject(&t.gate, Failure::Unavailable);
+    }
+    if let Some(note) = note_mut(&mut answer) {
+        *note = secrets()
+            .with_untracked(|s| s.secret_resolver.handled_secrets().redactor().redact(note));
+    }
+    match crate::demo::runs::decide(t, &answer) {
+        Err(why) => reject(&t.gate, why),
+        Ok(()) => {
+            accepted(t, answer);
+            crate::state::update_app_state(|s| s.refresh_demo_runs());
+        }
+    }
+}
+
 fn accepted(t: &Target, answer: GateAnswer) {
+    let demo = crate::demo_mode();
     let id = &t.gate;
     let status = t.acknowledgement();
     let from_inbox = crate::active_view() == crate::ActiveView::Inbox
@@ -448,7 +491,7 @@ fn accepted(t: &Target, answer: GateAnswer) {
                 s.inbox.choose_review(id, &choice, note.as_deref())
             }
         };
-        if let Some(answered) = answered {
+        if !demo && let Some(answered) = answered {
             crate::identity::close_notification(answered.id);
         }
         s.review_notes.remove(id);

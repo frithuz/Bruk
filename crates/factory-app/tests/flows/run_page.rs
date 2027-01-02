@@ -20,6 +20,7 @@ use tempfile::TempDir;
 
 pub(super) mod activity;
 pub(super) mod change;
+mod demo;
 pub(super) mod inbox;
 pub(super) mod review;
 pub(super) mod route;

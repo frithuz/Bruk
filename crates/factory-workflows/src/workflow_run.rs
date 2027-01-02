@@ -749,8 +749,9 @@ impl WorkflowRunViewData {
         self.run_number == 0 && self.steps.is_empty()
     }
 
-    /// Reference fixture for `api-gateway` · `Release prep` · `Run #42` matching `02 Main.png`.
-    pub fn sample_release_prep() -> Self {
+    /// Scripted agent transcripts, step settings and file contents
+    /// shared by the original fixture and the in-memory demo runner.
+    pub fn release_examples() -> (Vec<RunStepDetail>, Vec<DiffFileChange>) {
         let git = StepGitInfo {
             mode_badge: "Worktree".to_owned(),
             machine: "This Mac".to_owned(),
@@ -1252,6 +1253,12 @@ impl WorkflowRunViewData {
             },
         ];
 
+        (steps, diffs)
+    }
+
+    /// Original release fixture used by tests of the run model.
+    pub fn sample_release_prep() -> Self {
+        let (steps, diffs) = Self::release_examples();
         Self {
             project_name: "api-gateway".to_owned(),
             workflow_name: "Release prep".to_owned(),

@@ -154,7 +154,12 @@ pub fn simulate(runs: Vec<factory_storage::PersistedWorkflowRun>) {
         views.workflow_run_slots.clear();
         views.background_run_views.clear();
         views.demo_runs.clear();
+        views.demo_history.clear();
         for r in runs {
+            views.demo_history.insert(
+                r.id.clone(),
+                crate::demo::runs::History::new(r.id.clone(), r.project_id, r.started_at * 1000),
+            );
             views.demo_runs.push(r.to_summary());
             views.background_run_views.insert(r.id, r.view);
         }

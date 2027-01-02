@@ -27,6 +27,7 @@ use crate::state::{Core, core};
 pub(crate) struct RunViews {
     /// In-memory history, newest first. Real profiles keep this in SQLite.
     pub(crate) demo_runs: Vec<WorkflowRunSummary>,
+    pub(crate) demo_history: BTreeMap<String, demo::History>,
     pub(crate) workflow_runs_detail: BTreeMap<(String, String), WorkflowRunViewData>,
     pub(crate) active_workflow_run_key: (String, String),
     /// The run each workflow's run view shows (its latest), by (project name, workflow name).
@@ -636,6 +637,9 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
 }
 
 pub(crate) fn steer_to(picked: Option<usize>, instruction: &str) -> bool {
+    if let Some(id) = demo::shown_id() {
+        return demo::steer(&id, picked, instruction);
+    }
     let mut sent = false;
     let mut control = None;
     let mut to_step = None;

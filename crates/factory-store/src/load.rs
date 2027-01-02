@@ -795,6 +795,7 @@ impl AppState {
             runs_overview: RunsOverview::default(),
             run_views: RunViews {
                 demo_runs: Vec::new(),
+                demo_history: BTreeMap::new(),
                 workflow_runs_detail,
                 active_workflow_run_key,
                 workflow_run_slots,

@@ -2,7 +2,6 @@
 //! to a time change. Other pages have no Story timer.
 use super::*;
 use chrono::{DateTime, Local};
-use factory_types::current_unix_millis;
 use factory_workflows::run_description::{
     headline::RunLabel,
     story::{Paragraph, Story},
@@ -70,11 +69,11 @@ impl Band {
     }
 }
 pub(super) fn view_for_run(page: Page) -> impl IntoElement {
-    let now = signal(current_unix_millis());
+    let now = signal(nav::now_ms());
     spawn(async move {
         loop {
             timer(std::time::Duration::from_secs(10)).await;
-            now.set(current_unix_millis());
+            now.set(nav::now_ms());
         }
     });
     let id = page.id.get_untracked();

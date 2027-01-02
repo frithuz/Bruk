@@ -1990,7 +1990,7 @@ fn review_detail_section(
             lanes
         });
 
-    let is_demo = store::demo_mode();
+    let is_demo = store::demo_mode() && link.is_none();
     let gate = req.id.clone();
     let current = computed(move || store::review::target(&gate));
     let controls = if is_demo {

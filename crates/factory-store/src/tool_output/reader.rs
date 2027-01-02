@@ -85,7 +85,20 @@ pub fn plain_text(value: &str) -> String {
     Plain::default().strip(value)
 }
 
+fn sample(run: &str, entry: EntryId) -> Page {
+    crate::runs::view::run_views().with_untracked(|v| {
+        v.demo_history
+            .get(run)
+            .and_then(|h| h.results.get(&entry))
+            .cloned()
+            .unwrap_or_else(|| Page::empty(State::Unavailable))
+    })
+}
+
 pub async fn read(run: String, entry: EntryId, position: Position) -> Batch {
+    if crate::demo_mode() {
+        return position.format(sample(&run, entry));
+    }
     let failed = || Position::default().format(Page::empty(State::Unreadable));
     let Some(db) = database() else {
         return Position::default().format(Page::empty(State::Unavailable));
@@ -113,6 +126,9 @@ pub struct CopyText {
 /// Re-read, including offscreen blocks. Never silently copy a prefix
 /// when another process replaces, scrubs or removes the rest.
 pub async fn copy(run: String, entry: EntryId, command: bool) -> Result<CopyText, State> {
+    if crate::demo_mode() {
+        return collect(command, |_| Ok(sample(&run, entry)));
+    }
     let db = database().ok_or(State::Unavailable)?;
     spawn_blocking_task(move || {
         let project = db
@@ -121,45 +137,54 @@ pub async fn copy(run: String, entry: EntryId, command: bool) -> Result<CopyText
             .project_for_run(&run)
             .map_err(|_| State::Unreadable)?
             .ok_or(State::Unavailable)?;
-        let mut cursor = None;
-        let mut text = String::new();
-        let mut streams = BTreeMap::<Stream, Plain>::new();
-        loop {
-            let page = db
+        collect(command, |cursor| {
+            Ok(db
                 .lock()
                 .map_err(|_| State::Unreadable)?
-                .tool_output(project, &run, entry, cursor);
-            match page.state {
-                State::Complete | State::Incomplete | State::Empty => {}
-                reason => return Err(reason),
-            }
-            for part in page.parts {
-                if part.stream == Stream::Folder || command != (part.stream == Stream::Target) {
-                    continue;
-                }
-                let clean = streams.entry(part.stream).or_default().strip(&part.text);
-                text.try_reserve(clean.len())
-                    .map_err(|_| State::Unreadable)?;
-                text.push_str(&clean);
-            }
-            cursor = page.next;
-            if cursor.is_none() {
-                if text.is_empty() {
-                    return Err(match page.state {
-                        _ if command => State::Unavailable,
-                        State::Complete => State::Empty,
-                        state => state,
-                    });
-                }
-                return Ok(CopyText {
-                    text,
-                    partial: page.state == State::Incomplete,
-                });
-            }
-        }
+                .tool_output(project, &run, entry, cursor))
+        })
     })
     .await
     .map_err(|_| State::Unreadable)?
+}
+
+fn collect(
+    command: bool,
+    mut read: impl FnMut(Option<Cursor>) -> Result<Page, State>,
+) -> Result<CopyText, State> {
+    let mut cursor = None;
+    let mut text = String::new();
+    let mut streams = BTreeMap::<Stream, Plain>::new();
+    loop {
+        let page = read(cursor)?;
+        match page.state {
+            State::Complete | State::Incomplete | State::Empty => {}
+            reason => return Err(reason),
+        }
+        for part in page.parts {
+            if part.stream == Stream::Folder || command != (part.stream == Stream::Target) {
+                continue;
+            }
+            let clean = streams.entry(part.stream).or_default().strip(&part.text);
+            text.try_reserve(clean.len())
+                .map_err(|_| State::Unreadable)?;
+            text.push_str(&clean);
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            if text.is_empty() {
+                return Err(match page.state {
+                    _ if command => State::Unavailable,
+                    State::Complete => State::Empty,
+                    state => state,
+                });
+            }
+            return Ok(CopyText {
+                text,
+                partial: page.state == State::Incomplete,
+            });
+        }
+    }
 }
 
 pub async fn copy_message(value: std::sync::Arc<String>) -> Option<CopyText> {

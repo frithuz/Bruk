@@ -94,6 +94,24 @@ impl Description {
                     };
                     (RequestKind::Questions, round.map(|r| r.id.clone()), text)
                 }
+                // Some agents suspend their step at a permission prompt.
+                // Each pending prompt below owns a separate response.
+                Status::Paused
+                    if self
+                        .at_row(row)
+                        .and_then(|v| v.record(view)?.intervals.last())
+                        .is_some_and(|i| {
+                            i.wait == Some(crate::run_facts::WaitingFor::Permission)
+                        })
+                        && view
+                            .facts
+                            .route
+                            .requests
+                            .values()
+                            .any(|path| path == &step.node_path) =>
+                {
+                    continue;
+                }
                 Status::Paused if view.execution_state == State::WaitingForSetup => (
                     RequestKind::Setup,
                     step.gate_id.clone(),

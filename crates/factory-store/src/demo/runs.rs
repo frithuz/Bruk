@@ -7,7 +7,6 @@ use factory_github::{ProjectWorkQueue, WorkQueueStage, work_queue::QueueRunOutco
 use factory_storage::{WorkflowRunSummary, storage::RequestHistory};
 use factory_types::{
     GITHUB_ISSUE_SOURCE, Project, ProjectSourceId, ProviderLabel, WorkKey, WorkKind,
-    current_unix_seconds,
 };
 use factory_workflows::{
     DiffFileChange, NodePath, ProjectWorkflowsOverview, RecentRunStatus,
@@ -20,133 +19,49 @@ use crate::runs::view::{RunViews, run_views};
 use crate::state::{AppStateMut, core, update_app_state};
 use crate::{inbox::Inbox, shell::Shell, work_queue::Queues};
 
-fn message(body: impl Into<String>) -> StepTranscriptEntry {
-    StepTranscriptEntry::AgentTurn {
-        record: None,
-        badge: "Bruk".into(),
-        attempt_banner: None,
-        body: body.into(),
-    }
+mod auth;
+mod definition;
+mod edits;
+mod history;
+mod play;
+
+use factory_runner_api::RunnerEvent;
+use factory_workflows::{
+    GateAnswer,
+    run_facts::{RunFact, Timing, WaitingFor},
+};
+pub(crate) use history::History;
+use history::Writer;
+
+struct Example {
+    number: u32,
+    workflow: String,
+    agent: String,
+    work: Option<WorkKey>,
+    branch: String,
+    machine: String,
+    task: String,
+    request: Option<AttentionRequest>,
+    age: i64,
+    state: State,
+    row: usize,
 }
 
-/// The review itself supplies the gate's evidence and the Diff tab. In
-/// particular a Fix issue run never inherits release steps or a release diff.
-fn add_request(view: &mut View, request: &AttentionRequest) {
-    let index = view.active_step_index;
-    let step = &mut view.steps[index];
-    step.transcript.push(message(&request.why_text));
-    match &request.body {
-        AttentionRequestBody::Review(review) => {
-            step.gate_id = Some(request.id.clone());
-            step.gate_choices.clone_from(&review.choices);
-            step.transcript.push(message(&review.summary));
-            step.transcript.push(message(&review.tests_summary));
-            step.next_callout = Some((
-                "Next: open pull request".into(),
-                request.timeout_footer.clone(),
-            ));
-            view.diffs = review
-                .files
-                .iter()
-                .map(|file| DiffFileChange {
-                    path: file.path.clone(),
-                    additions: file.additions as usize,
-                    deletions: file.deletions as usize,
-                    hunk_header: String::new(),
-                    lines: Vec::new(),
-                })
-                .collect();
-            if let Some(tests) = view.steps.iter_mut().find(|step| step.title == "Run tests") {
-                tests.transcript.push(message(&review.tests_summary));
-            }
-        }
-        AttentionRequestBody::Permission(detail) => step.transcript.push(message(&detail.command)),
-        AttentionRequestBody::Question(detail) => step.transcript.push(message(&detail.prompt)),
-        AttentionRequestBody::LoopExhausted(detail) => {
-            step.transcript.push(message(&detail.last_error))
-        }
-        _ => {}
-    }
-}
-
-fn steps(view: &mut View, overview: &ProjectWorkflowsOverview, project: &Project, machine: &str) {
-    let git = StepGitInfo {
-        mode_badge: "Worktree".into(),
-        machine: machine.into(),
-        branch: view.branch_name.clone(),
-        checkout: format!("Worktree of {}", project.root_path.display()),
-        working_dir: format!("~/.bruk/worktrees/{}", view.worktree_name),
-    };
-    let mut titles = Vec::new();
-    if let Some(workflow) = overview
-        .workflows
-        .iter()
-        .find(|w| w.name == view.workflow_name)
-    {
-        for group in &workflow.step_groups {
-            match group {
-                WorkflowStepGroup::Single(step) => titles.push(step.name.as_str()),
-                WorkflowStepGroup::Loop { steps, .. } => {
-                    titles.extend(steps.iter().map(|step| step.name.as_str()))
-                }
-                WorkflowStepGroup::Branch { title, .. }
-                | WorkflowStepGroup::Parallel { title, .. } => titles.push(title.as_str()),
-            }
-        }
-    }
-    if titles.is_empty() {
-        titles.push("Run workflow");
-    }
-    if view.execution_state == State::Succeeded {
-        view.active_step_index = titles.len() - 1;
-    }
-    for (index, title) in titles.iter().enumerate() {
-        let status = if index < view.active_step_index {
-            Step::Done
-        } else if index > view.active_step_index {
-            Step::Queued
-        } else {
-            match view.execution_state {
-                State::Succeeded => Step::Done,
-                State::Failed => Step::Failed,
-                State::NeedsApproval => Step::NeedsApproval,
-                State::WaitingForSetup => Step::WaitingForAnswers,
-                _ => Step::Running,
-            }
-        };
-        let gate = *title == "Review gate";
-        let provider = if gate {
-            "You"
-        } else {
-            &view.active_provider_name
-        };
-        let id = format!("step-{}", index + 1);
-        view.steps.push(RunStepDetail {
-            number: index + 1,
-            title: (*title).into(),
-            node_path: NodePath::new().child(&id),
-            step_id: id,
-            step_kind: if gate { "approval_gate" } else { "agent_task" }.into(),
-            status,
-            actor_badge: provider.into(),
-            agent: StepAgentInfo {
-                agent_name: if gate { "human-review" } else { "implementer" }.into(),
-                provider: provider.into(),
-                ..Default::default()
-            },
-            git: git.clone(),
-            ..Default::default()
-        });
+impl Example {
+    fn summary(&self) -> String {
+        self.work.as_ref().map_or_else(
+            || self.task.clone(),
+            |k| format!("{} · {}", k.label(), self.task),
+        )
     }
 }
 
 fn sample_run(
     project: &Project,
-    overview: &ProjectWorkflowsOverview,
     queue: &ProjectWorkQueue,
     inbox: &InboxState,
     number: u32,
-) -> (View, String, i64) {
+) -> Example {
     let item = queue
         .items
         .iter()
@@ -160,19 +75,26 @@ fn sample_run(
         .iter()
         .find(|r| r.project_name == project.name && r.run_number == number);
     if project.name == "api-gateway" && number == 42 {
-        return (
-            View::sample_release_prep(),
-            "Prepare release v2.8.0".into(),
-            242,
-        );
+        return Example {
+            number,
+            workflow: "Release prep".into(),
+            agent: "Codex".into(),
+            work: None,
+            branch: "release/2.8".into(),
+            machine: "This Mac".into(),
+            task: "Prepare release v2.8.0".into(),
+            request: None,
+            age: 242,
+            state: State::Running,
+            row: 2,
+        };
     }
     let workflow = item
         .map(|i| &i.workflow_name)
         .or_else(|| request.map(|r| &r.workflow_name))
         .or_else(|| answer.map(|r| &r.workflow_name))
         .unwrap_or_else(|| &queue.workflows[number as usize % queue.workflows.len()].name);
-    let mut view = View::starting(&project.name, workflow, number);
-    view.work_key = item.map(|i| i.work_key.clone());
+    let mut work = item.map(|i| i.work_key.clone());
     let mut summary = item
         .map(|i| i.title.clone())
         .or_else(|| answer.map(|a| a.subtitle.clone()))
@@ -181,26 +103,28 @@ fn sample_run(
     let distance = i64::from(queue.next_run_number.saturating_sub(number));
     let mut age = distance * 12 * 3600;
     let mut machine = "This Mac";
-    view.active_provider_name = item
+    let mut agent = item
         .and_then(|i| i.agent_provider.clone())
         .unwrap_or_else(|| "Claude".into());
-    view.execution_state = State::Succeeded;
+    let mut state = State::Succeeded;
+    let mut row = 0;
+    let mut branch = String::new();
     if let Some(request) = request {
         machine = &request.machine_name;
-        view.active_provider_name = request.agent.label();
+        agent = request.agent.label();
         age = i64::from(request.waiting_minutes + 3) * 60;
         if item.is_none() {
             summary.clone_from(&request.inbox_subtitle);
         }
-        view.execution_state = State::WaitingForSetup;
-        view.active_step_index = match &request.body {
+        state = State::WaitingForSetup;
+        row = match &request.body {
             AttentionRequestBody::Review(review) => {
-                view.execution_state = State::NeedsApproval;
-                view.branch_name.clone_from(&review.branch);
+                state = State::NeedsApproval;
+                branch.clone_from(&review.branch);
                 3
             }
             AttentionRequestBody::Permission(_) if request.id == "req-8f2c" => {
-                view.work_key = Some(WorkKey::new(
+                work = Some(WorkKey::new(
                     ProjectSourceId::new(GITHUB_ISSUE_SOURCE),
                     WorkKind::Issue,
                     332,
@@ -213,35 +137,40 @@ fn sample_run(
         };
     } else if let Some(answer) = answer {
         machine = &answer.machine_name;
-        view.active_provider_name = answer.agent.label();
+        agent = answer.agent.label();
         age = distance * 600;
     } else if item.is_some_and(|i| i.stage == WorkQueueStage::InProgress) {
-        view.active_step_index = 1;
+        row = 1;
         age = 360;
-        view.execution_state = State::Running;
+        state = State::Running;
     } else if number.is_multiple_of(7) || (project.name == "api-gateway" && number == 39) {
-        view.execution_state = State::Failed;
-        view.active_step_index = 2;
+        state = State::Failed;
+        row = 2;
     }
-    view.worktree_name = format!("run-{number}");
-    if view.branch_name.is_empty() {
-        view.branch_name = match &view.work_key {
+    if project.name == "mobile-app" && number == 6 {
+        state = State::Paused;
+        row = 1;
+        age = 810;
+    }
+    if branch.is_empty() {
+        branch = match &work {
             Some(key) => format!("agent/issue-{}", key.number),
             None => format!("agent/run-{number}"),
         };
     }
-    view.subtitle.clone_from(&summary);
-    if let Some(key) = &view.work_key {
-        summary = format!("{} · {summary}", key.label());
+    Example {
+        number,
+        workflow: workflow.clone(),
+        agent,
+        work,
+        branch,
+        machine: machine.to_owned(),
+        task: summary,
+        request: request.cloned(),
+        age,
+        state,
+        row,
     }
-    view.usage.tokens = 36_000 + u64::from(number) * 2300;
-    view.usage.spent_micros = 300_000 + u64::from(number) * 20_000;
-    view.total_elapsed = format!("{}:00", 2 + number % 10);
-    steps(&mut view, overview, project, machine);
-    if let Some(request) = request {
-        add_request(&mut view, request);
-    }
-    (view, summary, age)
 }
 
 impl RunViews {
@@ -249,10 +178,13 @@ impl RunViews {
         &mut self,
         project: &Project,
         overview: &ProjectWorkflowsOverview,
-        view: View,
-        summary: String,
-        started_at: i64,
+        sample: Example,
+        now: i64,
     ) {
+        let summary = sample.summary();
+        let started_at = now - sample.age;
+        let (view, history) = sample.play(project, overview, started_at);
+        self.demo_history.insert(history.id.clone(), history);
         let key = (project.name.clone(), view.workflow_name.clone());
         let id = format!("demo-{}-{}", project.id, view.run_number);
         let workflow_id = overview
@@ -297,8 +229,7 @@ impl RunViews {
 
 impl AppStateMut<'_> {
     pub(crate) fn load_demo_runs(&mut self) {
-        let now = current_unix_seconds();
-        let today = factory_config::inbox::start_of_local_day(now);
+        let now = crate::run_page::now_ms() / 1000;
         let templates = self.workflows.workflows_overviews["api-gateway"]
             .workflows
             .clone();
@@ -328,19 +259,11 @@ impl AppStateMut<'_> {
             // Insert oldest first so that a workflow initially opens its most
             // recent run, even when an older issue number is still active.
             let mut seeds: Vec<_> = (1..=last)
-                .map(|number| sample_run(project, overview, queue, &self.inbox.inbox, number))
+                .map(|number| sample_run(project, queue, &self.inbox.inbox, number))
                 .collect();
-            seeds.sort_by_key(|(_, _, age)| std::cmp::Reverse(*age));
-            for (view, summary, age) in seeds {
-                // Even just after midnight, keep today's active examples in
-                // the current week and month on the Dashboard.
-                let started_at = if view.execution_state.is_terminal() {
-                    now - age
-                } else {
-                    (now - age).max(today)
-                };
-                self.run_views
-                    .add_demo_run(project, overview, view, summary, started_at);
+            seeds.sort_by_key(|sample| std::cmp::Reverse(sample.age));
+            for sample in seeds {
+                self.run_views.add_demo_run(project, overview, sample, now);
             }
         }
         let key = ("api-gateway".to_owned(), "Release prep".to_owned());
@@ -432,7 +355,7 @@ pub(crate) fn open_run(project: &str, number: u32) -> bool {
 /// front, then publish its new state to all the lists.
 fn change(
     id: &str,
-    edit: impl FnOnce(&mut View, &mut Inbox, &mut Queues, &mut Shell) -> bool,
+    edit: impl FnOnce(&mut Writer, &mut Inbox, &mut Queues, &mut Shell) -> bool,
 ) -> bool {
     let mut changed = false;
     update_app_state(|s| {
@@ -453,12 +376,17 @@ fn change(
         }) else {
             return;
         };
-        changed = edit(view, s.inbox, s.queues, s.shell);
+        let Some(history) = s.run_views.demo_history.get_mut(id) else {
+            return;
+        };
+        let now = crate::run_page::now_ms();
+        changed = edit(&mut history.writer(view, now), s.inbox, s.queues, s.shell);
         if changed {
             let run = &mut s.run_views.demo_runs[index];
             run.status = view.execution_state;
             if run.status.is_terminal() {
-                run.finished_at = Some(current_unix_seconds());
+                run.finished_at = Some(now / 1000);
+                run.duration_ms = now.abs_diff(history.started_ms);
                 if let Some(work) = &run.work_key
                     && let Some(queue) = s.queues.work_queues.get_mut(&run.project_name)
                     && let Some(item) = queue.work_item_mut(work)
@@ -486,6 +414,110 @@ fn change(
     changed
 }
 
+pub(crate) fn decide(
+    t: &crate::review::Target,
+    answer: &GateAnswer,
+) -> Result<(), factory_runner_api::ReviewFailure> {
+    use factory_runner_api::ReviewFailure;
+    let approval = matches!(answer, GateAnswer::Approve { .. });
+    let mut failure = ReviewFailure::Closed;
+    let ok = change(&t.run, |w, inbox, queues, _| {
+        let view = &w.view;
+        if view.execution_state != State::NeedsApproval
+            || t.row != view.active_step_index
+            || view.steps[t.row].gate_id.as_ref() != Some(&t.gate)
+        {
+            return false;
+        }
+        let Some(request) = inbox.inbox.pending_by_id(&t.gate) else {
+            return false;
+        };
+        let AttentionRequestBody::Review(review) = &request.body else {
+            return false;
+        };
+        let Some(snapshot) = view.facts.changes.gates.get(&t.gate) else {
+            failure = ReviewFailure::Unavailable;
+            return false;
+        };
+        if Some(snapshot.seal()) != t.seal
+            || (approval && view.facts.changes.latest.as_ref() != Some(snapshot))
+        {
+            failure = ReviewFailure::Stale;
+            return false;
+        }
+        let (choice, note, edge) = match answer {
+            GateAnswer::Approve { note } => ("approve", note, 0),
+            GateAnswer::RequestChanges { note } => ("request_changes", note, 1),
+            _ => {
+                failure = ReviewFailure::Invalid;
+                return false;
+            }
+        };
+        // The recorded destination and the presented consequence must
+        // come from the same edge in the frozen sample workflow.
+        let Some(to) = view
+            .chart
+            .as_ref()
+            .and_then(|chart| chart.resolve(&view.steps[t.row].node_path))
+            .and_then(|(_, card)| {
+                card.edges
+                    .iter()
+                    .filter(|e| e.trigger == "onDone")
+                    .nth(edge)
+            })
+            .and_then(|edge| edge.targets.first())
+            .and_then(|path| {
+                view.steps
+                    .iter()
+                    .position(|s| s.node_path == path.child(&s.step_id))
+            })
+        else {
+            failure = ReviewFailure::Invalid;
+            return false;
+        };
+        let next = &view.steps[to];
+        let agent = if next.agent.provider.is_empty() {
+            StepAgentInfo {
+                agent_name: next.actor_badge.clone(),
+                provider: next.actor_badge.clone(),
+                ..Default::default()
+            }
+        } else {
+            next.agent.clone()
+        };
+        let git = view.steps[t.row].git.clone();
+        w.notice(if approval {
+            "Approved"
+        } else {
+            "Requested changes"
+        });
+        if let Some(note) = note {
+            w.notice(note);
+        }
+        w.finish(Step::Done, None, Some(choice), edge, (0, 0));
+        w.begin(to, agent, git, None);
+        if approval {
+            let summary = format!(
+                "Opened a pull request from {} into {}.",
+                w.view.branch_name, review.base_branch
+            );
+            w.message(&summary);
+            w.finish(Step::Done, None, None, 0, (0, 0));
+            w.end(State::Succeeded, &summary);
+        } else {
+            w.notice("Addressing review feedback");
+            if let Some(key) = &w.view.work_key
+                && let Some(queue) = queues.work_queues.get_mut(&w.view.project_name)
+            {
+                let _ = queue.request_changes(key);
+            }
+        }
+        true
+    });
+    ok.then_some(()).ok_or(failure)
+}
+
+/// Compatibility entry for the original demo Inbox and work queue.
 pub(crate) fn review(
     run_id: &str,
     index: Option<usize>,
@@ -493,70 +525,32 @@ pub(crate) fn review(
     approve: bool,
     note: Option<&str>,
 ) {
-    change(run_id, |view, inbox, queues, shell| {
-        if view.execution_state != State::NeedsApproval
-            || index.is_some_and(|i| i != view.active_step_index)
-        {
-            return false;
-        }
-        let index = view.active_step_index;
-        let Some(step) = view.steps.get(index) else {
-            return false;
-        };
-        let Some(id) = step.gate_id.clone() else {
-            return false;
-        };
-        if gate.is_some_and(|presented| presented != id) {
-            return false;
-        }
-        let Some(request) = inbox.inbox.pending_by_id(&id) else {
-            return false;
-        };
-        let AttentionRequestBody::Review(review) = &request.body else {
-            return false;
-        };
-        let step = &mut view.steps[index];
-        step.next_callout = None;
-        if approve {
-            step.transcript.push(message("Approved"));
-            view.approve_review_gate();
-            let last = view.active_step_index;
-            view.steps[last].transcript.push(message(format!(
-                "Opened a pull request from {} into {}.",
-                view.branch_name, review.base_branch
-            )));
-            inbox.inbox.approve_review(&id, note);
-        } else {
-            step.status = Step::Queued;
-            view.active_step_index = 1;
-            view.steps[1].status = Step::Running;
-            view.steps[1]
-                .transcript
-                .push(message("Addressing review feedback"));
-            view.steps[2].status = Step::Queued;
-            view.settle_status();
-            inbox.inbox.request_changes(&id, note);
-            if let Some(key) = &view.work_key
-                && let Some(queue) = queues.work_queues.get_mut(&view.project_name)
-            {
-                let _ = queue.request_changes(key);
-            }
-        }
-        inbox.sync_inbox_selection_and_drafts();
-        let action = if approve {
-            "Approved review gate"
-        } else {
-            "Requested changes"
-        };
-        let target = view.work_key.as_ref().map_or_else(
-            || format!("run #{}", view.run_number),
-            |key| format!("#{}", key.number),
-        );
-        let feedback = format!("{action} for {target}");
-        inbox.inbox_feedback = Some(feedback.clone());
-        shell.status_message = Some(feedback);
-        true
-    });
+    let Some(id) = gate.map(str::to_owned).or_else(|| pending(run_id, index)) else {
+        return;
+    };
+    let Some(t) = crate::review::target(&id)
+        .filter(|t| t.run == run_id && index.is_none_or(|row| row == t.row))
+    else {
+        return;
+    };
+    let note = note.filter(|n| !n.trim().is_empty()).map(str::to_owned);
+    let answer = if approve {
+        GateAnswer::Approve { note }
+    } else {
+        GateAnswer::RequestChanges { note }
+    };
+    crate::review::demo_answer(&t, answer);
+}
+
+pub(crate) fn pending(id: &str, row: Option<usize>) -> Option<String> {
+    run_views().with_untracked(|v| {
+        let run = v.demo_runs.iter().find(|r| r.id == id)?;
+        let view = v.live_view(&(run.project_name.clone(), run.workflow_name.clone()), id)?;
+        view.steps
+            .get(row.unwrap_or(view.active_step_index))?
+            .gate_id
+            .clone()
+    })
 }
 
 pub(crate) fn run_id(project: &str, number: u32) -> Option<String> {
@@ -590,15 +584,26 @@ pub(crate) fn queue_review(key: &WorkKey, approve: bool) -> bool {
     let Some(id) = run_id(&queue.project_name, number) else {
         return false;
     };
-    review(&id, None, None, approve, None);
+    let gate = pending(&id, None);
+    review(&id, None, gate.as_deref(), approve, None);
+    if gate.is_some_and(|id| crate::inbox_state().answered_by_id(&id).is_some()) {
+        let action = if approve {
+            "Approved review gate"
+        } else {
+            "Requested changes"
+        };
+        crate::shell::set_status_message(format!("{action} for #{}", key.number));
+    }
     true
 }
 
 pub(crate) fn stop(id: &str) -> bool {
-    change(id, |view, inbox, _, shell| {
-        if !view.stop() {
+    change(id, |w, inbox, _, shell| {
+        if w.view.execution_state.is_terminal() {
             return false;
         }
+        w.end(State::Stopped, "Stopped by the operator");
+        let view = &w.view;
         if let Some(request) = inbox
             .inbox
             .pending
@@ -618,19 +623,56 @@ pub(crate) fn stop(id: &str) -> bool {
 }
 
 pub(crate) fn pause(id: &str) {
-    change(id, |view, _, _, _| {
-        if !view.toggle_pause() {
+    change(id, |w, _, _, _| {
+        if w.view.execution_state == State::Paused {
+            let step_index = w.view.active_step_index;
+            let step = &w.view.steps[step_index];
+            let status = step.status;
+            w.event(RunnerEvent::RunResumed {
+                step_index,
+                node_path: step.node_path.clone(),
+                branch_name: w.view.branch_name.clone(),
+                retried: false,
+            });
+            w.timing(match status {
+                Step::NeedsApproval => Timing::Wait {
+                    reason: WaitingFor::Review,
+                },
+                Step::WaitingForAnswers => Timing::Wait {
+                    reason: WaitingFor::Questions,
+                },
+                _ => Timing::Work,
+            });
+            w.status(status);
+        } else if w.view.execution_state.can_pause() {
+            w.end(State::Paused, "Paused by the operator");
+        } else {
             return false;
         }
-        let event = if view.execution_state == State::Pausing {
-            factory_workflows::RunStatusEvent::Held(factory_workflows::RunHold::Operator)
-        } else {
-            factory_workflows::RunStatusEvent::Resumed
-        };
-        let _ = view.change_status(event);
-        view.settle_status();
         true
     });
+}
+
+pub(crate) fn steer(id: &str, picked: Option<usize>, instruction: &str) -> bool {
+    change(id, |w, _, _, shell| {
+        let row = w.view.active_step_index;
+        if picked.is_some_and(|p| p != row)
+            || w.view.execution_state != State::Running
+            || instruction.trim().is_empty()
+        {
+            return false;
+        }
+        w.entry(
+            StepTranscriptEntry::UserSteering {
+                record: None,
+                message: instruction.trim().to_owned(),
+            },
+            None,
+            None,
+        );
+        shell.status_message = Some(format!("Sent steering instruction to step {}", row + 1));
+        true
+    })
 }
 
 pub(crate) fn answered(request_id: &str, stopped: bool) {
@@ -649,11 +691,11 @@ pub(crate) fn answered(request_id: &str, stopped: bool) {
         stop(&id);
         return;
     }
-    change(&id, |view, _, _, _| {
-        let step = &mut view.steps[view.active_step_index];
-        step.transcript.push(message(answer.outcome));
-        step.status = Step::Running;
-        view.settle_status();
+    change(&id, |w, _, _, _| {
+        w.notice(answer.outcome);
+        w.position(None, None);
+        w.timing(Timing::Work);
+        w.status(Step::Running);
         true
     });
 }
@@ -668,7 +710,6 @@ pub(crate) fn start(number: u32, workflow: &str, work: Option<WorkKey>, title: &
             return;
         };
         let overview = &s.workflows.workflows_overviews[&project.name];
-        let mut view = View::starting(&project.name, workflow, number);
         let item = work
             .as_ref()
             .and_then(|key| {
@@ -678,28 +719,34 @@ pub(crate) fn start(number: u32, workflow: &str, work: Option<WorkKey>, title: &
                     .work_item_mut(key)
             })
             .filter(|item| item.run_number == Some(number));
-        view.active_provider_name = item
+        let agent = item
             .as_ref()
             .and_then(|item| item.agent_provider.clone())
             .unwrap_or_else(|| "Codex".into());
-        view.worktree_name = format!("run-{number}");
-        view.branch_name = format!("agent/run-{number}");
-        view.work_key = work;
-        view.subtitle = title.to_owned();
-        steps(&mut view, overview, project, "This Mac");
         if let Some(item) = item {
-            item.status_text = format!(
-                "{} · step 1 of {}",
-                view.active_provider_name,
-                view.steps.len()
-            );
+            let n = definition::Definition::new(overview, workflow, None, None)
+                .steps
+                .len();
+            item.status_text = format!("{agent} · step 1 of {n}");
         }
-        let summary = view.work_key.as_ref().map_or_else(
-            || title.to_owned(),
-            |key| format!("{} · {title}", key.label()),
-        );
+        let sample = Example {
+            number,
+            workflow: workflow.to_owned(),
+            agent,
+            work,
+            branch: format!("agent/run-{number}"),
+            machine: "This Mac".to_owned(),
+            task: title.to_owned(),
+            request: None,
+            age: 0,
+            state: State::Running,
+            row: 0,
+        };
         s.run_views
-            .add_demo_run(project, overview, view, summary, current_unix_seconds());
+            .add_demo_run(project, overview, sample, crate::run_page::now_ms() / 1000);
         s.refresh_demo_runs();
     });
 }
+
+#[cfg(test)]
+mod tests;

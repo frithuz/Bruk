@@ -179,6 +179,31 @@ pub(super) fn requests(page: Page, row: Memo<Option<usize>>) -> impl IntoElement
         page.run
             .with(|run| run.steps.get(row.get()?)?.next_callout.clone())
     });
+    let requests = computed(move || {
+        page.run.with(|run| {
+            let Some(step) = row.get().and_then(|i| run.steps.get(i)) else {
+                return vec![];
+            };
+            if run.execution_state.is_terminal() || run.facts.route.requests.is_empty() {
+                return vec![];
+            }
+            let inbox = store::inbox_state();
+            run.facts
+                .route
+                .requests
+                .iter()
+                .filter_map(|(id, path)| {
+                    let item = inbox.pending_by_id(id)?;
+                    (path == &step.node_path
+                        && item.project_name == run.project_name
+                        && item.run_number == run.run_number
+                        && step.gate_id.as_ref() != Some(id)
+                        && step.question_round.is_none())
+                    .then(|| (id.clone(), item.inbox_title.clone()))
+                })
+                .collect::<Vec<_>>()
+        })
+    });
     decision_area(review, Surface::Inspector)
         .gap(px(8.))
         .child(dynamic(move || {
@@ -192,6 +217,17 @@ pub(super) fn requests(page: Page, row: Memo<Option<usize>>) -> impl IntoElement
                 .get()
                 .map(|(title, message)| legacy::next_callout_card(&title, &message).into_element())
         }))
+        .child(each(
+            move || requests.get(),
+            |(id, _)| id.clone(),
+            |item, _| {
+                let (id, title) = item.get_untracked();
+                inspector::link(format!("{title} · Open in Inbox"), move || {
+                    store::open_inbox_for_request(&id)
+                })
+                .test_id("rp-inbox-request")
+            },
+        ))
         .child(dynamic(move || match review.get() {
             Some(r) => r.render(None),
             None => inspector::link("Look at the change", || nav::open(Screen::Changes(None)))

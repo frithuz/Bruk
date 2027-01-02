@@ -2,7 +2,6 @@
 //! piece is a native button keyed by occurrence and interval, even as
 //! the time scale, text, selection or stack height changes.
 use super::*;
-use factory_types::current_unix_millis;
 use factory_workflows::{
     run_description::{
         Visit, VisitId,
@@ -68,14 +67,14 @@ impl Board {
             .id
             .with_untracked(|id| nav::started_at(id))
             .and_then(|n| n.checked_mul(1000));
-        let now = signal(current_unix_millis());
+        let now = signal(nav::now_ms());
         let live = computed(move || page.run.with(|r| !r.execution_state.is_terminal()));
         effect(move || {
             if live.get() {
                 spawn(async move {
                     loop {
                         timer(std::time::Duration::from_secs(1)).await;
-                        now.set(current_unix_millis());
+                        now.set(nav::now_ms());
                     }
                 });
             }

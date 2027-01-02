@@ -85,7 +85,8 @@ pub fn preview(t: &Target) -> Option<String> {
 
 fn edit(gate: &str, update: impl FnOnce(&mut Draft)) {
     let key = target(gate).map(|t| t.draft_key());
-    if key.is_none() && !crate::demo_mode() {
+    let demo = crate::demo_mode();
+    if key.is_none() && !demo {
         return;
     }
     let mut start = None;
@@ -111,6 +112,12 @@ fn edit(gate: &str, update: impl FnOnce(&mut Draft)) {
         entry.key = key.clone();
         entry.revision += 1;
         entry.problem = None;
+        if demo {
+            let redactor =
+                secrets().with_untracked(|s| s.secret_resolver.handled_secrets().redactor());
+            entry.preview = Some(redactor.redact(&entry.draft.redacted(&redactor).combined()));
+            return;
+        }
         entry.preview = None;
         if !entry.saving
             && let Some(key) = key
