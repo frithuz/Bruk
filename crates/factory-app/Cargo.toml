@@ -60,6 +60,7 @@ objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSNot
 
 [dev-dependencies]
 chrono.workspace = true
+factory-runner-api.workspace = true
 factory-test-peer.workspace = true
 factory-test-support.workspace = true
 factory-core.workspace = true

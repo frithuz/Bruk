@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use factory_types::{Channel, ChildCommand, PipedChild, kill_process_tree};
+use factory_types::{Channel, ChildCommand, PipedChild, kill_process_tree, self_host::OFFLINE};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -19,7 +19,6 @@ use uuid::Uuid;
 use super::Snapshot;
 use crate::{Inspection, InspectionFile, directory, process, regular};
 
-const OFFLINE: &str = "(version 1) (allow default) (deny network* (local ip) (remote ip))";
 const TICK: Duration = Duration::from_millis(15);
 const MAX_EVENT: usize = 8192;
 

@@ -1435,6 +1435,7 @@ dependencies = [
  "factory-module-itsaplan",
  "factory-modules",
  "factory-runner",
+ "factory-runner-api",
  "factory-storage",
  "factory-store",
  "factory-test-peer",

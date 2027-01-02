@@ -6,6 +6,10 @@ use std::{
     sync::OnceLock,
 };
 
+/// The desktop and its descendants can use local sockets for MCP.
+/// The offline exercises cannot open IP connections.
+pub const OFFLINE: &str = "(version 1) (allow default) (deny network* (local ip) (remote ip))";
+
 /// Relative to the verified Dev app's Contents directory.
 pub const MODULE_FIXTURE: &str = "Helpers/bruk-dev-fixture";
 

@@ -9,6 +9,8 @@
 mod accounts_queue;
 mod agent_editor;
 mod artifacts;
+#[cfg(target_os = "macos")]
+mod implement_feature;
 mod pending_settings;
 mod recovery;
 pub(super) mod review_notes;
@@ -945,6 +947,8 @@ impl AgentSession for FakeChatSession {
             callbacks: self.callbacks.as_ref(),
             text: text_of(&request.content),
             working_dir: &self.working_dir,
+            #[cfg(target_os = "macos")]
+            session: &self.id,
             bruk: self.bruk.as_ref(),
         };
         Ok(match script {
@@ -998,6 +1002,9 @@ struct Turn<'a> {
     text: String,
     /// Where the session works: the project checkout, or the chat's worktree.
     working_dir: &'a Path,
+    /// Identifies the directories given to this exact parallel session.
+    #[cfg(target_os = "macos")]
+    session: &'a str,
     /// Bruk's own MCP server, when the session was given its tools.
     bruk: Option<&'a BrukServer>,
 }
