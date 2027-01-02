@@ -115,6 +115,22 @@ impl StepTranscriptEntry {
     }
 }
 
+fn child_by_id(
+    entries: &mut [StepTranscriptEntry],
+    id: EntryId,
+) -> Option<&mut crate::workflow_run::StepSubagentRun> {
+    entries.iter_mut().rev().find_map(|item| {
+        let StepTranscriptEntry::Subagent { run, record } = item else {
+            return None;
+        };
+        if record.as_ref().is_some_and(|m| m.id == id) {
+            Some(run)
+        } else {
+            child_by_id(&mut run.entries, id)
+        }
+    })
+}
+
 impl crate::RunStepDetail {
     /// A replacement is local to the original row, try and parent occurrence.
     /// Keep the initial position and expanded state across all later updates.
@@ -123,12 +139,7 @@ impl crate::RunStepDetail {
             return false;
         };
         let list = if let Some(parent) = next.parent {
-            let Some(StepTranscriptEntry::Subagent { run, .. }) = self
-                .transcript
-                .iter_mut()
-                .rev()
-                .find(|item| item.id() == Some(parent))
-            else {
+            let Some(run) = child_by_id(&mut self.transcript, parent) else {
                 return false;
             };
             if next.child.as_deref() != Some(&run.child_id) {
@@ -161,6 +172,7 @@ impl crate::RunStepDetail {
         record.updated = next.updated;
         record.ended_ms = record.ended_ms.or(next.ended_ms);
         record.exit_code = record.exit_code.or(next.exit_code);
+        record.step_error |= next.step_error && target.running();
         if let (
             StepTranscriptEntry::ToolCall {
                 expanded,

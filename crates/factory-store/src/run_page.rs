@@ -1,6 +1,46 @@
 //! Session-only navigation. The displayed run, a historical selection
 //! and the runner's live steering target have independent identities.
 pub use crate::runs::project_runs::ago;
+
+/// Borrow the selected run for the duration of a single reactive
+/// read. Only the exceptional credential-dependent hold can require
+/// a different display snapshot from the one in the store.
+#[derive(Clone, Copy)]
+pub struct Active;
+impl Active {
+    pub fn with<R>(self, f: impl FnOnce(&factory_workflows::WorkflowRunViewData) -> R) -> R {
+        crate::state::core().with(|core| {
+            run_views().with(|views| {
+                if let Some(view) = views
+                    .workflow_runs_detail
+                    .get(&views.active_workflow_run_key)
+                    && (!view.execution_state.is_held()
+                        || views.active_workflow_run_state(core) == view.execution_state)
+                {
+                    f(view)
+                } else {
+                    f(&views.active_workflow_run_clone(core))
+                }
+            })
+        })
+    }
+    pub fn with_untracked<R>(
+        self,
+        f: impl FnOnce(&factory_workflows::WorkflowRunViewData) -> R,
+    ) -> R {
+        nsh_core::element::untracked(|| self.with(f))
+    }
+}
+
+/// Drive the same store transition the runner's live receiver uses.
+#[cfg(feature = "testing")]
+pub fn replay(event: factory_runner_api::RunnerEvent) {
+    run_views().update(|views| {
+        let key = views.active_workflow_run_key.clone();
+        let run = views.workflow_run_slots[&key].clone();
+        views.apply_run_event(&key, &run, &event);
+    });
+}
 use crate::{
     audit::active_run_id,
     runs::{registry::runner_registry, view::run_views},

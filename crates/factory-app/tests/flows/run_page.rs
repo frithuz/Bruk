@@ -21,7 +21,7 @@ use tempfile::TempDir;
 mod activity;
 
 #[component]
-fn RunWindow() -> impl IntoElement {
+pub(super) fn RunWindow() -> impl IntoElement {
     store::watch_window_for_module_views();
     effect(|| {
         let mut commands = view_menu_items(true);

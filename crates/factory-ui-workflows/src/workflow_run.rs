@@ -133,7 +133,7 @@ pub fn workflow_run_view() -> impl IntoElement {
 
 /// Share recovery actions across all presentations. The actions stay
 /// alive while the selected step or the main view changes.
-pub(super) fn banners(run: Memo<WorkflowRunViewData>, collapsed: Signal<BTreeSet<String>>) -> View {
+pub(super) fn banners(collapsed: Signal<BTreeSet<String>>) -> View {
     let recovery = computed(store::active_recovery_banner);
     let held = computed(|| {
         store::active_held_run_banner().map(|banner| {
@@ -142,7 +142,7 @@ pub(super) fn banners(run: Memo<WorkflowRunViewData>, collapsed: Signal<BTreeSet
         })
     });
     let failed = computed(store::active_failed_run_banner);
-    let storage = computed(move || run.with(WorkflowRunViewData::output_warning));
+    let storage = computed(|| store::run_page::Active.with(WorkflowRunViewData::output_warning));
     view()
         .min_w(px(0.))
         .gap(px(10.))
@@ -191,7 +191,7 @@ fn run_canvas(
         .pt(px(18.0))
         .gap(px(14.0))
         .child(run_header(run))
-        .child(banners(run, ui.collapsed_settings_files));
+        .child(banners(ui.collapsed_settings_files));
     let diagram = view()
         .test_id("wf-run-diagram-panel")
         .flex_1()
@@ -2971,8 +2971,8 @@ impl RunDetailsShown {
 
 /// The run's details (`wf-run-details`), whichever of its steps is selected: its issue and branch,
 /// its accounts and its trace viewers (BRUK-918).
-pub(super) fn run_details_section(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
-    let shown = computed(move || run.with(RunDetailsShown::of));
+pub(super) fn run_details_section() -> impl IntoElement {
+    let shown = computed(|| store::run_page::Active.with(RunDetailsShown::of));
     view()
         .test_id("wf-run-details")
         .gap(px(10.0))
@@ -3047,7 +3047,7 @@ fn step_inspector_panel(run: Memo<WorkflowRunViewData>) -> impl IntoElement {
                 view()
                     .p(px(16.0))
                     .gap(px(14.0))
-                    .child(run_details_section(run))
+                    .child(run_details_section())
                     .child(dynamic(move || {
                         let run = store::active_workflow_run();
                         let selected_idx = store::workflow_run_selected_step()

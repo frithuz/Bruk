@@ -790,3 +790,63 @@ states:
     app.wait_for("id:rp-output >> text:missing-dependency")
         .unwrap();
 }
+
+#[test]
+fn keyboard_moves_to_undrawn_calls_with_a_native_name_and_expands_after_scrolling() {
+    let mut run = in_progress();
+    log(&mut run, 400);
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.tab_to("id:rp-activity");
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-log >> text:Check 399").unwrap();
+    assert!(!app.screen().matches("id:rp-log >> text:Check 0").unwrap());
+    for (key, n) in [
+        ("home", 0),
+        ("down", 1),
+        ("pagedown", 9),
+        ("end", 399),
+        ("up", 398),
+        ("pageup", 390),
+    ] {
+        app.press_key(key).unwrap();
+        let target = format!("Check {n}");
+        let selector = format!("id:rp-log-entry >> text:{target}");
+        app.wait_for(&selector).unwrap();
+        let focus = (0..app.screen().count("id:rp-log-entry").unwrap())
+            .map(|i| format!("id:rp-log-entry >> nth={i}"))
+            .find(|s| app.has_focus_ring(s))
+            .unwrap();
+        assert!(name(&app, &focus).contains(&format!("Ran, {target},")));
+        Layout::of(app.screen()).assert_inside(&selector, "id:rp-activity-list");
+    }
+    app.press_key("enter").unwrap();
+    app.wait_for("id:rp-open-entry >> text:Check 390").unwrap();
+}
+
+#[test]
+fn nested_replacements_keep_the_original_identity_and_the_step_error() {
+    let mut run = in_progress();
+    let mut reader = child("Ada", vec![]);
+    let parent = call("helper", 1).metadata().take().unwrap();
+    let mut tool = call("initial", 2);
+    let m = tool.metadata().as_mut().unwrap();
+    m.parent = Some(parent.id);
+    m.child = Some("Ada".into());
+    let Entry::Subagent { run: a, record } = &mut reader else {
+        unreachable!()
+    };
+    *record = Some(parent);
+    a.entries.push(tool.clone());
+    run.steps[0].transcript = vec![child("Sam", vec![reader])];
+    let m = tool.metadata().as_mut().unwrap();
+    m.updated.sequence = 4;
+    m.step_error = true;
+    assert!(run.steps[0].replace_entry(&tool));
+    let d = factory_workflows::run_description::Description::from_view(&run);
+    let updated = d.entries[2].get(&run).unwrap().record().unwrap();
+    assert!(updated.step_error);
+    assert_eq!(updated.initial.sequence, 2);
+    assert_eq!(updated.updated.sequence, 4);
+    assert_eq!(Some(updated.id), tool.id());
+}

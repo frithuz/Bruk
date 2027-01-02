@@ -21,19 +21,21 @@ mod work;
 #[derive(Clone, Copy)]
 struct Page {
     id: Memo<String>,
-    run: Memo<WorkflowRunViewData>,
+    run: nav::Active,
+    activity: Memo<Arc<Vec<activity::Row>>>,
     description: Memo<Arc<Description>>,
     screen: Memo<Screen>,
     selection: Memo<Option<nav::Selection>>,
 }
 impl Page {
     fn new() -> Self {
-        let run = computed(store::active_workflow_run);
+        let run = nav::Active;
         let id = computed(|| store::audit::active_run_id().unwrap_or_default());
         let description = computed(move || run.with(|view| Arc::new(Description::from_view(view))));
         Self {
             id,
             run,
+            activity: activity::index(description),
             description,
             screen: computed(nav::screen),
             selection: computed(nav::selection),

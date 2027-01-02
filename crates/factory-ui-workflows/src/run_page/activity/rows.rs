@@ -5,7 +5,7 @@ use factory_workflows::transcript::Order;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Row {
+pub(in crate::run_page) enum Row {
     Heading(usize),
     Unassigned(usize),
     Entry(usize),
@@ -87,10 +87,7 @@ pub(super) fn build(
         })
         .collect::<Vec<_>>();
     for (i, g) in entries.into_iter().enumerate() {
-        let order = d.entries[i]
-            .get(view)
-            .and_then(|e| e.record())
-            .map(|r| r.initial);
+        let order = d.entries[i].initial;
         groups[g].entries.push((order, i));
     }
     for (g, row) in file_rows {

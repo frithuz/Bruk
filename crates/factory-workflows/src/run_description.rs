@@ -120,6 +120,7 @@ pub struct Location {
     pub path: Vec<usize>,
     /// Distinct calls made by this subagent, including its children.
     pub child_calls: usize,
+    pub initial: Option<crate::transcript::Order>,
 }
 
 impl Location {
@@ -276,6 +277,7 @@ impl Description {
                 ancestors.push(Some(description.entries.len()));
                 description.entries.push(Location {
                     child_calls: 0,
+                    initial: entry.record().map(|m| m.initial),
                     key,
                     visit,
                     row,

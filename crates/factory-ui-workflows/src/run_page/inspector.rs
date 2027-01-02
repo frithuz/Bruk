@@ -499,7 +499,7 @@ fn technical(page: Page, facts: Memo<Facts>) -> impl IntoElement {
                 view()
                     .gap(px(14.))
                     .min_w(px(0.))
-                    .child(legacy::run_details_section(page.run))
+                    .child(legacy::run_details_section())
                     .child(dynamic(move || {
                         page.run.with(|r| {
                             facts.with(|facts| {

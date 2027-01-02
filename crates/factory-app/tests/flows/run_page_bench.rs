@@ -19,6 +19,8 @@ use nsh_core::prelude::px;
 use std::time::Instant;
 use tempfile::TempDir;
 
+mod activity;
+
 fn call(step: usize, entry: usize) -> Entry {
     Entry::ToolCall {
         record: None,
@@ -77,8 +79,7 @@ fn fixture(name: &str, source: Option<&str>, visits: &[(&str, usize)]) -> Workfl
     view
 }
 
-fn measure(view: WorkflowRunViewData) {
-    let dir = TempDir::new().unwrap();
+fn save(dir: &TempDir, view: WorkflowRunViewData) -> std::path::PathBuf {
     let db_path = dir.path().join("factory.db");
     let db = ProjectDatabase::open(&db_path).unwrap();
     let project = db
@@ -105,8 +106,13 @@ fn measure(view: WorkflowRunViewData) {
         finished_at: Some(1_001),
     })
     .unwrap();
-    drop(db);
-    let mut app = start_with_db(db_path);
+    db_path
+}
+
+fn measure(view: WorkflowRunViewData) {
+    let dir = TempDir::new().unwrap();
+    let name = view.workflow_name.clone();
+    let mut app = start_with_db(save(&dir, view));
     let mut paint = Vec::new();
     let mut events = Vec::new();
     let mut scroll = Vec::new();

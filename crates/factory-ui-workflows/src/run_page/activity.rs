@@ -3,7 +3,7 @@
 use super::*;
 use factory_workflows::run_description::{EntryKey, VisitId};
 use line::{Line, stamp};
-use rows::Row;
+pub(super) use rows::Row;
 
 pub(super) mod children;
 mod filters;
@@ -11,6 +11,17 @@ mod find;
 mod line;
 mod output;
 mod rows;
+
+// Unfiltered order is determined only by the address index, not
+// by previews, timestamps on replacements or the current screen.
+pub(super) fn index(description: Memo<Arc<Description>>) -> Memo<Arc<Vec<Row>>> {
+    computed(move || {
+        description.with(|d| {
+            nav::Active
+                .with_untracked(|r| Arc::new(rows::build(r, d, &[], &nav::Filters::default())))
+        })
+    })
+}
 
 #[derive(Clone, Copy)]
 struct Log {
@@ -48,10 +59,20 @@ impl Log {
         });
         let filters = computed(nav::filters);
         let rows = computed(move || {
-            page.description.with(|d| {
-                page.run.with(|r| {
-                    files
-                        .with(|f| filters.with(|criteria| Arc::new(rows::build(r, d, f, criteria))))
+            files.with(|f| {
+                filters.with(|criteria| {
+                    if f.is_empty() && criteria == &nav::Filters::default() {
+                        return page.activity.get();
+                    }
+                    page.description.with(|d| {
+                        let build =
+                            |r: &WorkflowRunViewData| Arc::new(rows::build(r, d, f, criteria));
+                        if criteria == &nav::Filters::default() {
+                            page.run.with_untracked(build)
+                        } else {
+                            page.run.with(build)
+                        }
+                    })
                 })
             })
         });
@@ -87,6 +108,62 @@ impl Log {
             }),
             list: element_ref(),
             expanded: signal(expanded),
+        }
+    }
+    fn keyboard(self, anchor: ElementRef, entry: Option<usize>) {
+        use nsh_core::element::{KeyOptions, on_key_with};
+        let active = signal(false);
+        anchor.on_focus_in(move || active.set(true));
+        anchor.on_focus_out(move || active.set(false));
+        effect(move || {
+            if !active.get() {
+                return;
+            }
+            for key in ["up", "down", "home", "end", "pageup", "pagedown"] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        repeat: true,
+                        for_focus: true,
+                        ..Default::default()
+                    },
+                    move |_| self.seek(entry, key),
+                );
+            }
+        });
+    }
+
+    fn seek(self, entry: Option<usize>, key: &str) {
+        // Work from the filtered index. The next item does not have
+        // to exist as a native view until the list scrolls there.
+        let next = self.rows.with_untracked(|rows| {
+            let at = entry.and_then(|e| rows.iter().position(|r| *r == Row::Entry(e)));
+            let mut entries = rows.iter().enumerate().filter_map(|(i, r)| match r {
+                Row::Entry(n) => Some((i, *n)),
+                _ => None,
+            });
+            match (key, at) {
+                ("end", _) | ("up", None) => entries.next_back(),
+                ("home", _) | (_, None) => entries.next(),
+                ("up" | "pageup", Some(i)) => {
+                    let step = if key == "up" { 1 } else { 8 };
+                    entries.rev().filter(|(at, _)| *at < i).take(step).last()
+                }
+                (_, Some(i)) => {
+                    let step = if key == "down" { 1 } else { 8 };
+                    entries.filter(|(at, _)| *at > i).take(step).last()
+                }
+            }
+        });
+        if let Some((i, n)) = next
+            && let Some(key) = self
+                .page
+                .description
+                .with_untracked(|d| d.entries.get(n).map(|e| e.key.clone()))
+        {
+            self.pending.set(Some(key));
+            self.list
+                .scroll_to_index(i as u32, Percentage(0.45), px(0.), false);
         }
     }
     fn position(self, key: &nav::ActivityRow) -> Option<usize> {
@@ -125,19 +202,17 @@ impl Log {
     fn newest(self) -> Option<usize> {
         self.rows.with(|rows| {
             self.page.description.with(|d| {
-                self.page.run.with(|r| {
-                    let mut latest = None;
-                    let mut order = None;
-                    for (i, row) in rows.iter().enumerate() {
-                        let Row::Entry(entry) = row else { continue };
-                        let at = d.entries.get(*entry)?.get(r)?.record().map(|m| m.initial);
-                        if at.is_none() || at >= order {
-                            order = at;
-                            latest = Some(i);
-                        }
+                let mut latest = None;
+                let mut order = None;
+                for (i, row) in rows.iter().enumerate() {
+                    let Row::Entry(entry) = row else { continue };
+                    let at = d.entries.get(*entry)?.initial;
+                    if at.is_none() || at >= order {
+                        order = at;
+                        latest = Some(i);
                     }
-                    latest
-                })
+                }
+                latest
             })
         })
     }
@@ -323,9 +398,12 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
                 .animated(false),
         )
     });
-    if let Some(to) = log.pending.get_untracked()
-        && key.get_untracked().as_ref() == Some(&to)
-    {
+    log.keyboard(anchor, Some(i));
+    effect(move || {
+        let Some(to) = log.pending.get() else { return };
+        if key.get().as_ref() != Some(&to) {
+            return;
+        }
         after_answer(move || {
             if log.pending.get_untracked() == Some(to.clone()) && key.get_untracked() == Some(to) {
                 anchor.focus();
@@ -333,7 +411,7 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
                 log.pending.set(None);
             }
         });
-    }
+    });
     let control = button()
         .element_ref(&anchor)
         .expanded(move || Some(open.get()))
@@ -462,6 +540,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
     let list_ref = log.list;
     let (_, returning, restore) = nav::arrival();
     let heading = focus("log-heading");
+    log.keyboard(heading, None);
     let previous_position = nav::recall(&page.id.get_untracked(), |m| m.reading.top.clone())
         .and_then(|(key, offset)| log.position(&key).map(|i| (i, offset)));
     let visit = match page.screen.get_untracked() {

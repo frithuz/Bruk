@@ -18,11 +18,7 @@ pub(super) fn heading(page: Page) -> impl IntoElement {
                 .min_w(px(0.))
                 .gap(px(6.))
                 .child(header::heading(page))
-                .child(
-                    view()
-                        .px(px(20.))
-                        .child(legacy::banners(page.run, collapsed)),
-                )
+                .child(view().px(px(20.)).child(legacy::banners(collapsed)))
                 .child(inspector::requests(page)),
         )
 }
