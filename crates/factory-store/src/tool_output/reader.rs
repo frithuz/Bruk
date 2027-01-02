@@ -214,7 +214,9 @@ mod tests {
             parts: vec![part(Stream::Stdout, "before\x1b[3")],
             next: Some(Cursor {
                 version: 1,
+                observed: 1,
                 after: 1,
+                returned: 1,
             }),
         });
         let next = first.more.unwrap().format(Page {

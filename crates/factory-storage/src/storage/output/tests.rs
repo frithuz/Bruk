@@ -26,12 +26,92 @@ fn confirm(db: &ProjectDatabase, project: ProjectId, run: &str, seal: Seal) {
 }
 
 #[test]
+fn delayed_redaction_keeps_observed_order_across_streams_and_pages() {
+    use Stream::{Stderr, Stdout};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.db");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let project = setup(&db);
+    let entry = EntryId::new_v4();
+    let db = Arc::new(Mutex::new(db));
+    let sink = Results::new(db.clone(), project);
+    let mut w = writer(entry, move |chunk| {
+        sink.write("one", chunk.clone()).unwrap();
+        sink.write("one", chunk).unwrap();
+    });
+    // Waiting for the end of a secret on one pipe must not force
+    // unbounded buffering on another, or reorder the reader's copy.
+    w.push(Stderr, "one ");
+    w.push(Stdout, "two SPLIT_");
+    let long = "長".repeat(CHUNK_BYTES * 2);
+    w.push(Stderr, &long);
+    w.flush();
+    let first = db.lock().unwrap().tool_output(project, "one", entry, None);
+    assert_eq!(first.state, State::Incomplete);
+    assert!(first.next.is_some());
+    w.push(Stdout, "SECRET three\r\n");
+    w.push(Stderr, "four\n");
+    w.push(Stdout, "five");
+    w.push(Stderr, "six");
+    let seal = w.finish(true);
+    confirm(&db.lock().unwrap(), project, "one", seal);
+    drop(db);
+
+    let db = ProjectDatabase::open(&path).unwrap();
+    let read = |db: &ProjectDatabase| {
+        let mut all = Vec::<(Stream, String)>::new();
+        let mut cursor = None;
+        let mut seq = 0;
+        loop {
+            let page = db.tool_output(project, "one", entry, cursor);
+            assert_eq!(page.state, State::Complete);
+            for part in page.parts {
+                seq += 1;
+                assert_eq!(part.sequence, seq);
+                if let Some((last, text)) = all.last_mut()
+                    && *last == part.stream
+                {
+                    text.push_str(&part.text);
+                } else {
+                    all.push((part.stream, part.text));
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        all
+    };
+    let mut expected = vec![
+        (Stderr, "one ".to_owned()),
+        (Stdout, "two [secret:TOKEN]".into()),
+        (Stderr, long),
+        (Stdout, " three\r\n".into()),
+        (Stderr, "four\n".into()),
+        (Stdout, "five".into()),
+        (Stderr, "six".into()),
+    ];
+    let before = read(&db);
+    assert!(
+        before == expected,
+        "observed groups {:?}",
+        before.iter().map(|(s, t)| (s, t.len())).collect::<Vec<_>>()
+    );
+    let redactor = SecretRedactor::from_raw_pairs([("NEW".into(), "three".into())]);
+    db.scrub_persisted_transcripts(&redactor).unwrap();
+    expected[3].1 = " [secret:NEW]\r\n".into();
+    assert!(read(&db) == expected);
+}
+
+#[test]
 fn reopen_twenty_megabytes_in_ranges_without_growing_the_view() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("profile.db");
     let db = ProjectDatabase::open(&path).unwrap();
     let project = setup(&db);
     db.keep_tool_output().unwrap();
+    db.keep_output_order().unwrap();
     let original = db.get_workflow_run_by_id("one").unwrap().unwrap();
     let entry = EntryId::new_v4();
     let db = Arc::new(Mutex::new(db));

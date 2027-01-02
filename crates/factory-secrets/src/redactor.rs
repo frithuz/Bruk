@@ -184,7 +184,7 @@ impl SecretRedactor {
 
     fn replace(&self, text: &str, settled: usize, left_word: bool, lines: bool) -> (String, usize) {
         let Some(ac) = &self.automaton else {
-            return (text.to_owned(), text.len());
+            return (text[..settled].to_owned(), settled);
         };
         let mut matches: Vec<_> = ac
             .find_overlapping_iter(text)
@@ -330,23 +330,37 @@ impl StreamingRedactor {
         if self.redactor.is_empty() {
             return delta.to_owned();
         }
-        self.pending.push_str(delta);
+        self.take_record(Some(delta), usize::MAX).0
+    }
+
+    /// Keep output from separately observed records in order while
+    /// looking across their boundaries. Return the safe prefix of the
+    /// oldest record and the number of input bytes it consumed. A match
+    /// may consume the beginning of one or more later records.
+    ///
+    /// Supply a new delta once, then an empty delta while draining.
+    /// Only None means that the stream has ended.
+    pub fn take_record(&mut self, delta: Option<&str>, limit: usize) -> (String, usize) {
+        if let Some(text) = delta {
+            self.pending.push_str(text);
+        }
         // At least one byte beyond a short match is needed. Input is valid UTF-8
         // so a following scalar is complete whenever its first byte is present.
-        let mut settled = self
+        let tail = if delta.is_some() {
+            self.redactor.max_pattern_len()
+        } else {
+            0
+        };
+        let settled = self
             .pending
-            .len()
-            .saturating_sub(self.redactor.max_pattern_len());
-        while !self.pending.is_char_boundary(settled) {
-            settled -= 1;
-        }
+            .floor_char_boundary(self.pending.len().saturating_sub(tail).min(limit));
         if settled == 0 {
-            return String::new();
+            return (String::new(), 0);
         }
         let (emit, cut) = self.redactor.prefix(&self.pending, settled, self.left_word);
         self.left_word = self.pending[..cut].chars().next_back().is_some_and(word);
         self.pending.drain(..cut);
-        emit
+        (emit, cut)
     }
 
     /// Flushes and redacts all remaining buffered text (call at end of message or turn).

@@ -18,6 +18,8 @@ struct Pages {
     recent: VecDeque<usize>,
     bytes: usize,
     count: usize,
+    has_stdout: bool,
+    has_stderr: bool,
     more: Option<Position>,
 }
 impl Pages {
@@ -140,6 +142,8 @@ impl ResultView {
                 }
                 let empty = batch.blocks.is_empty();
                 self.pages.update(|p| {
+                    p.has_stdout |= batch.blocks.iter().any(|b| b.stream == Stream::Stdout);
+                    p.has_stderr |= batch.blocks.iter().any(|b| b.stream == Stream::Stderr);
                     if let Some(i) = old {
                         p.keep(i, batch.blocks);
                     } else {
@@ -253,46 +257,64 @@ impl ResultView {
                         px((lines as f32 * 22.).clamp(72., 264.))
                     })
                 });
+                let both = computed(move || self.pages.with(|p| p.has_stdout && p.has_stderr));
                 view()
-                    .test_id("rp-output")
-                    .element_ref(&viewport)
-                    .focusable(true)
-                    .focus_visible(factory_ui_common::controls::focus_ring)
-                    .role(AccessibilityRole::Group)
-                    .label("Saved output, use the arrow keys, Page Up, Page Down, Home or End")
                     .min_w(px(0.))
-                    // Let the outer list reveal the whole focused viewport.
-                    // A fixed height here can hide the last lines at End.
-                    .h(move || px(height.get().0.min((self.log.height.get() - 8.).max(36.))))
-                    .on_layout(move |b: &Bounds<Points>| self.viewport.set(b.size.height.0))
+                    .child(when(
+                        move || both.get(),
+                        || {
+                            inspector::body(
+                                "Bruk shows both streams in the order it received them.",
+                            )
+                        },
+                    ))
                     .child(
-                        list(
-                            move || count.get(),
-                            move |at| {
-                                let item =
-                                    computed(move || self.pages.with(|p| p.block(at.index())));
-                                dynamic(move || {
-                                    item.get().map_or_else(
-                                        || view().h(px(24.)).into_element(),
-                                        |block| display(block, command, self.horizontal),
-                                    )
+                        view()
+                            .test_id("rp-output")
+                            .element_ref(&viewport)
+                            .focusable(true)
+                            .focus_visible(factory_ui_common::controls::focus_ring)
+                            .role(AccessibilityRole::Group)
+                            .label(
+                                "Saved output, use the arrow keys, Page Up, Page Down, Home or End",
+                            )
+                            .min_w(px(0.))
+                            // Let the outer list reveal the whole focused viewport.
+                            // A fixed height here can hide the last lines at End.
+                            .h(move || {
+                                px(height.get().0.min((self.log.height.get() - 8.).max(36.)))
+                            })
+                            .on_layout(move |b: &Bounds<Points>| self.viewport.set(b.size.height.0))
+                            .child(
+                                list(
+                                    move || count.get(),
+                                    move |at| {
+                                        let item = computed(move || {
+                                            self.pages.with(|p| p.block(at.index()))
+                                        });
+                                        dynamic(move || {
+                                            item.get().map_or_else(
+                                                || view().h(px(24.)).into_element(),
+                                                |block| display(block, command, self.horizontal),
+                                            )
+                                        })
+                                    },
+                                )
+                                .estimated_item_size(px(100.))
+                                .test_id("rp-result-pages")
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(0.))
+                                .element_ref(&self.list)
+                                .on_viewable_items_change(move |event: &ViewableItems| {
+                                    visible.set(event.viewable)
                                 })
-                            },
-                        )
-                        .estimated_item_size(px(100.))
-                        .test_id("rp-result-pages")
-                        .flex_1()
-                        .min_w(px(0.))
-                        .min_h(px(0.))
-                        .element_ref(&self.list)
-                        .on_viewable_items_change(move |event: &ViewableItems| {
-                            visible.set(event.viewable)
-                        })
-                        .load_more_threshold(2.)
-                        .on_scroll(move |e: &ScrollEvent| {
-                            self.offset.set(e.offset.y.0);
-                        })
-                        .on_load_more(move |_: &()| self.load(None)),
+                                .load_more_threshold(2.)
+                                .on_scroll(move |e: &ScrollEvent| {
+                                    self.offset.set(e.offset.y.0);
+                                })
+                                .on_load_more(move |_: &()| self.load(None)),
+                            ),
                     )
             },
         )

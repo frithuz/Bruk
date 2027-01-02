@@ -340,6 +340,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_deleted_run_numbers,
     ProjectDatabase::keep_bookmarks,
     ProjectDatabase::keep_review_drafts,
+    ProjectDatabase::keep_output_order,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -4522,7 +4523,11 @@ mod tests {
         // Run history is read in its listed order through an index, not a sort of every run.
         assert_eq!(
             index_names(&db, "workflow_runs"),
-            ["workflow_runs_by_project", "workflow_runs_by_start"]
+            [
+                "output_ends",
+                "workflow_runs_by_project",
+                "workflow_runs_by_start"
+            ]
         );
         let all_runs = query_plan(
             &db,
@@ -4552,6 +4557,7 @@ mod tests {
                 .execute_batch(
                     "DROP INDEX workflow_runs_by_start;
                      DROP INDEX workflow_runs_by_project;
+                     DROP INDEX output_ends;
                      PRAGMA user_version = 0;",
                 )
                 .unwrap();
@@ -4559,7 +4565,14 @@ mod tests {
 
         let db = ProjectDatabase::open(&db_path).unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
-        assert_eq!(index_names(&db, "workflow_runs").len(), 2);
+        assert_eq!(
+            index_names(&db, "workflow_runs"),
+            [
+                "output_ends",
+                "workflow_runs_by_project",
+                "workflow_runs_by_start"
+            ]
+        );
         assert_eq!(db.list_projects().unwrap()[0].name, "api");
 
         // The steps it has had don't run again.
@@ -4570,7 +4583,7 @@ mod tests {
         let db = ProjectDatabase::open(&db_path).unwrap();
         assert_eq!(
             index_names(&db, "workflow_runs"),
-            ["workflow_runs_by_project"]
+            ["output_ends", "workflow_runs_by_project"]
         );
     }
 

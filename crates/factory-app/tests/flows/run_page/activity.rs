@@ -243,6 +243,8 @@ fn real_shell_opens_in_place_and_copy_reads_clean_streams_and_the_command() {
     app.tab_to(row);
     app.press_key("space").unwrap();
     app.wait_for("id:rp-output >> text:checked").unwrap();
+    app.wait_for("id:rp-open-entry >> text:Bruk shows both streams in the order it received them.")
+        .unwrap();
     assert!(app.has_focus_ring(row));
     assert!(
         app.screen()

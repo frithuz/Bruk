@@ -83,7 +83,7 @@ impl ProjectDatabase {
         let mut file = dir.result_file(old, false, false).map_err(|_| FAILED)?;
         let mut output = dir.create_result(new).map_err(|_| FAILED)?;
         let mut chunks = self.conn.prepare(
-            "SELECT offset,length,digest,seq,stream,generation FROM tool_chunks
+            "SELECT offset,length,digest,seq,stream,generation,observed FROM tool_chunks
             WHERE run_id=?1 AND entry=?2 AND seq>0 ORDER BY seq",
         )?;
         let mut later = self.conn.prepare(
@@ -105,6 +105,7 @@ impl ProjectDatabase {
             }
             let stream: String = row.get(4)?;
             let generation: i64 = row.get(5)?;
+            let observed: i64 = row.get(6)?;
             let (prior, skip) = consumed.entry(stream.clone()).or_default();
             if generation != *prior {
                 *skip = 0;
@@ -134,9 +135,9 @@ impl ProjectDatabase {
                 seq += 1;
                 output.write_all(body.as_bytes()).map_err(|_| FAILED)?;
                 self.conn.execute(
-                    "INSERT INTO tool_chunks(run_id,entry,seq,stream,generation,offset,length,digest)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![run,entry,-seq,stream,generation,offset,end as i64,sha256(body.as_bytes())],
+                    "INSERT INTO tool_chunks(run_id,entry,seq,stream,generation,offset,length,digest,observed)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![run,entry,-seq,stream,generation,offset,end as i64,sha256(body.as_bytes()),observed],
                 )?;
                 offset += end as i64;
                 if tail.is_empty() {

@@ -156,6 +156,17 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    // Existing chunks retain their recorded sequence. A later reader
+    // can merge new streams in receipt order, even if the redactor
+    // released their safe bytes to disk in a different order.
+    pub(super) fn keep_output_order(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing("tool_chunks", "observed", "INTEGER NOT NULL DEFAULT 0")?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS output_order ON tool_chunks(run_id,entry,observed,seq);",
+        )?;
+        Ok(())
+    }
+
     fn result_dir(&self, project: ProjectId) -> Result<Directory, Failure> {
         let Some(path) = self.path() else {
             let mut temp = self.output.temp.borrow_mut();
@@ -287,14 +298,15 @@ impl ProjectDatabase {
             let same: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM tool_chunks WHERE
-                run_id=?1 AND entry=?2 AND seq=?3 AND stream=?4 AND generation=?5 AND digest=?6)",
+                run_id=?1 AND entry=?2 AND seq=?3 AND stream=?4 AND generation=?5 AND digest=?6 AND observed=?7)",
                     params![
                         run,
                         entry,
                         sequence as i64,
                         stream,
                         part.generation as i64,
-                        digest
+                        digest,
+                        part.observed as i64
                     ],
                     |r| r.get(0),
                 )
@@ -322,8 +334,8 @@ impl ProjectDatabase {
             .map_err(file_error)?;
         file.sync_data().map_err(file_error)?;
         tx.execute(
-            "INSERT INTO tool_chunks(run_id,entry,seq,stream,generation,offset,length,digest)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO tool_chunks(run_id,entry,seq,stream,generation,offset,length,digest,observed)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 run,
                 entry,
@@ -332,7 +344,8 @@ impl ProjectDatabase {
                 part.generation as i64,
                 bytes as i64,
                 body.len() as i64,
-                digest
+                digest,
+                part.observed as i64
             ],
         )
         .map_err(sql_error)?;
@@ -447,14 +460,15 @@ impl ProjectDatabase {
             return Ok(Page::empty(state));
         }
         let mut statement = self.conn.prepare(
-            "SELECT seq,stream,generation,offset,length,digest FROM tool_chunks c
-             WHERE c.run_id=?1 AND c.entry=?2 AND c.seq>?3 AND NOT EXISTS(
+            "SELECT seq,stream,generation,offset,length,digest,observed FROM tool_chunks c
+             WHERE c.run_id=?1 AND c.entry=?2 AND (c.observed,c.seq)>(?3,?4) AND NOT EXISTS(
                 SELECT 1 FROM tool_chunks n WHERE n.run_id=?1 AND n.entry=?2 AND n.stream=c.stream AND n.generation>c.generation)
-             ORDER BY c.seq LIMIT ?4").map_err(sql_error)?;
+             ORDER BY c.observed,c.seq LIMIT ?5").map_err(sql_error)?;
         let mut rows = statement
             .query(params![
                 run,
                 entry,
+                cursor.map_or(0, |c| c.observed as i64),
                 cursor.map_or(0, |c| c.after as i64),
                 (PAGE_PARTS + 1) as i64
             ])
@@ -463,14 +477,20 @@ impl ProjectDatabase {
         dir.lock_for_access().map_err(file_error)?;
         let mut handle = dir.result_file(&file, false, false).map_err(file_error)?;
         let mut page = Page::empty(state);
+        let mut position = cursor.unwrap_or(Cursor {
+            version,
+            observed: 0,
+            after: 0,
+            returned: 0,
+        });
         while let Some(row) = rows.next().map_err(sql_error)? {
             if page.parts.len() == PAGE_PARTS {
-                page.next = Some(Cursor {
-                    version,
-                    after: page.parts[PAGE_PARTS - 1].sequence,
-                });
+                page.next = Some(position);
                 break;
             }
+            position.observed = index(row, 6).map_err(sql_error)?;
+            position.after = index(row, 0).map_err(sql_error)?;
+            position.returned = position.returned.checked_add(1).ok_or(Failure::Lost)?;
             let stream: String = row.get(1).map_err(sql_error)?;
             let length = row.get::<_, u32>(4).map_err(sql_error)? as usize;
             let digest: String = row.get(5).map_err(sql_error)?;
@@ -486,7 +506,7 @@ impl ProjectDatabase {
                 return Err(Failure::Lost);
             }
             page.parts.push(Part {
-                sequence: index(row, 0).map_err(sql_error)?,
+                sequence: position.returned,
                 generation: index(row, 2).map_err(sql_error)?,
                 stream: serde_json::from_str::<Stream>(&stream).map_err(|_| Failure::Lost)?,
                 text: String::from_utf8(bytes).map_err(|_| Failure::Lost)?,
