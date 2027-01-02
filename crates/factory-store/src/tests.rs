@@ -3784,7 +3784,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
     assert!(!banner.offers_restart_fresh);
     assert_eq!(
         banner.message,
-        "Claude changed the agents' settings in step 'Implement': `.claude/settings.json`. No later session loads them until you agree. Keep goes on from step 'Review' with the change; Undo puts those files back as they were before that step, then goes on."
+        "Claude changed the agents' settings in step 'Implement': `.claude/settings.json`. Step 'Review' waits for your review. Keep continues with the changes below. Undo restores the files first."
     );
     assert_eq!(banner.settings_diffs, change.diffs());
     assert_eq!(banner.settings_diffs[0].path, ".claude/settings.json");

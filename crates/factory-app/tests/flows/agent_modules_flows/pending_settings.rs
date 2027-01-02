@@ -161,8 +161,12 @@ fn assert_reviews(app: &App, path: &str) {
         shows(app, "id:wf-held-banner >> text:Agent settings changed"),
         "the banner should now describe the review, not the previous access problem"
     );
-    assert!(shows(app, "id:wf-held-keep-settings"));
-    assert!(shows(app, "id:wf-held-undo-settings"));
+    let layout = Layout::of(app.screen());
+    let files = layout.edges("id:wf-held-settings-diffs");
+    for action in ["id:wf-held-keep-settings", "id:wf-held-undo-settings"] {
+        let button = layout.edges(action);
+        assert!(button.bottom <= files.top, "{action} follows the diff");
+    }
     assert!(!shows(app, "id:wf-held-resume"));
     let message = banner_message(app);
     assert!(message.contains(path), "{message}");
@@ -289,16 +293,44 @@ states:
         assert_eq!(saved_run(&db_path, 1).status, status);
         assert_eq!(fake.prompt_texts(), ["Edit"]);
 
-        app.press(if undo {
-            "id:wf-held-undo-settings"
+        if undo {
+            undo_after_reading_diff(&mut app);
         } else {
-            "id:wf-held-keep-settings"
-        })
-        .unwrap();
+            app.press("id:wf-held-keep-settings").unwrap();
+        }
         wait_for_run_saved(&mut app, 1, State::Succeeded);
         assert_eq!(fake.prompt_texts(), ["Edit", "Review"]);
         assert_eq!(repo.join(DOCS_SETTINGS).exists(), !undo);
     }
+}
+
+/// A short window shows the decision first. Tab reaches the file below it and Shift-Tab
+/// returns to the decision without scrolling by hand.
+fn undo_after_reading_diff(app: &mut App) {
+    use nsh_core::prelude::{Size, px};
+
+    resize_window_holding(app, "id:rp-page", Size::new(px(960.), px(640.)));
+    app.wait_until_idle().unwrap();
+    let banner = "id:rp-summary-scroll";
+    let undo = "id:wf-held-undo-settings";
+    let file = &format!("id:diff-trigger-{DOCS_SETTINGS}");
+    let layout = Layout::of(app.screen());
+    layout.assert_inside("id:wf-held-keep-settings", banner);
+    layout.assert_inside(undo, banner);
+    app.tab_to(file);
+    app.wait_until_idle().unwrap();
+    Layout::of(app.screen()).assert_inside(file, banner);
+    for expanded in [false, true] {
+        app.press_key("space").unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(file).unwrap().expanded,
+            Some(expanded)
+        );
+    }
+    app.shift_tab_to(undo);
+    app.wait_until_idle().unwrap();
+    Layout::of(app.screen()).assert_inside(undo, banner);
+    app.press_key("space").unwrap();
 }
 
 /// Two lanes that change files, `backend` and `docs`, held before `docs`'s Claude step.

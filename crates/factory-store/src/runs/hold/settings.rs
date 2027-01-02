@@ -202,7 +202,7 @@ fn undone_so_far(change: &factory_types::AgentSettingsChange, dir: &Path) -> Str
 /// step that changed them and the files, and what Keep and Undo do.
 pub(super) fn settings_message(before: &str, pending: &StepSettingsChange) -> String {
     let instructions = format!(
-        "No later session loads them until you agree. Keep goes on from step '{before}' with the change; Undo puts those files back as they were before that step, then goes on."
+        "Step '{before}' waits for your review. Keep continues with the changes below. Undo restores the files first."
     );
     let cause = pending.cause();
     let message = if pending.change.files.is_empty() {

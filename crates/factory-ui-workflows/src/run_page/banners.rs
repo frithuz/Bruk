@@ -426,11 +426,12 @@ fn held_run_banner(
                 .text_size(px(12.5))
                 .text_color(palette::text_primary()),
         )
-        .child(settings_diff_cards(
-            &banner.settings_diffs,
-            collapsed_settings_files,
-        ))
+        // Keep the decision next to its explanation, even when the diff fills the scroll view.
         .child(actions)
+        .child(
+            (!banner.settings_diffs.is_empty())
+                .then(|| settings_diff_cards(&banner.settings_diffs, collapsed_settings_files)),
+        )
 }
 
 /// Says that the run failed at a step Retry Step can run again (BRUK-250): a shell command, Open
