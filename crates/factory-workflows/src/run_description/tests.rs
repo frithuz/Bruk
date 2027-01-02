@@ -273,3 +273,206 @@ fn implement_feature_groups_the_repair_and_repeated_reviewers_at_their_full_path
         }
     }
 }
+
+fn fix_story(code: i64) -> View {
+    use crate::{
+        catalog::{Catalog, builtins},
+        registry::Registry,
+        route::Frame,
+    };
+    let catalog = Catalog::load(None, &builtins(), &[], Registry::default());
+    let diagram = Diagram::frozen(
+        &catalog.freeze("builtin/fix-issue").unwrap(),
+        &catalog.registry,
+    )
+    .unwrap();
+    let mut r = View {
+        execution_state: crate::RunExecutionState::Running,
+        chart: Some(diagram),
+        ..Default::default()
+    };
+    let implement = "fix/fix_loop/implement/implement";
+    let tests = "fix/fix_loop/test/run_tests";
+    let mut first = agent(implement, "Worker");
+    first.title = "Implement fix".into();
+    r.steps = vec![
+        first.clone(),
+        RunStepDetail {
+            title: "Run tests".into(),
+            step_kind: "shell_command".into(),
+            status: Status::Running,
+            node_path: tests.parse().unwrap(),
+            ..Default::default()
+        },
+        first,
+    ];
+    let frame: crate::NodePath = "fix/fix_loop".parse().unwrap();
+    let (_, card) = r
+        .chart
+        .as_ref()
+        .unwrap()
+        .resolve(&r.steps[1].node_path)
+        .unwrap();
+    let edge = card
+        .edges
+        .iter()
+        .find(|e| {
+            if matches!(code, 126 | 127) {
+                e.note.as_deref().is_some_and(|n| n.contains("126"))
+            } else {
+                e.counter.is_some()
+            }
+        })
+        .unwrap()
+        .index
+        .unwrap();
+    start(&mut r, 0, "make", 100, None);
+    end(&mut r, 0, "make", 200, Status::Done);
+    start(&mut r, 1, "check", 201, None);
+    end(&mut r, 1, "check", 300, Status::Done);
+    r.steps[0].status = Status::Done;
+    r.steps[1].status = Status::Done;
+    r.facts.route.outcomes.push(Outcome {
+        attempt: "check".into(),
+        path: tests.parse().unwrap(),
+        result: ResultKind::Completed,
+        exit_code: Some(code),
+        choice: None,
+    });
+    r.facts.route.taken.push(Taken {
+        frame: frame.clone(),
+        invocation: None,
+        edge,
+        attempt: Some("check".into()),
+        join: None,
+    });
+    r.facts.route.frames = vec![
+        Frame {
+            active: vec!["fix".parse().unwrap()],
+            ..Default::default()
+        },
+        Frame {
+            path: frame,
+            active: vec!["implement".parse().unwrap()],
+            counters: [("attempt".into(), 2)].into_iter().collect(),
+            ..Default::default()
+        },
+    ];
+    if matches!(code, 126 | 127) {
+        r.steps.pop();
+        r.facts.route.frames[1].active = vec!["report".parse().unwrap()];
+    } else {
+        start(&mut r, 2, "repair", 310, None);
+        r.active_step_index = 2;
+    }
+    r
+}
+
+#[test]
+fn story_on_the_second_fix_matches_the_actual_check_and_active_counter() {
+    let view = fix_story(1);
+    let d = Description::from_view(&view);
+    let s = d.story(&view, 300310);
+    assert_eq!(
+        s.past.text(),
+        "Codex wrote the fix, but the tests didn’t pass."
+    );
+    assert!(
+        s.now.text().contains("Codex is writing the fix again."),
+        "{s:?}"
+    );
+    assert!(s.now.text().contains("5 minutes so far."));
+    assert!(!s.now.text().contains("Reason for this try"));
+    assert!(s.next.text().contains("If the tests pass"), "{s:?}");
+    assert!(s.now.text().contains("3 more tries remain."), "{s:?}");
+    assert_eq!(s.past_range, Some((100, 300)));
+    assert_eq!(s.since, Some(310));
+    assert!(
+        s.next
+            .text()
+            .contains("run the tests against the fix again"),
+        "{s:?}"
+    );
+    assert!(s.next.text().contains("126 or 127"), "{s:?}");
+    assert!(s.next.text().contains("Review"), "{s:?}");
+    assert!(!s.past.text().contains("Meanwhile"));
+    let mut no_counts = view.clone();
+    no_counts.facts.route.frames[1].counters.clear();
+    assert!(
+        !Description::from_view(&no_counts)
+            .story(&no_counts, 400)
+            .now
+            .text()
+            .contains("tries remain")
+    );
+}
+
+#[test]
+fn a_bypassed_repair_and_an_unknown_exit_are_not_failed_tests() {
+    for code in [126, 127] {
+        let r = fix_story(code);
+        let s = Description::from_view(&r).story(&r, 300);
+        assert!(s.past.text().contains("repairs are skipped"), "{s:?}");
+        assert!(!s.past.text().contains("tests didn’t pass"));
+        assert!(!s.next.text().contains("write the fix again"));
+    }
+    let mut r = fix_story(9);
+    r.facts.route.taken.clear();
+    r.facts.route.frames.clear();
+    let s = Description::from_view(&r).story(&r, 400);
+    assert!(!s.past.text().contains("didn’t pass"));
+    assert!(!s.now.text().contains("tries remain"));
+}
+
+#[test]
+fn use_measured_overlap_not_adjacency_and_join_consecutive_work_by_actor() {
+    let mut r = View {
+        steps: vec![agent("first/a", "A"), agent("second/b", "A")],
+        ..Default::default()
+    };
+    start(&mut r, 0, "first", 100, None);
+    start(&mut r, 1, "second", 200, None);
+    end(&mut r, 0, "first", 300, Status::Done);
+    end(&mut r, 1, "second", 401, Status::Done);
+    let story = |r: &View| Description::from_view(r).story(r, 600).past.text();
+    assert!(story(&r).contains("Meanwhile"));
+    r.facts.tries[1].intervals[0].start.tick_ms = 300;
+    assert!(!story(&r).contains("Meanwhile"));
+    let mut r = fix_story(0);
+    r.steps.remove(1);
+    r.steps[0].node_path = r.steps[1].node_path.clone();
+    r.facts.tries.clear();
+    start(&mut r, 0, "first", 20, None);
+    end(&mut r, 0, "first", 30, Status::Done);
+    start(&mut r, 1, "second", 40, None);
+    end(&mut r, 1, "second", 50, Status::Done);
+    assert_eq!(story(&r), "Codex wrote the fix and wrote the fix again.");
+}
+
+#[test]
+fn missing_or_awkward_words_fall_back_to_the_title_and_you_takes_are() {
+    let mut r = fix_story(1);
+    let mut d = Description::from_view(&r);
+    d.visits[2].actor = Some("You".into());
+    assert!(
+        d.story(&r, 500)
+            .now
+            .text()
+            .starts_with("You are writing the fix again.")
+    );
+    let diagram = r.chart.as_mut().unwrap();
+    let card = diagram
+        .definitions
+        .values_mut()
+        .flat_map(|def| def.cards.iter_mut())
+        .find(|card| card.title == "Implement fix")
+        .unwrap();
+    card.story.doing = Some("DO THIS! Then share it.".into());
+    card.story.done = Some("Write the fix".into());
+    let s = d.story(&r, 500);
+    assert!(s.now.text().contains("You are working on “Implement fix”"));
+    assert!(s.past.text().contains("Codex finished “Implement fix”"));
+    assert!(!d.headline(&r).text.contains("DO THIS"));
+    r.chart = None;
+    assert!(d.story(&r, 500).now.text().contains("Implement fix"));
+}

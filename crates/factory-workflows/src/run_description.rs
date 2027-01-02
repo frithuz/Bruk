@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod evidence;
 pub mod graph;
 pub mod headline;
+pub mod story;
 pub mod upcoming;
 pub use upcoming::Upcoming;
 #[cfg(test)]

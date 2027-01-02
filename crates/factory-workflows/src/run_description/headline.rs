@@ -213,7 +213,7 @@ impl Description {
         let actor = visit.actor.as_deref();
         let phrase = self
             .card(view, visit)
-            .and_then(|c| c.story.doing.as_deref());
+            .and_then(|c| super::story::doing(c.story.doing.as_deref()));
         let mut text = match (actor, phrase) {
             (Some("You"), Some(words)) => format!("You are {words}"),
             (Some(who), Some(words)) => format!("{who} is {words}"),

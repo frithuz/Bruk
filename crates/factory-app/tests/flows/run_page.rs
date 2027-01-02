@@ -716,3 +716,78 @@ states:
     assert_eq!(page.state, factory_workflows::output::State::Complete);
     assert!(page.parts.iter().any(|part| part.text == "checked"));
 }
+
+fn story_fixture() -> WorkflowRunViewData {
+    use factory_workflows::{
+        catalog::{Catalog, builtins},
+        chart::diagram::Diagram,
+        registry::Registry,
+        route::Frame,
+    };
+    let mut run = in_progress();
+    let catalog = Catalog::load(None, &builtins(), &[], Registry::default());
+    run.chart = Some(
+        Diagram::frozen(
+            &catalog.freeze("builtin/fix-issue").unwrap(),
+            &catalog.registry,
+        )
+        .unwrap(),
+    );
+    run.steps[0].status = RunStepStatus::Done;
+    let mut implement = run.steps[0].clone();
+    implement.number = 2;
+    implement.node_path = "fix/fix_loop/implement/implement".parse().unwrap();
+    implement.title = "Implement fix".into();
+    implement.agent.agent_name = "Codex".into();
+    implement.status = RunStepStatus::Running;
+    run.steps.push(implement);
+    run.active_step_index = 1;
+    run.facts.route.frames = vec![
+        Frame {
+            active: vec!["fix".parse().unwrap()],
+            ..Default::default()
+        },
+        Frame {
+            path: "fix/fix_loop".parse().unwrap(),
+            active: vec!["implement".parse().unwrap()],
+            counters: [("attempt".into(), 1)].into_iter().collect(),
+            ..Default::default()
+        },
+    ];
+    run
+}
+
+#[test]
+fn story_draws_three_sections_from_one_snapshot_and_wraps_at_narrow_widths() {
+    let dir = setup(story_fixture());
+    let mut app = start(&dir);
+    app.wait_for("id:rp-so-far >> text:So far").unwrap();
+    app.wait_for("id:rp-right-now >> text:Right now").unwrap();
+    app.wait_for("id:rp-next >> text:What’s next").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("writing the fix"))
+    );
+    for width in [1320., 970., 470.] {
+        resize_window_holding(&mut app, "id:rp-page", Size::new(px(width), px(920.)));
+        let l = Layout::of(app.screen());
+        for section in ["rp-so-far", "rp-right-now", "rp-next"] {
+            l.assert_within_sides(&format!("id:{section}"), "id:rp-story-scroll");
+        }
+        assert!(
+            l.edges("id:rp-story-scroll").height() > 110.,
+            "{width} {:?} {:?}",
+            l.edges("id:rp-story-scroll"),
+            l.edges("id:rp-summary-scroll")
+        );
+        if width > 1000. {
+            l.assert_inside("id:rp-right-now", "id:rp-story-scroll");
+        }
+    }
+    app.press_key("mod+2").unwrap();
+    assert!(!app.screen().matches("id:rp-right-now").unwrap());
+    app.press_key("mod+1").unwrap();
+    app.wait_for("id:rp-right-now").unwrap();
+}

@@ -14,6 +14,7 @@ mod header;
 mod inspector;
 mod latest;
 mod review;
+mod story;
 mod work;
 
 #[derive(Clone, Copy)]
@@ -88,9 +89,9 @@ fn panes(page: Page) -> impl IntoElement {
                         "Step inspector divider",
                         content(page),
                         inspector::panel(page, &id),
-                        310.,
-                        136.,
-                        125.,
+                        525.,
+                        300.,
+                        144.,
                     )
                     .into_element()
                 } else {
@@ -147,6 +148,9 @@ fn content(page: Page) -> impl IntoElement {
                 .label(move || title.get());
             if !matches!(screen, Screen::Main(_)) {
                 area = area.child(back_button());
+            }
+            if screen == Screen::Main(Main::Story) {
+                area = area.child(story::view_for_run(page));
             }
             if let Screen::Module(reference) = screen {
                 area = area.child(work::module(page, reference));
