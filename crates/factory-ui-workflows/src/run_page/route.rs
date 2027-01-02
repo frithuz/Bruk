@@ -168,6 +168,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
                 .gap(px(10.))
                 .child(source(page))
                 .child(parts::panel(board))
+                .child(options::bypasses(page))
                 .child(when(
                     move || page.route.with(|p| p.simple != Some(map::Simple::Recorded)),
                     move || ink::legend(page),

@@ -105,10 +105,21 @@ impl Expression {
     /// Recognize exactly a comparison of a result field with a literal.
     /// Keep compound conditions, partial matches and computed values opaque.
     pub(crate) fn result_equality(&self, invoke: &str) -> Option<(&str, &Value)> {
+        self.comparison(invoke, false)
+    }
+
+    fn comparison(&self, invoke: &str, recorded: bool) -> Option<(&str, &Value)> {
         let Node::Binary("==", a, b) = &self.node else {
             return None;
         };
-        let (path, value) = match (&a.node, &b.node) {
+        // A null fallback cannot have applied to a known numeric exit.
+        fn operand(e: &Expression, recorded: bool) -> &Node {
+            match &e.node {
+                Node::Binary("??", left, _) if recorded => &left.node,
+                node => node,
+            }
+        }
+        let (path, value) = match (operand(a, recorded), operand(b, recorded)) {
             (Node::Path(p), Node::Literal(v)) | (Node::Literal(v), Node::Path(p)) => (p, v),
             _ => return None,
         };
@@ -130,6 +141,28 @@ impl Expression {
             return None;
         };
         Some(vec![value.as_i64()?])
+    }
+
+    /// For a recorded exit only. A selected conjunction establishes
+    /// both halves. An alternative must constrain the exit on each arm.
+    /// Future route labels still require an exact, standalone guard.
+    pub(crate) fn recorded_exits(&self, invoke: &str, taken: bool) -> Option<Vec<i64>> {
+        match &self.node {
+            Node::Binary("&&", a, b) if taken => a
+                .recorded_exits(invoke, true)
+                .or_else(|| b.recorded_exits(invoke, true)),
+            Node::Binary("||", a, b) => {
+                let mut codes = a.recorded_exits(invoke, taken)?;
+                codes.extend(b.recorded_exits(invoke, taken)?);
+                Some(codes)
+            }
+            _ => {
+                let ("exit_code", value) = self.comparison(invoke, true)? else {
+                    return None;
+                };
+                Some(vec![value.as_i64()?])
+            }
+        }
     }
 
     pub fn references(&self) -> Vec<Vec<String>> {

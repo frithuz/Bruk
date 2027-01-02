@@ -173,6 +173,10 @@ struct Collect {
 }
 impl Collect {
     fn add(&mut self, run: &View, v: &Visit, index: usize, now: i64) {
+        // A branch skipped before dispatch has no missing clock.
+        if v.status == crate::RunStepStatus::Skipped && v.record(run).is_none() {
+            return;
+        }
         let mut reason = None;
         let before = self.pieces.len();
         if let Some(t) = v.record(run) {

@@ -288,6 +288,29 @@ fn implement_feature_groups_the_repair_and_repeated_reviewers_at_their_full_path
             assert_eq!(visit.record(&view).unwrap().lanes.len(), 1);
         }
     }
+    view.facts.route.outcomes.push(Outcome {
+        attempt: "b".into(),
+        path: view.steps[1].node_path.clone(),
+        result: ResultKind::Completed,
+        exit_code: Some(100),
+        choice: None,
+    });
+    let recorded_status = |v: &View| Description::from_view(v).visits[1].label();
+    assert_eq!(recorded_status(&view), "Didn’t pass");
+    view.facts.route.outcomes[0].exit_code = Some(126);
+    assert_eq!(recorded_status(&view), "Done");
+    view.facts.route.outcomes[0].exit_code = Some(100);
+    let edge = view
+        .chart
+        .as_mut()
+        .unwrap()
+        .cards
+        .iter_mut()
+        .flat_map(|c| &mut c.edges)
+        .find(|e| e.index == Some(repair))
+        .unwrap();
+    edge.guard = Some("event.output.exit_code == 100 || context.retry".into());
+    assert_eq!(recorded_status(&view), "Done");
 }
 
 fn fix_story(code: i64) -> View {
@@ -577,4 +600,59 @@ fn third_try_keeps_both_failed_checks_in_the_tally() {
     assert!(s.past.text().contains("2 failed"));
     assert!(s.past.text().contains("Repair"));
     assert_eq!(s.past.words.iter().filter(|w| w.link.is_some()).count(), 2);
+}
+
+#[test]
+fn skipped_branches_count_separately_and_leave_the_real_route_intact() {
+    let catalog = crate::BrukCatalog::load_for_project(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    );
+    let frozen = catalog.charts.freeze("project/implement-feature").unwrap();
+    let diagram = Diagram::frozen(&frozen, &catalog.charts.registry).unwrap();
+    let mut view = View {
+        chart: Some(diagram),
+        execution_state: crate::RunExecutionState::Running,
+        ..Default::default()
+    };
+    for path in [
+        "green/green",
+        "green_failed/green_failed",
+        "mergeability/mergeability",
+    ] {
+        let mut s = agent(path, "Claude");
+        s.status = Status::Skipped;
+        s.skipped_by = Some("challenge".parse().unwrap());
+        view.steps.push(s);
+    }
+    view.steps.push(agent("green/green", "Claude"));
+    start(&mut view, 3, "first", 2, None);
+    end(&mut view, 3, "first", 4, Status::Done);
+    start(&mut view, 3, "repair", 5, None);
+    let d = Description::from_view(&view);
+    assert_eq!(
+        d.visits.iter().map(Visit::occurrence).collect::<Vec<_>>(),
+        ["Skip 1", "Skip 1", "Skip 1", "Try 1", "Try 2"]
+    );
+    assert_eq!(d.steps[0].tries, 2);
+    let plan = map::Plan::new(&view, &d);
+    assert_eq!(plan.simple, None);
+    assert_eq!(plan.bypasses, [1, 2]);
+    let time = timeline::Timeline::new(&view, &d, Some(0), 10);
+    assert!(time.untimed.is_empty());
+    let brief = d.story(&view, 10);
+    assert!(brief.past.text().contains("3 skips"));
+    assert_eq!(
+        d.story_with_history(&view, 10, true)
+            .past
+            .text()
+            .matches("was skipped")
+            .count(),
+        3
+    );
+    view.steps[2].node_path = "unavailable/sub".parse().unwrap();
+    let d = Description::from_view(&view);
+    assert_eq!(
+        map::Plan::new(&view, &d).simple,
+        Some(map::Simple::Recorded)
+    );
 }

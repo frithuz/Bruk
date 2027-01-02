@@ -92,6 +92,8 @@ pub struct Plan {
     pub main: Vec<StopId>,
     pub loops: Vec<Loop>,
     pub progress: Progress,
+    /// Skipped endpoints and expanded calls without a stop of their own.
+    pub bypasses: Vec<usize>,
     pub parallel: Vec<Parallel>,
     pub simple: Option<Simple>,
 }
@@ -99,11 +101,29 @@ pub struct Plan {
 impl Plan {
     pub fn new(run: &View, description: &Description) -> Self {
         if let Some(diagram) = run.chart.as_ref() {
-            let p = Self::read(diagram, run, description);
+            let mut p = Self::read(diagram, run, description);
             let mut seen = vec![false; description.visits.len()];
             for stop in &p.stops {
                 for &id in &stop.visits {
                     seen[id] = true;
+                }
+            }
+            // Endpoints are part of a track. An expanded composite
+            // has child stops instead of a separate call stop. Keep
+            // their recorded skips selectable below the drawing.
+            for (i, v) in description.visits.iter().enumerate() {
+                if seen[i] || v.status != crate::RunStepStatus::Skipped {
+                    continue;
+                }
+                if let StepKey::Path(path) = &description.steps[v.step].key
+                    && let Some((owner, card)) = diagram.resolve(path)
+                    && card.invocations.iter().any(|c| {
+                        owner.child(&c.id) == *path
+                            && (c.src == "bruk.fail" || diagram.scope(path).0 == *path)
+                    })
+                {
+                    p.bypasses.push(i);
+                    seen[i] = true;
                 }
             }
             if seen.iter().all(|ok| *ok) {
@@ -125,7 +145,7 @@ impl Plan {
                     v.title.clone()
                 };
                 let title = if step.visits.len() > 1 {
-                    format!("{title} · Try {}", v.ordinal)
+                    format!("{title} · {}", v.occurrence())
                 } else {
                     title
                 };

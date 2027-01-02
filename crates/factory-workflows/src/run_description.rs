@@ -39,6 +39,8 @@ pub struct Step {
     pub part: Option<String>,
     /// Positions in Description::visits, in order of first observation.
     pub visits: Vec<usize>,
+    /// Actual tries. A branch may skip this step many times before it runs.
+    pub tries: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +91,15 @@ impl Visit {
         match self.status {
             Status::WaitingForAnswers | Status::NeedsApproval => Some("You"),
             _ => self.actor.as_deref(),
+        }
+    }
+
+    /// Give a skipped pass its own address without calling it a try.
+    pub fn occurrence(&self) -> String {
+        if self.status == Status::Skipped {
+            format!("Skip {}", self.ordinal)
+        } else {
+            format!("Try {}", self.ordinal)
         }
     }
 
@@ -336,16 +347,23 @@ impl Description {
                 title: title.clone(),
                 part,
                 visits: vec![],
+                tries: 0,
             });
             i
         });
-        let visits = &mut self.steps[step].visits;
+        let group = &mut self.steps[step];
         let index = self.visits.len();
-        visits.push(index);
+        group.visits.push(index);
         let status = t
             .and_then(|t| t.outcome)
             .or_else(|| saved.map(|s| s.status))
             .unwrap_or_default();
+        let ordinal = if status == Status::Skipped {
+            group.visits.len() - group.tries
+        } else {
+            group.tries += 1;
+            group.tries
+        };
         let kind = t
             .map(|t| &t.kind)
             .or_else(|| saved.map(|s| &s.step_kind))
@@ -355,7 +373,7 @@ impl Description {
             id: t.map_or(VisitId::Row(row), |t| VisitId::Attempt(t.id.clone())),
             step,
             row,
-            ordinal: visits.len(),
+            ordinal,
             title,
             kind,
             actor: None,

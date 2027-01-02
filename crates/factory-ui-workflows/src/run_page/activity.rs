@@ -290,7 +290,7 @@ impl Log {
                             facts.extend(s.duration.clone());
                         }
                         let head = heading(
-                            format!("{}, try {}", v.title, v.ordinal),
+                            format!("{}, {}", v.title, v.occurrence().to_lowercase()),
                             facts.join(" · "),
                             v.label(),
                         );

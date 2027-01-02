@@ -72,10 +72,7 @@ fn item(board: Board, bar: &Bar, at: Placement, actor: &Actor) -> Option<Item> {
             if at.minimum { "* " } else { "" },
             inspector::duration(bar.duration)
         );
-        let multiple = board
-            .page
-            .description
-            .with(|d| d.steps[v.step].visits.len() > 1);
+        let multiple = board.page.description.with(|d| d.steps[v.step].tries > 1);
         let name = if multiple {
             format!("Try {} · {name}", v.ordinal)
         } else {

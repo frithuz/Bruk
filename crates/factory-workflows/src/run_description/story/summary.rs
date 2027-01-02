@@ -168,9 +168,25 @@ impl Description {
             .filter(|v| !completed(v) && v.status != Status::Queued)
             .filter_map(part)
             .collect();
+        // A decision can bypass several whole branches at once.
+        // They are alternatives, sometimes in parts not yet reached.
+        // Don't present those parts as finished or call a skip a try.
+        let is_bypass = |v: &&Visit| {
+            v.status == Status::Skipped
+                && view
+                    .steps
+                    .get(v.row)
+                    .is_some_and(|row| row.skipped_by.is_some())
+        };
+        let skipped = past.iter().filter(|v| is_bypass(v)).count();
+        let work = past
+            .iter()
+            .copied()
+            .filter(|v| !is_bypass(v))
+            .collect::<Vec<_>>();
         let mut p = Paragraph::default();
-        let mut changed = false;
-        for group in past.chunk_by(|a, b| part(a) == part(b)) {
+        let mut changed = skipped > 0;
+        for group in work.chunk_by(|a, b| part(a) == part(b)) {
             let name = part(group[0]);
             let last = *group.last()?;
             if let Some(name) = name
@@ -204,9 +220,13 @@ impl Description {
                 let repeats = rest
                     .iter()
                     .copied()
-                    .filter(|other| other.step == v.step)
+                    .filter(|other| {
+                        other.step == v.step
+                            && v.status != Status::Skipped
+                            && other.status != Status::Skipped
+                    })
                     .collect::<Vec<_>>();
-                if repeats.len() == 1 {
+                if repeats.len() <= 1 {
                     single.push(v);
                     continue;
                 }
@@ -220,6 +240,15 @@ impl Description {
             if changed || rest.len() != past.len() {
                 p.append(self.past(view, &single));
             }
+        }
+        if skipped > 0 {
+            p.sentence();
+            let times = if skipped == 1 {
+                "1 skip".into()
+            } else {
+                format!("{skipped} skips")
+            };
+            p.say(format!("Other routes — {times}."));
         }
         changed.then_some(p)
     }

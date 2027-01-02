@@ -114,6 +114,7 @@ impl Description {
                 view.chart.as_ref(),
                 outcomes.get(t.id.as_str()).copied(),
                 decisions.get(t.id.as_str()).copied(),
+                |path| first.get(path).is_some_and(|at| Some(*at) < v.record),
             );
             if let Some(index) = v.record
                 && let Some(prior) = previous.insert(v.step, index)
@@ -173,6 +174,7 @@ fn consequence(
     chart: Option<&Diagram>,
     outcome: Option<&Outcome>,
     taken: Option<&Taken>,
+    earlier: impl Fn(&NodePath) -> bool,
 ) -> Consequence {
     let mut result = Consequence {
         choice: outcome.and_then(|o| o.choice.clone()),
@@ -186,14 +188,18 @@ fn consequence(
         let (_, scope) = chart.scope(&taken.frame);
         // An observed failure destination, or bypassing a verified
         // success check on a bounded retry. Never parse the author's prose.
+        let returns = matches!(edge.targets.as_slice(), [target]
+            if earlier(&qualify(&taken.frame, target)));
         result.adverse = edge.trigger == "onDone"
             && (ends_in_failure(scope, edge)
-                || (result.exit_code.is_some_and(|code| code != 0) && check_failed(card, edge)));
+                || result.exit_code.is_some_and(|code| {
+                    code != 0 && check_failed(scope, card, edge, code, returns)
+                }));
     }
     result
 }
 
-fn check_failed(card: &Card, edge: &Edge) -> bool {
+fn check_failed(scope: &Diagram, card: &Card, edge: &Edge, code: i64, returns: bool) -> bool {
     let Some(id) = edge.invoke_id.as_deref() else {
         return false;
     };
@@ -204,20 +210,40 @@ fn check_failed(card: &Card, edge: &Edge) -> bool {
     {
         return false;
     }
+    let exits = |candidate: &Edge, taken| {
+        if candidate.guard_type.as_deref() != Some("bruk.when") {
+            return None;
+        }
+        crate::expressions::Expression::parse(candidate.guard.as_deref()?)
+            .ok()?
+            .recorded_exits(id, taken)
+    };
     let mut pass = false;
     let mut retry = false;
-    for candidate in card
+    let mut choices = card
         .edges
         .iter()
-        .filter(|e| e.invoke_id == edge.invoke_id && e.trigger == edge.trigger)
-    {
+        .filter(|e| e.invoke_id == edge.invoke_id && e.trigger == edge.trigger);
+    while let Some(candidate) = choices.next() {
         retry |= candidate.counter.is_some();
         if candidate.index == edge.index {
-            return pass && retry && (candidate.counter.is_some() || candidate.guard.is_none());
+            if !pass {
+                return false;
+            }
+            if retry && (candidate.counter.is_some() || candidate.guard.is_none()) {
+                return true;
+            }
+            // A bounded repair can use a context field instead of a
+            // counter. Require a return to earlier work, an explicit
+            // nonzero branch and a terminal fallback for this check.
+            return returns
+                && exits(edge, true)
+                    .is_some_and(|codes| codes.contains(&code) && !codes.contains(&0))
+                && choices
+                    .next()
+                    .is_some_and(|last| last.guard.is_none() && ends_in_failure(scope, last));
         }
-        pass |= candidate.guard_type.as_deref() == Some("bruk.when")
-            && candidate.guard.as_deref().and_then(|g|crate::expressions::Expression::parse(g).ok())
-                .is_some_and(|test|matches!(test.result_equality(id),Some(("exit_code",value)) if value.as_i64()==Some(0)));
+        pass |= exits(candidate, false).as_deref() == Some(&[0]);
     }
     false
 }

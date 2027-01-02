@@ -18,7 +18,7 @@ pub(super) fn link(
     link_text(move || title.clone(), action)
 }
 
-fn link_text(
+pub(super) fn link_text(
     title: impl Fn() -> String + Clone + 'static,
     action: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
@@ -310,7 +310,7 @@ impl Facts {
         if attempts.len() > 1 {
             for i in attempts {
                 let t = &d.visits[*i];
-                let mut title = format!("Try {} · {}", t.ordinal, t.label());
+                let mut title = format!("{} · {}", t.occurrence(), t.label());
                 if let Some(ms) = t.record(r).and_then(|rec| rec.duration_ms) {
                     title += &format!(" · {}", duration(ms));
                 }
