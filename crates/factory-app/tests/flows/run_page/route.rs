@@ -36,6 +36,8 @@ fn each_stop_is_one_native_button_and_selects_the_exact_step() {
     let fix = stop(&run, "implement");
     let tests = stop(&run, "run_tests");
     assert_eq!(app.screen().count("id:rp-route-marker").unwrap(), 8);
+    assert!(!app.screen().matches("id:rp-part-toggle").unwrap());
+    assert!(!app.screen().matches("id:rp-all-parts").unwrap());
     assert!(
         app.screen()
             .accessibility(Some("id:rp-tracks"))
@@ -180,4 +182,122 @@ fn expands_seven_lanes_without_the_inspector_and_returns_focus_on_collapse() {
     assert!(!app.screen().matches(&job).unwrap());
     app.press_key("enter").unwrap();
     assert!(app.screen().selected(&job).unwrap());
+}
+
+fn feature() -> WorkflowRunViewData {
+    let mut run = in_progress();
+    let catalog = factory_workflows::BrukCatalog::load_for_project(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    );
+    run.workflow_name = "Implement Feature".into();
+    run.chart = Some(
+        Diagram::frozen(
+            &catalog.charts.freeze("project/implement-feature").unwrap(),
+            &catalog.charts.registry,
+        )
+        .unwrap(),
+    );
+    run.facts.task = Some("Add a second receipt".into());
+    run.steps[0].title = "Challenge the issue".into();
+    run.steps[0].node_path = "challenge/challenge".parse().unwrap();
+    advance(&mut run, "red/red", "Write failing tests");
+    run
+}
+
+fn part(app: &App, index: usize, open: bool) {
+    let selector = format!("id:rp-part-toggle >> nth={index}");
+    let control = app.screen().accessibility_state(&selector).unwrap();
+    assert_eq!(control.expanded, Some(open), "part {index}");
+}
+
+#[test]
+fn folds_feature_by_part_and_preserves_manual_choices_when_work_returns() {
+    let mut run = feature();
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    show(&mut app);
+    let red = stop(&run, "red");
+    let tidy = stop(&run, "refactor");
+    let count = app.screen().count("id:rp-part-toggle").unwrap();
+    assert_eq!(count, 5);
+    for i in 0..count {
+        part(&app, i, i == 1);
+    }
+    let heading = app
+        .screen()
+        .accessibility(Some("id:rp-part-name >> nth=1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(heading.role, Some(AccessibilityRole::Header));
+    assert!(
+        heading
+            .name
+            .contains("Build it, tests first · Happening now")
+    );
+    app.wait_for("text:1 completed.").unwrap();
+    Layout::of(app.screen()).assert_inside(&red, "id:rp-route-scroll");
+    advance(&mut run, "refactor/refactor", "Simplify the feature");
+    refresh(&mut app, &dir, run.clone());
+    app.wait_for(&tidy).unwrap();
+    assert!(!app.screen().matches(&red).unwrap());
+    part(&app, 1, false);
+    part(&app, 2, true);
+    app.press("id:rp-all-parts").unwrap();
+    for i in 0..count {
+        part(&app, i, true);
+    }
+    app.press("id:rp-current-part").unwrap();
+    for i in 0..count {
+        part(&app, i, i == 2);
+    }
+    // Reset has no lasting effect on the old part when the run advances.
+    advance(&mut run, "red/red", "Write failing tests");
+    refresh(&mut app, &dir, run.clone());
+    part(&app, 1, true);
+    part(&app, 2, false);
+    advance(&mut run, "refactor/refactor", "Simplify the feature");
+    refresh(&mut app, &dir, run.clone());
+    let build = "id:rp-part-toggle >> nth=1";
+    app.tab_to("id:rp-part-toggle >> nth=2");
+    app.shift_tab_to(build);
+    app.press_key("space").unwrap();
+    app.wait_for(&red).unwrap();
+    assert!(app.has_focus_ring(build));
+    app.press_key("enter").unwrap();
+    part(&app, 1, false);
+    advance(&mut run, "red/red", "Write failing tests");
+    refresh(&mut app, &dir, run.clone());
+    part(&app, 1, false);
+    part(&app, 2, true);
+    assert!(app.has_focus_ring(build));
+    app.wait_for("text:/Build it, tests first · Happening now/")
+        .unwrap();
+    app.press_key("mod+1").unwrap();
+    app.press_key("mod+2").unwrap();
+    part(&app, 1, false);
+    app.press_key("mod+1").unwrap();
+    app.press("id:rp-right-now-step").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.wait_for(&red).unwrap();
+    part(&app, 1, true);
+    assert!(app.screen().selected(&red).unwrap());
+    Layout::of(app.screen()).assert_inside(&red, "id:rp-route-scroll");
+}
+
+#[test]
+fn requests_stay_visible_when_parts_return_or_fold() {
+    let mut run = feature();
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    show(&mut app);
+    advance(&mut run, "refactor/refactor", "Simplify the feature");
+    run.steps[1].status = RunStepStatus::NeedsApproval;
+    run.steps[1].gate_id = Some("recheck".into());
+    refresh(&mut app, &dir, run.clone());
+    part(&app, 1, true);
+    part(&app, 2, true);
+    app.press("id:rp-part-toggle >> nth=1").unwrap();
+    part(&app, 1, false);
+    app.wait_for("text:/Build it, tests first · Needs you/")
+        .unwrap();
 }

@@ -143,6 +143,23 @@ fn repeated(p: &mut Paragraph, view: &View, group: &[&Visit]) {
 }
 
 impl Description {
+    /// Use the same counts and last significant outcome as a folded
+    /// paragraph. A return to a part can add to more than one visit.
+    pub fn part_history(&self, view: &View, name: &str) -> Option<String> {
+        let past = self
+            .visits
+            .iter()
+            .filter(|v| self.steps[v.step].part.as_deref() == Some(name) && completed(v))
+            .collect::<Vec<_>>();
+        if past.is_empty() {
+            return None;
+        }
+        let mut p = Paragraph::default();
+        tally(&mut p, view, &past);
+        p.stop();
+        Some(p.text())
+    }
+
     pub(super) fn summarize_history(&self, view: &View, past: &[&Visit]) -> Option<Paragraph> {
         let part = |v: &Visit| self.steps[v.step].part.as_deref();
         let active: HashSet<_> = self

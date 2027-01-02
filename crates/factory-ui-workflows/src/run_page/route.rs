@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 mod ink;
 mod options;
+mod parts;
 mod stops;
 pub(super) use options::details;
 
@@ -19,6 +20,8 @@ struct Board {
     width: Signal<i32>,
     open: Signal<BTreeSet<NodePath>>,
     selected: Memo<Option<usize>>,
+    parts: Signal<nav::RouteParts>,
+    heading: Signal<Option<ElementRef>>,
     active: Memo<Option<usize>>,
     /// Only follow progress until the reader has decided where to look.
     reading: Signal<bool>,
@@ -86,6 +89,8 @@ impl Board {
         }
         Self {
             page,
+            parts: signal(nav::recall(&id, |m| m.parts.clone())),
+            heading: signal(None),
             width: signal(0),
             open: signal(open),
             selected: computed(move || selected(page)),
@@ -96,6 +101,9 @@ impl Board {
         }
     }
     fn read(self, value: bool) {
+        if self.reading.get_untracked() == value {
+            return;
+        }
         self.reading.set(value);
         nav::remember(&self.page.id.get_untracked(), |m| {
             if value {
@@ -128,6 +136,8 @@ impl Board {
                 )
             });
         });
+        self.pin(id);
+        self.read(false);
         self.jump.set(Some(id));
         nav::inspect(self.target(id));
     }
@@ -147,56 +157,16 @@ fn reveal(anchor: ElementRef) {
 pub(super) fn panel(page: Page) -> impl IntoElement {
     let board = Board::new(page);
     let id = page.id.get_untracked();
-    let sections = computed(move || {
-        page.route.with(|p| {
-            p.parts()
-                .into_iter()
-                .map(|p| p.map(str::to_owned))
-                .collect::<Vec<_>>()
-        })
-    });
+    board.watch_selection();
     remembered_scroll(&id, "route")
         .test_id("rp-route-scroll")
         .on_wheel(move |_: &nsh_core::WheelEvent| board.read(true))
-        .on_layout(move |b: &Bounds<Points>| {
-            let width = (b.size.width.0 - 24.).floor() as i32;
-            if width > 0 && board.width.get_untracked() != width {
-                board.width.set(width)
-            }
-        })
         .child(
             view()
                 .min_w(px(0.))
                 .p(px(12.))
                 .gap(px(10.))
-                .child(
-                    inspector::link("Follow current work", move || {
-                        board.read(false);
-                        nav::select(None);
-                        if let Some(i) = board.active.get_untracked() {
-                            board.jump.set(Some(i))
-                        }
-                    })
-                    .test_id("rp-route-follow")
-                    .disabled(move || board.active.get().is_none()),
-                )
-                .child(when(
-                    move || sections.with(Vec::is_empty),
-                    || inspector::body("No route recorded yet."),
-                ))
-                .child(each(
-                    move || sections.get(),
-                    |p: &Option<String>| p.clone(),
-                    move |key, _| {
-                        let name = key.get_untracked();
-                        let mut block = view().min_w(px(0.)).gap(px(6.));
-                        if let Some(title) = &name {
-                            block = block
-                                .child(inspector::label(title).role(AccessibilityRole::Header));
-                        }
-                        block.child(section(board, name))
-                    },
-                ))
+                .child(parts::panel(board))
                 .child(ink::legend(page)),
         )
 }

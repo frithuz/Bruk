@@ -428,12 +428,22 @@ pub fn find_revision() -> u64 {
     nav().with(|n| n.find)
 }
 
+/// Explicit fold choices persist while the run is open. An absent
+/// choice follows the current work, including parallel requests.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RouteParts {
+    pub choices: BTreeMap<String, bool>,
+    pub every: bool,
+    pub selection: Option<Selection>,
+}
+
 /// Scrolling a pane should never invalidate the page or move focus.
 #[derive(Clone, Default)]
 pub struct Memory {
     pub steering: Option<VisitId>,
     pub scroll: BTreeMap<String, Point<Points>>,
     pub folds: BTreeSet<String>,
+    pub parts: RouteParts,
     pub reading: Reading,
     pub drafts: BTreeMap<String, String>,
 }

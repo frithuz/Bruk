@@ -314,7 +314,7 @@ impl Words {
         })
     }
 }
-fn tone(state: State) -> palette::Color {
+pub(super) fn tone(state: State) -> palette::Color {
     match state {
         State::Done => palette::success_text(),
         State::Now => palette::accent_text(),
@@ -349,6 +349,7 @@ fn stop(board: Board, id: usize, item: ReadSignal<Item>, rect: Memo<Rect>) -> im
     let page = board.page;
     let anchor = focus(format!("route-stop-{id}").as_str());
     anchor.on_focus_in(move || {
+        board.pin(id);
         board.focused.set(Some(id));
         reveal(anchor);
     });
@@ -377,8 +378,12 @@ fn stop(board: Board, id: usize, item: ReadSignal<Item>, rect: Memo<Rect>) -> im
             after_answer(move || {
                 if board.jump.get_untracked() == Some(id) && anchor.node().is_some() {
                     board.jump.set(None);
-                    anchor.focus();
-                    anchor.set_accessibility_focus();
+                    // A user-selected destination takes focus. Following
+                    // alone must not pin a part as if it were selected.
+                    if selected.get_untracked() {
+                        anchor.focus();
+                        anchor.set_accessibility_focus();
+                    }
                     reveal(anchor);
                 }
             });
@@ -386,7 +391,10 @@ fn stop(board: Board, id: usize, item: ReadSignal<Item>, rect: Memo<Rect>) -> im
     });
     effect(move || {
         rect.get();
-        let target = selected.get() || (follow.get() && board.focused.get_untracked().is_none());
+        let target = selected.get()
+            || (follow.get()
+                && board.focused.get_untracked().is_none()
+                && board.heading.get_untracked().is_none());
         if target || board.focused.get_untracked() == Some(id) {
             after_answer(move || {
                 if anchor.node().is_some() && !board.reading.get_untracked() {
