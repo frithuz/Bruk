@@ -46,18 +46,16 @@ impl Plan {
             vec![false; n]
         };
         let mut ids = vec![None; n];
+        let mut owners = BTreeMap::new();
         for &i in &order {
             let node = &graph.nodes[i];
             if node.work.is_none_or(|w| w.src == "bruk.fail") {
                 continue;
             }
             let key = StepKey::Path(node.path.clone());
-            let mut visits = d.step(&key).map(|s| s.visits.clone()).unwrap_or_default();
-            // Before definitions were frozen, the only reliable owner
-            // of a composite's internal visits was this exact call site.
+            let visits = d.step(&key).map(|s| s.visits.clone()).unwrap_or_default();
             if node.work.is_some_and(|w| w.src.starts_with("composite/")) {
-                visits.extend(d.steps.iter().filter(|s|matches!(&s.key,StepKey::Path(path) if path!=&node.path && path.is_within(&node.path))).flat_map(|s|s.visits.iter().copied()));
-                visits.sort_unstable();
+                owners.insert(node.path.clone(), plan.stops.len());
             }
             ids[i] = Some(plan.stops.len());
             plan.stops.push(Stop {
@@ -68,6 +66,31 @@ impl Plan {
                 lanes: node.lanes.clone(),
                 visits,
             });
+        }
+
+        if !owners.is_empty() {
+            // A frozen child wins over its enclosing call. Without
+            // definitions, only the nearest known composite owns it.
+            let exact = plan
+                .stops
+                .iter()
+                .map(|s| s.key.clone())
+                .collect::<BTreeSet<_>>();
+            for step in d.steps.iter().filter(|s| !exact.contains(&s.key)) {
+                let StepKey::Path(mut path) = step.key.clone() else {
+                    continue;
+                };
+                while path.pop().is_some() {
+                    if let Some(&id) = owners.get(&path) {
+                        plan.stops[id].visits.extend(&step.visits);
+                        plan.simple = Some(Simple::Incomplete);
+                        break;
+                    }
+                }
+            }
+            for &id in owners.values() {
+                plan.stops[id].visits.sort_unstable();
+            }
         }
 
         let route = &run.facts.route;

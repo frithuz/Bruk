@@ -301,3 +301,77 @@ fn requests_stay_visible_when_parts_return_or_fold() {
     app.wait_for("text:/Build it, tests first · Needs you/")
         .unwrap();
 }
+
+#[test]
+fn before_diagrams_clocks_and_entry_ids_the_recorded_steps_still_open_everywhere() {
+    let mut run = fixture(1);
+    run.facts = Default::default();
+    let mut next = run.steps[0].clone();
+    run.steps[0].status = RunStepStatus::Failed;
+    run.steps[0].transcript = vec![tool("First check")];
+    next.number = 2;
+    next.duration = Some("3m 10s".into());
+    next.transcript = vec![tool("Another check")];
+    run.steps.push(next);
+    run.active_step_index = 1;
+    let d = setup(run);
+    let mut app = start(&d);
+    app.wait_for("id:rp-so-far >> text:/Read the issue/")
+        .unwrap();
+    show(&mut app);
+    app.wait_for(
+        "text:This run was saved without its route, so steps are shown in the order they ran.",
+    )
+    .unwrap();
+    assert_eq!(app.screen().count("id:rp-route-marker").unwrap(), 2);
+    app.wait_for("id:rp-route-stop-0 >> text:Didn’t pass")
+        .unwrap();
+    app.wait_for("id:rp-route-stop-1 >> text:Done").unwrap();
+    app.wait_for("id:rp-route-stop-1 >> text:Took 3m 10s")
+        .unwrap();
+    let l = Layout::of(app.screen());
+    let first = l.edges("id:rp-route-stop-0 >> id:rp-route-marker");
+    let second = l.edges("id:rp-route-stop-1 >> id:rp-route-marker");
+    assert_eq!(first.left, second.left);
+    assert!(second.top > first.bottom);
+    app.press("id:rp-route-stop-0").unwrap();
+    app.wait_for("id:rp-explanation >> text:/First check/")
+        .unwrap();
+    assert!(!app.screen().matches("id:rp-route-jump").unwrap());
+    app.press_key("mod+3").unwrap();
+    app.wait_for("text:Times weren’t recorded for this run")
+        .unwrap();
+    assert_eq!(app.screen().count("id:rp-untimed-try").unwrap(), 2);
+    assert!(!app.screen().matches("id:rp-time-table").unwrap());
+    app.press("id:rp-untimed-try >> nth=1").unwrap();
+    app.wait_for("id:rp-try-1").unwrap();
+    app.press("id:rp-activity").unwrap();
+    app.wait_for("id:rp-log >> text:Another check").unwrap();
+    app.press("id:rp-log-entry >> nth=0").unwrap();
+    app.wait_for("id:rp-open-entry").unwrap();
+}
+
+#[test]
+fn older_composite_owners_link_all_visits_and_unknown_paths_keep_every_recorded_stop() {
+    let mut run = fix();
+    let chart = run.chart.as_mut().unwrap();
+    chart.calls.clear();
+    chart.definitions.clear();
+    advance(&mut run, "fix/fix_loop/test/run_tests", "Run tests");
+    let d = setup(run.clone());
+    let mut app = start(&d);
+    show(&mut app);
+    app.press(&stop(&run, "fix_loop")).unwrap();
+    assert_eq!(app.screen().count("id:rp-saved-visit").unwrap(), 2);
+    app.press("id:rp-saved-visit >> nth=0").unwrap();
+    app.wait_for("id:rp-explanation >> text:Implement fix")
+        .unwrap();
+    advance(&mut run, "other/job", "Check stored data");
+    refresh(&mut app, &d, run);
+    app.wait_for("text:/The saved route is incomplete, so steps/")
+        .unwrap();
+    assert_eq!(app.screen().count("id:rp-route-marker").unwrap(), 4);
+    app.wait_for("id:rp-route-stop-3 >> text:Check stored data")
+        .unwrap();
+    assert!(app.screen().selected("id:rp-route-stop-1").unwrap());
+}

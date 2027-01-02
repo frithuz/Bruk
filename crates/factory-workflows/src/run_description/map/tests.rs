@@ -463,3 +463,42 @@ states:
 
 mod parallel;
 mod snapshots;
+
+#[test]
+fn a_saved_loop_badge_does_not_add_unrecorded_jobs_to_an_ordered_map() {
+    let first = crate::RunStepDetail {
+        title: "Check".into(),
+        status: crate::RunStepStatus::Failed,
+        node_path: "tests/check".parse().unwrap(),
+        loop_badge: Some("Attempt 9 of 10".into()),
+        ..Default::default()
+    };
+    let mut second = first.clone();
+    second.status = crate::RunStepStatus::Done;
+    let queued = crate::RunStepDetail {
+        title: "Future".into(),
+        ..Default::default()
+    };
+    let mut v = View {
+        steps: vec![first, second, queued],
+        ..Default::default()
+    };
+    for chart in [None, Some(saved("builtin/fix-issue"))] {
+        v.chart = chart;
+        let p = Plan::new(&v, &Description::from_view(&v));
+        assert_eq!(p.simple, Some(Simple::Recorded));
+        assert_eq!(p.stops.len(), 2);
+        assert_eq!(p.stops[0].visits, [0]);
+        assert_eq!(p.stops[1].visits, [1]);
+        assert!(p.loops.is_empty() && p.connections.is_empty());
+        assert_eq!(p.progress.marks[0].state, State::Failed);
+        assert_eq!(p.progress.marks[1].state, State::Done);
+        for width in [97., 180., 450., 1000.] {
+            let l = p.part(Metrics::new(width), None);
+            assert_eq!(l.stations.len(), 2);
+            assert_eq!(l.tracks.len(), 1);
+            assert_eq!(l.tracks[0].source, TrackSource::Order);
+            assert!(l.captions.is_empty());
+        }
+    }
+}

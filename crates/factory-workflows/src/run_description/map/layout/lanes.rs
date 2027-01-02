@@ -14,6 +14,7 @@ impl Plan {
             }
         };
         match source {
+            TrackSource::Order => Travel::Taken,
             TrackSource::Edge(i) => self.progress.travel[i],
             TrackSource::Lane { group, lane: i } => lane(group, i),
             TrackSource::Join(g) if self.parallel[g].joined => Travel::Taken,

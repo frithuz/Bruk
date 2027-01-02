@@ -31,8 +31,10 @@ struct Board {
 fn selected(page: Page) -> Option<usize> {
     let selection = page.selection.get()?;
     page.route.with(|p| match &selection {
-        nav::Selection::Step(key) | nav::Selection::Upcoming(key, _) => {
-            p.stops.iter().position(|s| &s.key == key)
+        nav::Selection::Step(key) | nav::Selection::Upcoming(key, _)
+            if p.stops.iter().any(|s| &s.key == key) =>
+        {
+            p.stops.iter().rposition(|s| &s.key == key)
         }
         _ => page.description.with(|d| {
             page.run.with(|r| {
@@ -49,7 +51,7 @@ fn active(page: Page) -> Option<usize> {
         page.run.with(|r| {
             page.description.with(|d| {
                 let find = |state| p.progress.marks.iter().position(|m| m.state == state);
-                let current = p.stops.iter().position(|s| {
+                let current = p.stops.iter().rposition(|s| {
                     s.visits
                         .last()
                         .is_some_and(|&i| d.visits[i].row == r.active_step_index)
@@ -158,9 +160,37 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
                 .min_w(px(0.))
                 .p(px(12.))
                 .gap(px(10.))
+                .child(source(page))
                 .child(parts::panel(board))
-                .child(ink::legend(page)),
+                .child(when(
+                    move || page.route.with(|p| p.simple != Some(map::Simple::Recorded)),
+                    move || ink::legend(page),
+                )),
         )
+}
+
+fn source(page: Page) -> impl IntoElement {
+    let message = computed(move || {
+        let kind = page.route.with(|p| p.simple);
+        let saved = page.run.with(|r| r.chart.is_some());
+        match (kind, saved) {
+            (Some(map::Simple::Recorded), false) => Some(
+                "This run was saved without its route, so steps are shown in the order they ran.",
+            ),
+            (Some(map::Simple::Recorded), true) => {
+                Some("The saved route is incomplete, so steps are shown in the order they ran.")
+            }
+            (Some(map::Simple::Incomplete), _) => {
+                Some("The saved route is incomplete. Select a stop to see its recorded visits.")
+            }
+            _ => None,
+        }
+    });
+    dynamic(move || {
+        message
+            .get()
+            .map(|s| inspector::body(s).test_id("rp-route-source"))
+    })
 }
 
 fn section(board: Board, part: Option<String>) -> impl IntoElement {

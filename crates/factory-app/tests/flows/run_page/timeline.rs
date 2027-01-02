@@ -187,3 +187,20 @@ fn a_shared_break_marks_both_ends_and_dates_when_crossing_midnight() {
         l.assert_within_sides("id:rp-time-bar >> nth=0", "id:rp-timeline-scroll");
     }
 }
+
+#[test]
+fn a_partial_upgrade_keeps_only_known_intervals_on_the_scale() {
+    let mut r = busy();
+    r.facts.tries.retain(|t| t.row != 2);
+    let d = setup(r);
+    let mut app = start(&d);
+    show(&mut app);
+    assert_eq!(app.screen().count("id:rp-untimed-try").unwrap(), 1);
+    app.wait_for("id:rp-untimed >> text:/Build/").unwrap();
+    app.press("id:rp-untimed-try").unwrap();
+    app.wait_for("id:rp-explanation >> text:Build").unwrap();
+    app.press_key("mod+2").unwrap();
+    app.wait_for("id:rp-route-stop-2 >> text:Build").unwrap();
+    assert!(app.screen().selected("id:rp-route-stop-2").unwrap());
+    assert_eq!(app.screen().count("id:rp-route-marker").unwrap(), 3);
+}

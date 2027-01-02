@@ -67,6 +67,7 @@ pub struct Track {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackSource {
+    Order,
     Edge(usize),
     Lane { group: usize, lane: usize },
     Split(usize),
@@ -328,7 +329,9 @@ impl Layout {
     fn ordered(&mut self, plan: &Plan, m: Metrics, ids: impl Iterator<Item = usize>) {
         for id in ids {
             let d = m.diameter();
-            if m.width - d - 40. < m.em * 6. {
+            if m.width - d - 40. < m.em * 6.
+                && (plan.simple != Some(Simple::Recorded) || m.width < d + 50.)
+            {
                 self.stop(id, m, m.width * 0.5, self.height, m.width - 16.);
                 self.height += m.pitch();
             } else {
@@ -347,6 +350,23 @@ impl Layout {
                 };
                 self.stations.push(Station { id, circle, text });
                 self.height += h + 12.;
+            }
+            if plan.simple == Some(Simple::Recorded) {
+                if let [.., prior, current] = self.stations.as_slice() {
+                    let a = prior.circle.center();
+                    let b = current.circle.center();
+                    let points = if current.text.x > b.x {
+                        vec![a, b]
+                    } else {
+                        vec![a, Point { x: 3., y: a.y }, Point { x: 3., y: b.y }, b]
+                    };
+                    self.tracks.push(Track {
+                        source: TrackSource::Order,
+                        arrow: false,
+                        points,
+                    });
+                }
+                continue;
             }
             let exits = plan.outgoing(id).collect::<Vec<_>>();
             if exits.len() > 8 {

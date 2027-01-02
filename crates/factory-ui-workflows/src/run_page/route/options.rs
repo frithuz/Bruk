@@ -54,19 +54,49 @@ pub(in crate::run_page) fn details(page: Page) -> impl IntoElement {
                     if mark.visits == 1 { "visit" } else { "visits" }
                 )
             });
-            Some((prior, rows))
+            let stop = &p.stops[id];
+            let visits = page.description.with(|d| {
+                if stop
+                    .visits
+                    .iter()
+                    .all(|&i| d.steps[d.visits[i].step].key == stop.key)
+                {
+                    return Vec::new();
+                }
+                stop.visits
+                    .iter()
+                    .map(|&i| {
+                        let v = &d.visits[i];
+                        (
+                            v.id.clone(),
+                            format!("{} · Try {} · {}", v.title, v.ordinal, v.label()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            Some((prior, rows, visits))
         })
     });
     dynamic(move || {
-        let (prior, rows) = choices.get()?;
-        if prior.is_none() && rows.is_empty() {
+        let (prior, rows, visits) = choices.get()?;
+        if prior.is_none() && rows.is_empty() && visits.is_empty() {
             return None;
         }
-        let mut body = view()
-            .test_id("rp-connections")
-            .min_w(px(0.))
-            .gap(px(6.))
-            .child(inspector::label("Routes from here"));
+        let mut body = view().test_id("rp-connections").min_w(px(0.)).gap(px(6.));
+        if !visits.is_empty() {
+            body = body.child(inspector::label("Recorded visits"));
+            for (id, title) in visits {
+                body = body.child(
+                    inspector::link(title, move || {
+                        nav::inspect(nav::Selection::Visit(id.clone()))
+                    })
+                    .test_id("rp-saved-visit"),
+                );
+            }
+        }
+        if !rows.is_empty() {
+            body = body.child(inspector::label("Routes from here"));
+        }
         if let Some(previous) = prior {
             body = body.child(inspector::body(previous))
         }

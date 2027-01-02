@@ -80,6 +80,8 @@ pub enum Simple {
     Narrow,
     NoFinish,
     Incomplete,
+    /// Only the sequence of saved occurrences is safe to show.
+    Recorded,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -96,13 +98,55 @@ pub struct Plan {
 
 impl Plan {
     pub fn new(run: &View, description: &Description) -> Self {
-        match run.chart.as_ref() {
-            Some(diagram) => Self::read(diagram, run, description),
-            None => Self {
-                simple: Some(Simple::Incomplete),
-                ..Self::default()
-            },
+        if let Some(diagram) = run.chart.as_ref() {
+            let p = Self::read(diagram, run, description);
+            let mut seen = vec![false; description.visits.len()];
+            for stop in &p.stops {
+                for &id in &stop.visits {
+                    seen[id] = true;
+                }
+            }
+            if seen.iter().all(|ok| *ok) {
+                return p;
+            }
         }
+        // An occurrence gets its own place on the line. Never expand a
+        // saved attempt counter into imaginary visits, or consult a
+        // current workflow to fill gaps in a frozen one.
+        let stops = description
+            .visits
+            .iter()
+            .enumerate()
+            .map(|(index, v)| {
+                let step = &description.steps[v.step];
+                let title = if v.title.is_empty() {
+                    format!("Step {}", v.row + 1)
+                } else {
+                    v.title.clone()
+                };
+                let title = if step.visits.len() > 1 {
+                    format!("{title} · Try {}", v.ordinal)
+                } else {
+                    title
+                };
+                Stop {
+                    title,
+                    key: step.key.clone(),
+                    part: None,
+                    required: false,
+                    lanes: vec![],
+                    visits: vec![index],
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut plan = Self {
+            main: (0..stops.len()).collect(),
+            stops,
+            simple: Some(Simple::Recorded),
+            ..Self::default()
+        };
+        plan.progress = plan.progress(run, description);
+        plan
     }
     pub fn layout(&self, metrics: Metrics, folded: &BTreeSet<String>) -> Layout {
         Layout::place(self, metrics, folded)

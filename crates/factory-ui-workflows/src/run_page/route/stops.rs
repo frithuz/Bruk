@@ -278,6 +278,12 @@ impl Words {
                         )
                     } else if let Some(t) = duration.filter(|_| mark.visits == 1) {
                         format!("Took {}", inspector::duration(t))
+                    } else if let Some(time) = v
+                        .filter(|v| v.record(r).is_none())
+                        .and_then(|v| r.steps.get(v.row)?.duration.as_deref())
+                        .filter(|text| !text.trim().is_empty())
+                    {
+                        format!("Took {time}")
                     } else if let Some(actor) = actor {
                         actor.to_string()
                     } else if mark.visits == 0 {
