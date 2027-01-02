@@ -201,7 +201,7 @@ pub(super) fn paragraph(
                 let target = link.target;
                 let to = target.clone();
                 let selected = computed(move || matches(page, &to));
-                let anchor = element_ref();
+                let anchor = focus(format!("{}-{target:?}", band.id()).as_str());
                 reading.0.borrow_mut().links.insert(target.clone(), anchor);
                 let state = reading.clone();
                 let key = target.clone();

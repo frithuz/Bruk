@@ -41,6 +41,30 @@ impl Page {
     }
 }
 
+fn focus(key: impl Into<nav::Focus>) -> ElementRef {
+    let key = key.into();
+    let anchor = element_ref();
+    let at = key.clone();
+    anchor.on_focus_in(move || {
+        if let Some(run) = store::audit::active_run_id() {
+            nav::remember(&run, |m| m.reading.focus = Some(at.clone()));
+        }
+    });
+    effect(move || {
+        if nav::restore().as_ref() == Some(&key) {
+            let to = key.clone();
+            after_answer(move || {
+                if anchor.node().is_some() && nav::arrival().2.as_ref() == Some(&to) {
+                    anchor.focus();
+                    anchor.set_accessibility_focus();
+                    nav::arrived(&to);
+                }
+            });
+        }
+    });
+    anchor
+}
+
 pub fn run_page_view() -> impl IntoElement {
     let page = Page::new();
     let empty = computed(move || page.run.with(WorkflowRunViewData::is_empty));
@@ -134,14 +158,17 @@ fn content(page: Page) -> impl IntoElement {
     // Module renders update the slot store. Only changes to the name
     // can affect this label, and none should remount the module.
     let title = computed(move || page.screen.with(Screen::display));
+    // Two visits to the same destination can carry different history.
+    let visit = computed(move || (page.screen.get(), nav::revision()));
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
         .child(work::heading(page))
         .child(dynamic(move || {
-            let screen = page.screen.get();
+            let (screen, revision) = visit.get();
             let mut area = view()
+                .key(revision.to_string())
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))

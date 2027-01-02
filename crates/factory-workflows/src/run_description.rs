@@ -148,7 +148,56 @@ pub struct Description {
     pub calls: usize,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FailureEvidence {
+    pub call: Option<EntryKey>,
+    pub diagnostic: Option<EntryKey>,
+}
 impl Description {
+    /// A failed tool in the transcript can be incidental. Only link
+    /// a recorded operation error or the result of the step itself
+    /// when it took an adverse exit-code route.
+    pub fn failure_evidence(&self, view: &View) -> FailureEvidence {
+        let mut evidence = FailureEvidence::default();
+        if view.execution_state != crate::RunExecutionState::Failed {
+            return evidence;
+        }
+        let Some(index) = self
+            .visits
+            .iter()
+            .rposition(|v| v.row == view.active_step_index)
+        else {
+            return evidence;
+        };
+        let v = &self.visits[index];
+        let mut calls = 0;
+        for loc in self
+            .entries
+            .iter()
+            .filter(|loc| loc.visit == Some(index) && loc.path.len() == 1)
+        {
+            match loc.get(view) {
+                Some(Entry::Failure { .. }) => evidence.diagnostic = Some(loc.key.clone()),
+                Some(Entry::ToolCall {
+                    record: Some(m), ..
+                }) if (m.step_error && matches!(v.status, Status::Failed | Status::TimedOut))
+                    || (v.kind == "shell_command"
+                        && v.consequence.adverse
+                        && m.exit_code.is_some_and(|code| {
+                            code != 0 && Some(i64::from(code)) == v.consequence.exit_code
+                        })) =>
+                {
+                    calls += 1;
+                    evidence.call = Some(loc.key.clone());
+                }
+                _ => {}
+            }
+        }
+        if calls > 1 {
+            evidence.call = None;
+        }
+        evidence
+    }
     pub fn step(&self, key: &StepKey) -> Option<&Step> {
         self.steps.iter().find(|step| &step.key == key)
     }

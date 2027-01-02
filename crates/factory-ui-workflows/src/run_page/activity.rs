@@ -61,15 +61,22 @@ impl Log {
             }
         });
         let id = page.id.get_untracked();
+        let (revision, returning, _) = nav::arrival();
+        let mut reading = nav::recall(&id, |m| m.reading.clone());
+        let fresh = !returning && reading.revision != revision;
         let pending = match page.screen.get_untracked() {
-            Screen::Activity(Activity::Entry(key)) => Some(key),
+            Screen::Activity(Activity::Entry(key)) if fresh => Some(key),
             _ => None,
         };
-        let mut expanded = nav::recall(&id, |m| m.expanded.clone());
-        if let Some(key) = &pending {
-            expanded.insert(key.clone());
-            nav::remember(&id, |m| m.expanded.clone_from(&expanded));
+        if fresh {
+            reading.top = None;
         }
+        reading.revision = revision;
+        if let Some(key) = &pending {
+            reading.expanded.insert(key.clone());
+        }
+        let expanded = reading.expanded.clone();
+        nav::remember(&id, |m| m.reading = reading);
         Self {
             pending: signal(pending),
             page,
@@ -82,14 +89,33 @@ impl Log {
             expanded: signal(expanded),
         }
     }
-    fn target(self, key: &EntryKey) -> Option<usize> {
+    fn position(self, key: &nav::ActivityRow) -> Option<usize> {
         self.page.description.with_untracked(|d| {
-            self.rows.with_untracked(|rows| {
-                rows.iter().position(
-            |row|matches!(row, Row::Entry(i) if d.entries.get(*i).is_some_and(|e| &e.key==key))
-        )
-            })
+            self.rows
+                .with_untracked(|rows| rows.iter().position(|row| row.key(d).as_ref() == Some(key)))
         })
+    }
+    fn save_scroll(self) {
+        let anchor = self.list;
+        let id = self.page.id.get_untracked();
+        let revision = nav::arrival().0;
+        nsh_core::element::watch_scroll(
+            move || anchor.node(),
+            move |_| {
+                let id = id.clone();
+                spawn(async move {
+                    if let Some(at) = anchor.measure_scroll_position().await
+                        && nav::arrival().0 == revision
+                        && let Some(key) = self.page.description.with_untracked(|d| {
+                            self.rows
+                                .with_untracked(|rows| rows.get(at.index as usize)?.key(d))
+                        })
+                    {
+                        nav::remember(&id, |m| m.reading.top = Some((key, at.offset)));
+                    }
+                });
+            },
+        );
     }
     fn row(self, position: usize) -> Option<Row> {
         self.rows.with(|rows| rows.get(position).cloned())
@@ -287,7 +313,9 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
             })
         })
     });
-    let anchor = element_ref();
+    let anchor = key
+        .get_untracked()
+        .map_or_else(element_ref, |key| focus(nav::Focus::Entry(key)));
     anchor.on_focus_in(move || {
         anchor.reveal(
             RevealOptions::default()
@@ -301,6 +329,7 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
         after_answer(move || {
             if log.pending.get_untracked() == Some(to.clone()) && key.get_untracked() == Some(to) {
                 anchor.focus();
+                anchor.set_accessibility_focus();
                 log.pending.set(None);
             }
         });
@@ -326,7 +355,7 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
                         expanded.insert(key);
                     }
                     nav::remember(&page.id.get_untracked(), |m| {
-                        m.expanded.clone_from(expanded)
+                        m.reading.expanded.clone_from(expanded)
                     });
                 });
             }
@@ -429,7 +458,28 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
 
 pub(super) fn panel(page: Page) -> impl IntoElement {
     let log = Log::new(page);
+    nsh_core::element::on_key("escape", |_| nav::back());
     let list_ref = log.list;
+    let (_, returning, restore) = nav::arrival();
+    let heading = focus("log-heading");
+    let previous_position = nav::recall(&page.id.get_untracked(), |m| m.reading.top.clone())
+        .and_then(|(key, offset)| log.position(&key).map(|i| (i, offset)));
+    let visit = match page.screen.get_untracked() {
+        Screen::Activity(Activity::Visit(id)) if !returning => {
+            log.position(&nav::ActivityRow::Visit(id))
+        }
+        _ => None,
+    };
+    let target = log.pending.get_untracked().map(nav::ActivityRow::Entry);
+    let index = target.as_ref().and_then(|key| log.position(key));
+    let missing = target.is_some() && index.is_none();
+    if index.is_none() && restore.is_none() {
+        after_answer(move || {
+            heading.focus();
+            heading.set_accessibility_focus();
+        });
+    }
+    log.save_scroll();
     let following = signal(true);
     let more = signal(false);
     let newest = computed(move || log.newest());
@@ -486,11 +536,15 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
             more.set(false)
         }
     });
-    let rows = if let Some(i) = log
-        .pending
-        .with_untracked(|key| key.as_ref().and_then(|k| log.target(k)))
-    {
-        rows.initial_scroll_index(i.saturating_sub(1))
+    let rows = if let Some((i, offset)) = previous_position {
+        after_answer(move || {
+            list_ref.scroll_to_index(i as u32, Percentage(0.), px(-offset.0), false)
+        });
+        rows.initial_scroll_index(i)
+    } else if let Some(i) = index.or(visit) {
+        rows.initial_scroll_index(i)
+    } else if missing {
+        rows
     } else {
         match newest.get_untracked() {
             Some(i) if i + 2 < log.rows.with_untracked(|v| v.len()) => {
@@ -504,6 +558,28 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
+        .child(
+            view()
+                .mx(px(14.))
+                .min_w(px(0.))
+                .gap(px(5.))
+                .flex_row()
+                .flex_wrap()
+                .child(
+                    view()
+                        .role(AccessibilityRole::Header)
+                        .focusable(true)
+                        .element_ref(&heading)
+                        .focus(factory_ui_common::controls::focus_ring)
+                        .test_id("rp-activity-heading")
+                        .label("Activity")
+                        .child(inspector::label("Activity")),
+                )
+                .child(when(
+                    move || missing,
+                    || inspector::body("This entry is no longer available."),
+                )),
+        )
         .child(filters::bar(log))
         .child(rows)
         .child(when(

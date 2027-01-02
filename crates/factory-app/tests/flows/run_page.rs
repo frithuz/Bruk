@@ -40,6 +40,17 @@ fn RunWindow() -> impl IntoElement {
                 .shortcut("alt+mod+r")
                 .on_select(store::tool_output::refresh),
         );
+        commands.push(
+            MenuItem::new("Missing entry")
+                .shortcut("alt+mod+m")
+                .on_select(|| {
+                    nav::open(Screen::Activity(nav::Activity::Entry(
+                        factory_workflows::run_description::EntryKey::Recorded(
+                            factory_workflows::transcript::EntryId::new_v4(),
+                        ),
+                    )))
+                }),
+        );
         commands.push(find_menu_item(matches!(nav::screen(), Screen::Activity(_))));
         set_application_menu(vec![MenuItem::submenu("View", commands)]);
     });

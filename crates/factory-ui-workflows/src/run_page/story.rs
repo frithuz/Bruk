@@ -99,6 +99,7 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
                         };
                         button()
                             .test_id("rp-whole-story")
+                            .element_ref(&focus("whole-story"))
                             .self_start()
                             .ml(px(12.))
                             .p(px(4.))
@@ -126,8 +127,42 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
                 ))
                 .child(section(page, story, Band::Past, reading.clone()))
                 .child(section(page, story, Band::Current, reading.clone()))
+                .child(failures(page))
                 .child(section(page, story, Band::Next, reading.clone())),
         )
+}
+
+fn failures(page: Page) -> impl IntoElement {
+    let evidence = computed(move || {
+        page.description
+            .with(|d| page.run.with(|r| d.failure_evidence(r)))
+    });
+    dynamic(move || {
+        let source = evidence.get();
+        let mut row = view()
+            .ml(px(12.))
+            .gap(px(6.))
+            .min_w(px(0.))
+            .flex_row()
+            .flex_wrap();
+        let mut links = false;
+        for (target, title, id) in [
+            (source.call, "Open failed call", "rp-failed-call"),
+            (source.diagnostic, "Read full diagnostic", "rp-diagnostic"),
+        ] {
+            if let Some(key) = target {
+                links = true;
+                row = row.child(
+                    inspector::link(title, move || {
+                        nav::open(Screen::Activity(Activity::Entry(key.clone())))
+                    })
+                    .test_id(id)
+                    .element_ref(&focus(id)),
+                );
+            }
+        }
+        links.then_some(row)
+    })
 }
 
 fn section(

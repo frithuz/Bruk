@@ -49,6 +49,7 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
         .child(
             control()
                 .test_id("rp-activity")
+                .element_ref(&focus("activity"))
                 .accessibility_label(move || {
                     Some(SharedString::from(format!(
                         "Activity, {}",
@@ -148,6 +149,7 @@ fn switcher(page: Page) -> impl IntoElement {
         tabs = tabs.child(
             detail_tab(main.label())
                 .test_id(&format!("rp-{}", main.id()))
+                .element_ref(&focus(main.id()))
                 .selected(chosen)
                 .on_press(move || nav::switch(main))
                 .px(px(13.))

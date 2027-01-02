@@ -124,9 +124,39 @@ pub struct Destination {
     pub run: String,
     pub screen: Screen,
 }
+/// Semantic destinations survive a view being unmounted. Keep raw
+/// element references out of the store, including for recycled rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Origin {
-    Run(Destination, Option<Selection>, Box<Filters>),
+pub enum Focus {
+    Named(String),
+    Entry(EntryKey),
+}
+impl From<&str> for Focus {
+    fn from(s: &str) -> Self {
+        Self::Named(s.to_owned())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum ActivityRow {
+    Visit(VisitId),
+    Unknown(usize),
+    Entry(EntryKey),
+    Files(String),
+    Future,
+    Next(factory_workflows::NodePath),
+}
+#[derive(Clone, Default)]
+pub struct Reading {
+    pub expanded: BTreeSet<EntryKey>,
+    pub top: Option<(ActivityRow, Points)>,
+    pub focus: Option<Focus>,
+    pub revision: u64,
+}
+
+#[derive(Clone)]
+enum Origin {
+    Run(Destination, Option<Selection>, Box<(Filters, Reading)>),
     Inbox(String),
 }
 #[derive(Clone, Default)]
@@ -137,6 +167,9 @@ struct Navigation {
     selected: BTreeMap<String, Selection>,
     find: u64,
     filters: Filters,
+    revision: u64,
+    returning: bool,
+    restore: Option<Focus>,
 }
 impl Navigation {
     fn at(&self, id: &str) -> Destination {
@@ -149,7 +182,13 @@ impl Navigation {
                 screen: Screen::Main(self.main),
             })
     }
+    fn depart(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.returning = false;
+        self.restore = None;
+    }
     fn show(&mut self, from: Origin, to: Destination) {
+        self.depart();
         if let Origin::Run(d, ..) = &from {
             if d == &to && self.filters == Filters::at(&to.screen) {
                 return;
@@ -168,7 +207,7 @@ impl Navigation {
         Origin::Run(
             self.at(id),
             self.selected.get(id).cloned(),
-            Box::new(self.filters.clone()),
+            Box::new((self.filters.clone(), recall(id, |m| m.reading.clone()))),
         )
     }
     fn select(&mut self, id: String, what: Option<Selection>) {
@@ -208,8 +247,24 @@ pub fn inspect(what: Selection) {
     });
 }
 
+pub fn revision() -> u64 {
+    nav().with(|n| n.revision)
+}
+pub fn arrival() -> (u64, bool, Option<Focus>) {
+    nav().with_untracked(|n| (n.revision, n.returning, n.restore.clone()))
+}
+pub fn restore() -> Option<Focus> {
+    nav().with(|n| n.restore.clone())
+}
+pub fn arrived(focus: &Focus) {
+    if nav().with_untracked(|n| n.restore.as_ref() == Some(focus)) {
+        nav().update(|n| n.restore = None);
+    }
+}
+
 pub fn switch(main: Main) {
     nav().update(|n| {
+        n.depart();
         n.filters = Filters::default();
         n.main = main;
         n.current = None;
@@ -247,6 +302,7 @@ pub fn follow(to: Destination, selection: Option<Selection>, inbox: Option<Strin
             if let Some(origin) = from {
                 n.show(origin, to.clone());
             } else {
+                n.depart();
                 n.history.clear();
                 n.filters = Filters::at(&to.screen);
                 n.current = Some(to.clone());
@@ -276,22 +332,29 @@ pub fn back() {
         match origin {
             Some(Origin::Inbox(id)) => {
                 nav().update(|n| {
+                    n.depart();
                     n.history.clear();
                     n.current = None;
                     n.filters = Filters::default();
                 });
                 crate::open_inbox_for_request(&id);
             }
-            Some(Origin::Run(dest, selected, filters)) => {
+            Some(Origin::Run(dest, selected, previous)) => {
                 if reveal(&dest.run) {
                     if let Screen::Module(name) = &dest.screen {
                         crate::set_workflow_run_tab(factory_workflows::RunDetailTab::Module(
                             name.clone(),
                         ));
                     }
+                    let (filters, reading) = *previous;
+                    let restore = reading.focus.clone();
+                    remember(&dest.run, |m| m.reading = reading);
                     nav().update(|n| {
+                        n.depart();
+                        n.returning = true;
+                        n.restore = restore;
                         n.history.pop();
-                        n.filters = *filters;
+                        n.filters = filters;
                         n.select(dest.run.clone(), selected);
                         n.current = Some(dest);
                     });
@@ -316,9 +379,8 @@ pub struct Memory {
     pub steering: Option<VisitId>,
     pub scroll: BTreeMap<String, Point<Points>>,
     pub folds: BTreeSet<String>,
-    pub expanded: BTreeSet<EntryKey>,
+    pub reading: Reading,
     pub drafts: BTreeMap<String, String>,
-    pub focus: BTreeMap<String, String>,
 }
 #[derive(Clone, Default)]
 struct Memories(BTreeMap<String, Memory>);

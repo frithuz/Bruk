@@ -14,15 +14,7 @@ pub(super) enum Row {
     Next(usize),
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) enum Identity {
-    Visit(VisitId),
-    Unknown(usize),
-    Entry(EntryKey),
-    Files(String),
-    Future,
-    Next(factory_workflows::NodePath),
-}
+use nav::ActivityRow as Identity;
 impl Row {
     pub(super) fn key(&self, d: &Description) -> Option<Identity> {
         Some(match self {

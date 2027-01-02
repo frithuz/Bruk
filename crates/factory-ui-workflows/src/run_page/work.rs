@@ -300,6 +300,7 @@ pub(super) fn tabs(page: Page, width: Signal<f32>) -> impl IntoElement {
             row = row.child(
                 detail_tab(format!("{} · {}", tab.title, tab.module_name))
                     .test_id(&id)
+                    .element_ref(&focus(id.as_str()))
                     .selected(chosen)
                     .on_press(move || nav::open(Screen::Module(name.clone())))
                     .px(px(8.))

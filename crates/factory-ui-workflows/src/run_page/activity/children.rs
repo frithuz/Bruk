@@ -73,6 +73,7 @@ pub(in crate::run_page) fn links(
         };
         count += 1;
         let key = loc.key.clone();
+        let anchor = focus(format!("child-{key:?}").as_str());
         let parent = owner(r, loc);
         let title = format!("{} {} · {}", parent, run.label(), run.status_line())
             .trim()
@@ -81,6 +82,7 @@ pub(in crate::run_page) fn links(
             inspector::link(title, move || {
                 nav::open(Screen::Activity(Activity::Entry(key.clone())))
             })
+            .element_ref(&anchor)
             .test_id(&format!("wf-inspector-subagent-{}", run.child_id)),
         );
     }

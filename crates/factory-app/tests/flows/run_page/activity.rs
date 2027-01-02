@@ -637,3 +637,156 @@ fn child_status_names_keep_queue_time_separate_from_running_time() {
         );
     }
 }
+
+#[test]
+fn missing_destination_never_opens_a_nearby_call_and_escape_restores_the_launch_control() {
+    let dir = setup(filters_fixture());
+    let mut app = start(&dir);
+    app.tab_to("id:rp-activity");
+    app.press_key("alt+mod+m").unwrap();
+    app.wait_for("This entry is no longer available.").unwrap();
+    assert!(app.has_focus_ring("id:rp-activity-heading"));
+    assert!(!app.screen().matches("id:rp-open-entry").unwrap());
+    app.press_key("escape").unwrap();
+    app.wait_for("id:rp-story-scroll").unwrap();
+    assert!(app.has_focus_ring("id:rp-activity"));
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-log").unwrap();
+    assert!(app.has_focus_ring("id:rp-activity-heading"));
+    app.press("id:rp-kind-filter").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("id:rp-log").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("id:rp-story-scroll").unwrap();
+}
+
+#[test]
+fn an_activity_origin_restores_its_filter_scroll_and_only_the_rows_opened_there() {
+    let mut run = in_progress();
+    log(&mut run, 150);
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.press_key("mod+4").unwrap();
+    choose(&mut app, "id:rp-kind-filter", "Commands");
+    let list = "id:rp-activity-list";
+    app.scroll(list, px(1400.)).unwrap();
+    app.settle();
+    let row = "id:rp-log-entry >> nth=6";
+    let before = name(&app, row);
+    app.press(row).unwrap();
+    app.wait_for("id:rp-open-entry").unwrap();
+    let top = Layout::of(app.screen()).edges("id:rp-open-entry").top;
+    app.press_key("mod+4").unwrap();
+    app.wait_for("id:rp-log >> text:Check 149").unwrap();
+    app.press("id:rp-latest >> role:button[Ran Check 149  Running]")
+        .unwrap();
+    app.wait_for("id:rp-open-entry >> text:Check 149").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("id:rp-log >> text:Check 149").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:rp-open-entry >> text:Check 149")
+            .unwrap()
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for("id:rp-clear-filters").unwrap();
+    app.wait_for("id:rp-open-entry").unwrap();
+    let target = before.split(", ").nth(2).unwrap();
+    app.wait_for(&format!("id:rp-open-entry >> text:{target}"))
+        .unwrap();
+    let now = Layout::of(app.screen()).edges("id:rp-open-entry").top;
+    assert!((now - top).abs() <= 1., "{target} at {now} was at {top}");
+}
+
+#[test]
+fn back_after_a_latest_call_link_restores_the_keyboard_origin_and_selection() {
+    let mut run = in_progress();
+    run.steps[0].transcript = vec![call("Keep this", 5)];
+    let dir = setup(run);
+    let mut app = start(&dir);
+    let origin = "id:rp-current-call";
+    app.tab_to(origin);
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-open-entry >> text:Keep this").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for(origin).unwrap();
+    assert!(app.has_focus_ring(origin));
+}
+
+#[test]
+fn failure_link_requires_explicit_evidence_and_the_diagnostic_remains_available() {
+    for operation in [true, false] {
+        let mut run = in_progress();
+        run.execution_state = RunExecutionState::Failed;
+        run.steps[0].status = RunStepStatus::Failed;
+        if operation {
+            run.steps[0].step_kind = "shell_command".into();
+        }
+        let mut failed = recorded_tool("Failed command", false);
+        failed.metadata().as_mut().unwrap().step_error = operation;
+        let diagnostic = Entry::Failure {
+            record: call("diagnostic", 2).metadata().take(),
+            message: "Missing permission to open this file".into(),
+        };
+        run.steps[0].transcript = vec![failed, diagnostic];
+        let dir = setup(run);
+        let mut app = start(&dir);
+        let action = "id:rp-failed-call";
+        assert_eq!(app.screen().matches(action).unwrap(), operation);
+        if operation {
+            app.press(action).unwrap();
+            app.wait_for("id:rp-open-entry >> text:Failed command")
+                .unwrap();
+            app.press_key("escape").unwrap();
+        }
+        app.tab_to("id:rp-diagnostic");
+        app.press_key("space").unwrap();
+        app.wait_for("id:rp-open-entry >> text:Missing permission to open this file")
+            .unwrap();
+        assert!(app.has_focus_ring("id:rp-log-entry >> nth=1"));
+    }
+}
+
+#[test]
+fn failure_link_opens_the_command_that_took_the_failure_exit() {
+    let dir = TempDir::new().unwrap();
+    let mut app = launch(
+        &dir,
+        r#"id: release
+meta: {bruk: {name: Release}}
+initial: Work
+states:
+  Work:
+    invoke:
+      id: work
+      src: bruk.shell
+      input:
+        command: 'printf missing-dependency; exit 9'
+      onDone:
+        - guard: {type: bruk.when, params: {expr: event.output.exit_code == 0}}
+          target: done
+        - target: failed
+  failed:
+    invoke: {id: fail_result, src: bruk.fail, input: {message: Check failed}}
+  done: {type: final}
+"#,
+    );
+    let run = crate::common::wait_for_run_saved(&mut app, 1, RunExecutionState::Failed);
+    let run = ProjectDatabase::open(dir.path().join("factory.db"))
+        .unwrap()
+        .get_workflow_run_by_id(&run)
+        .unwrap()
+        .unwrap();
+    let d = factory_workflows::run_description::Description::from_view(&run.view);
+    assert!(
+        d.failure_evidence(&run.view).call.is_some(),
+        "{:?} {:?} {:?} {:?}",
+        d.visits,
+        run.view.active_step_index,
+        run.view.facts.route.taken,
+        d.entries
+    );
+    app.press("id:rp-failed-call").unwrap();
+    app.wait_for("id:rp-output >> text:missing-dependency")
+        .unwrap();
+}

@@ -23,6 +23,10 @@ pub struct EntryRecord {
     pub ended_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The step itself returned this operation's error. A tool
+    /// failing inside an agent does not establish this relationship.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub step_error: bool,
 }
 
 impl EntryRecord {
@@ -38,6 +42,7 @@ impl EntryRecord {
             started_ms: None,
             ended_ms: None,
             exit_code: None,
+            step_error: false,
         }
     }
 }

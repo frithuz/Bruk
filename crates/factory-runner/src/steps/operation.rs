@@ -170,6 +170,10 @@ impl Operation {
         let mut record = self.record.clone();
         record.ended_ms = Some(env.tx.now().unix_ms);
         record.exit_code = exit_code;
+        record.step_error = matches!(
+            &entry,
+            StepTranscriptEntry::ToolCall { status_text, .. } if status_text == "error"
+        );
         *entry.metadata() = Some(Box::new(record));
         let _ = env.tx.send(RunnerEvent::TranscriptReplaced {
             step_index: self.step_index,

@@ -427,6 +427,7 @@ fn summary(f: &Facts) -> AnyElement {
             calls = calls.child(
                 button()
                     .accessibility_label(title.clone())
+                    .element_ref(&focus(format!("latest-{key:?}").as_str()))
                     .py(px(3.))
                     .on_press(move || nav::open(Screen::Activity(Activity::Entry(key.clone()))))
                     .child(
@@ -447,7 +448,8 @@ fn summary(f: &Facts) -> AnyElement {
         col = col.child(
             calls.child(
                 link(title, move || nav::open(Screen::Activity(target.clone())))
-                    .test_id("rp-all-calls"),
+                    .test_id("rp-all-calls")
+                    .element_ref(&focus("all-calls")),
             ),
         );
     }

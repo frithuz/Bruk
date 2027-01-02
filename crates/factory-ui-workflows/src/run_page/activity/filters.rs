@@ -87,7 +87,7 @@ fn kinds(log: Log) -> impl IntoElement {
 }
 
 pub(super) fn bar(log: Log) -> impl IntoElement {
-    let find = element_ref();
+    let find = focus("find");
     let revision = computed(nav::find_revision);
     let initial = revision.get_untracked();
     effect(move || {

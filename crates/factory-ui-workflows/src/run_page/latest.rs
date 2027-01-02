@@ -197,6 +197,7 @@ pub(super) fn line(page: Page) -> impl IntoElement {
         move || {
             button()
                 .test_id("rp-current-call")
+                .element_ref(&focus("current-call"))
                 .min_w(px(0.))
                 .max_w(relative(1.))
                 .self_start()
