@@ -177,6 +177,19 @@ fn an_overnight_hold_compresses_only_where_all_workers_are_idle() {
         18.
     );
     assert!(a.position(7_200_000, 600.) > 570.);
+    let mut shared = a.clone();
+    shared.compare_since(15_000_000);
+    assert_eq!(
+        shared.gaps,
+        [Gap {
+            from: 7_200_000,
+            to: 15_000_000
+        }]
+    );
+    assert_eq!(shared.position(shared.last, 600.), 600.);
+    shared.compare_since(-5_000);
+    assert!(shared.gaps.is_empty());
+    assert_eq!(shared.position(shared.last / 2, 600.), 300.);
     assert_eq!(t.rows[0].bars.len(), 2);
     assert_eq!(t.rows[0].bars[1].duration, 10_000);
     r.facts.tries[1].intervals[0].end = None;

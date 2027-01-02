@@ -1,6 +1,7 @@
 //! Session-only navigation. The displayed run, a historical selection
 //! and the runner's live steering target have independent identities.
 pub use crate::runs::project_runs::ago;
+pub mod others;
 
 /// Borrow the selected run for the duration of a single reactive
 /// read. Only the exceptional credential-dependent hold can require
@@ -170,6 +171,7 @@ pub struct Destination {
 pub enum Focus {
     Named(String),
     Entry(EntryKey),
+    OtherRun(String),
 }
 impl From<&str> for Focus {
     fn from(s: &str) -> Self {
@@ -367,6 +369,15 @@ pub fn follow(to: Destination, selection: Option<Selection>, inbox: Option<Strin
         true
     })
 }
+pub fn linked() -> bool {
+    let run = active_run_id();
+    nav().with(|n| {
+        !n.history.is_empty()
+            && n.current
+                .as_ref()
+                .is_some_and(|d| Some(&d.run) == run.as_ref())
+    })
+}
 pub fn return_label() -> String {
     let run = active_run_id();
     nav().with(|n| {
@@ -402,7 +413,20 @@ pub fn back() {
                         ));
                     }
                     let (filters, reading) = *previous;
-                    let restore = reading.focus.clone();
+                    let restore = match &reading.focus {
+                        Some(Focus::OtherRun(id))
+                            if dest.screen == Screen::Main(Main::Timeline)
+                                && (Active.with_untracked(|r| r.execution_state.is_terminal())
+                                    || !others::compare(&dest.run)
+                                        .rows
+                                        .iter()
+                                        .any(|r| r.id == *id)) =>
+                        {
+                            // It ended or left the visible five while we were away.
+                            Some(Focus::from(Main::Timeline.id()))
+                        }
+                        original => original.clone(),
+                    };
                     remember(&dest.run, |m| m.reading = reading);
                     nav().update(|n| {
                         n.depart();

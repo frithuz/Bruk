@@ -185,14 +185,14 @@ fn content(page: Page) -> impl IntoElement {
     // can affect this label, and none should remount the module.
     let title = computed(move || page.screen.with(Screen::display));
     // Two visits to the same destination can carry different history.
-    let visit = computed(move || (page.screen.get(), nav::revision()));
+    let visit = computed(move || (page.screen.get(), nav::revision(), nav::linked()));
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
         .child(work::heading(page))
         .child(dynamic(move || {
-            let (screen, revision) = visit.get();
+            let (screen, revision, linked) = visit.get();
             let mut area = view()
                 .key(revision.to_string())
                 .flex_1()
@@ -200,7 +200,7 @@ fn content(page: Page) -> impl IntoElement {
                 .min_w(px(0.))
                 .role(AccessibilityRole::TabPanel)
                 .label(move || title.get());
-            if !matches!(screen, Screen::Main(_)) {
+            if linked || !matches!(screen, Screen::Main(_)) {
                 area = area.child(back_button());
             }
             if screen == Screen::Main(Main::Story) {

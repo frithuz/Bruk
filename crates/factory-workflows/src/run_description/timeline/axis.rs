@@ -56,6 +56,17 @@ impl Axis {
             measured: cursor.abs_diff(first) - skipped,
         })
     }
+    /// The comparison rows cover elapsed time, including holds.
+    /// A common break must be idle on those rows as well.
+    pub fn compare_since(&mut self, from: i64) {
+        self.gaps.retain_mut(|gap| {
+            gap.to = gap.to.min(from);
+            gap.to > gap.from && gap.to.abs_diff(gap.from) > LONG_GAP_MS
+        });
+        self.measured = self.last.abs_diff(self.first)
+            - self.gaps.iter().map(|g| g.to.abs_diff(g.from)).sum::<u64>();
+    }
+
     pub fn position(&self, time: i64, width: f32) -> f32 {
         let time = time.clamp(self.first, self.last);
         let count = self.gaps.len() as f64;

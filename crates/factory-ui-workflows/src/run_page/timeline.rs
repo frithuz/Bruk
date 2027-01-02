@@ -14,6 +14,7 @@ mod ahead;
 mod attention;
 mod bars;
 mod clock;
+mod others;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Columns {
@@ -57,6 +58,7 @@ struct Board {
     time: Memo<Arc<Timeline>>,
     columns: Memo<Columns>,
     ahead: Memo<Arc<ahead::Ahead>>,
+    others: Memo<nav::others::Comparison>,
 }
 impl Board {
     fn for_run(page: Page, width: Signal<i32>) -> Self {
@@ -76,10 +78,26 @@ impl Board {
                 });
             }
         });
+        let others = computed(move || {
+            if live.get() {
+                page.id.with(|id| nav::others::compare(id))
+            } else {
+                nav::others::Comparison::default()
+            }
+        });
+        let earliest =
+            computed(move || others.with(|c| c.rows.iter().filter_map(|row| row.started).min()));
         let time = computed(move || {
             page.run.with(|r| {
-                page.description
-                    .with(|d| Arc::new(Timeline::new(r, d, start, now.get())))
+                let now = now.get();
+                let mut t = page.description.with(|d| Timeline::new(r, d, start, now));
+                if let Some(a) = &mut t.axis
+                    && a.last == now
+                    && let Some(at) = earliest.get()
+                {
+                    a.compare_since(at);
+                }
+                Arc::new(t)
             })
         });
         let ahead = computed(move || {
@@ -98,6 +116,7 @@ impl Board {
             time,
             columns,
             ahead,
+            others,
         }
     }
     fn visit<R>(self, i: usize, f: impl FnOnce(&Visit) -> R) -> Option<R> {
@@ -153,7 +172,8 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
                 ))
                 .child(ahead::below(board))
                 .child(clock::notes(board))
-                .child(untimed(board)),
+                .child(untimed(board))
+                .child(others::section(board)),
         )
 }
 

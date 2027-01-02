@@ -395,3 +395,159 @@ fn conditional_review_beyond_the_visible_boxes_and_conversation_are_still_announ
     app.wait_for("id:rp-explanation >> text:Decide about release")
         .unwrap();
 }
+
+// Use the same workflow for every run. A workflow name or slot can
+// never identify one of the rows here.
+fn neighbor(n: u32) -> PersistedWorkflowRun {
+    let mut v = in_progress();
+    v.run_number = n;
+    v.facts.task = Some(format!("Fix report {n}"));
+    begin(&mut v, 0, &format!("start{n}"), i64::from(n) * 1000);
+    if n == 5 {
+        v.execution_state = RunExecutionState::Paused;
+        v.steps[0].status = RunStepStatus::Paused;
+    }
+    if n == 7 {
+        v.execution_state = RunExecutionState::NeedsApproval;
+        v.steps[0].status = RunStepStatus::NeedsApproval;
+        v.steps[0].gate_id = Some("check7".into());
+    }
+    let mut r = record(v);
+    r.started_at += match n {
+        1 => 0,
+        2 => -30,
+        _ => i64::from(n),
+    };
+    r.finished_at = None;
+    if n == 9 {
+        r.project_id = 2;
+    }
+    r
+}
+
+#[component]
+fn CompareWindow() -> impl IntoElement {
+    window().id("run").content(|| {
+        view().flex_1().child(run_page_view()).child(
+            text(|| {
+                if store::active_view() == store::ActiveView::RunHistory {
+                    let history = store::runs_page();
+                    format!(
+                        "{} · {}",
+                        history.project_name,
+                        history.filters.status.label()
+                    )
+                } else {
+                    String::new()
+                }
+            })
+            .test_id("compare-filter"),
+        )
+    })
+}
+
+fn comparing(dir: &TempDir, first: Option<PersistedWorkflowRun>) -> App {
+    let path = dir.path().join("factory.db");
+    let mut rows = (1..=9).map(neighbor).collect::<Vec<_>>();
+    rows.push(record(fixture(10)));
+    if let Some(r) = first {
+        rows[0] = r;
+    }
+    let mut app = start_window(Root::new::<CompareWindow>(|| ()), move || {
+        store::init_with_database_path(&path, factory_runner::LocalRunner);
+        nav::others::simulate(rows.clone());
+        store::open_workflow_run_by_id("run-1");
+        nav::switch(nav::Main::Timeline);
+    });
+    app.wait_for("id:rp-time-table").unwrap();
+    app
+}
+
+#[test]
+fn compare_by_id_and_return_to_the_same_scroll_selection_and_button() {
+    let dir = setup(in_progress());
+    let mut app = comparing(&dir, None);
+    app.wait_for("Also running in payments").unwrap();
+    assert_eq!(app.screen().count("id:rp-other").unwrap(), 5);
+    for (index, n) in [5, 7, 2, 3, 4].into_iter().enumerate() {
+        let id = format!("id:rp-other >> nth={index}");
+        let name = app.screen().accessibility(Some(&id)).unwrap().unwrap().name;
+        assert!(
+            name.contains(&format!("Fix issue #{n} · Fix report {n}")),
+            "{name}"
+        );
+        assert_eq!(name.contains("Needs you"), index < 2, "{name}");
+        assert_eq!(name.contains("Before this timeline"), n == 2, "{name}");
+    }
+    let row = "id:rp-other >> nth=2";
+    let plot = "id:rp-plot >> nth=0";
+    let spans = Layout::of(app.screen());
+    let earlier = spans.edges(&format!("{row} >> id:rp-other-bar"));
+    assert!((earlier.left - spans.edges(plot).left).abs() <= 1.);
+    assert!((earlier.right - spans.edges(plot).right).abs() <= 1.);
+    app.press("id:rp-time-bar").unwrap();
+    app.tab_to(row);
+    let top = Layout::of(app.screen()).edges(row).top;
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-toolbar >> text:payments · Run #2")
+        .unwrap();
+    selected(&app, "timeline");
+    app.tab_to("id:rp-back");
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-toolbar >> text:payments · Run #1")
+        .unwrap();
+    assert!(app.screen().selected("id:rp-time-bar").unwrap());
+    assert!(app.has_focus_ring(row));
+    let after = Layout::of(app.screen()).edges(row).top;
+    assert!((after - top).abs() <= 1., "was {top}, now {after}");
+    app.press("id:rp-all-active").unwrap();
+    app.wait_for("text:payments · Active & held").unwrap();
+}
+
+#[test]
+fn no_live_comparison_after_the_run_ends() {
+    let dir = setup(busy());
+    let app = comparing(&dir, Some(record(busy())));
+    assert!(!app.screen().matches("id:rp-compared").unwrap());
+}
+
+#[test]
+fn a_finished_neighbor_leaves_the_list_and_focus_returns_to_timeline() {
+    let dir = setup(in_progress());
+    let mut app = comparing(&dir, None);
+    app.tab_to("id:rp-other >> nth=2");
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-toolbar >> text:payments · Run #2")
+        .unwrap();
+    app.press("id:wf-header-stop").unwrap();
+    app.wait_for("text:This run was stopped").unwrap();
+    app.tab_to("id:rp-back");
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-toolbar >> text:payments · Run #1")
+        .unwrap();
+    assert!(app.has_focus_ring("id:rp-timeline"));
+    assert!(
+        !app.screen()
+            .matches("id:rp-compared >> text:/Fix report 2/")
+            .unwrap()
+    );
+}
+
+#[test]
+fn older_runs_show_the_current_timestamp_without_implying_a_shared_axis() {
+    let dir = setup(in_progress());
+    let mut first = neighbor(1);
+    first.view.facts.tries.clear();
+    let path = dir.path().join("factory.db");
+    let mut app = start_window(Root::new::<CompareWindow>(|| ()), move || {
+        store::init_with_database_path(&path, factory_runner::LocalRunner);
+        nav::others::simulate(vec![first.clone(), neighbor(2)]);
+        store::open_workflow_run_by_id("run-1");
+        nav::switch(nav::Main::Timeline);
+    });
+    app.wait_for("id:rp-compared >> text:/Off scale · As of/")
+        .unwrap();
+    assert_eq!(app.screen().count("id:rp-other").unwrap(), 1);
+    assert_eq!(app.screen().count("id:rp-other-bar").unwrap(), 0);
+    assert!(!app.screen().matches("id:rp-all-active").unwrap());
+}

@@ -212,7 +212,18 @@ impl Description {
         self.visits.iter().rev().find(|v| v.row == row)
     }
 
+    /// The same live facts for a neighboring run, without walking
+    /// potentially thousands of transcript entries for its summary.
+    pub fn overview(view: &View) -> (headline::Headline, Option<upcoming::RequestAhead>) {
+        let d = Self::build(view, false);
+        (d.headline(view), d.upcoming.next_request(view))
+    }
+
     pub fn from_view(view: &View) -> Self {
+        Self::build(view, true)
+    }
+
+    fn build(view: &View, index_entries: bool) -> Self {
         let mut description = Self::default();
         let recorded: HashSet<_> = view.facts.tries.iter().map(|t| t.row).collect();
         let mut rows = view
@@ -243,6 +254,9 @@ impl Description {
         }
         description.add_evidence(view);
         description.upcoming = Upcoming::from_view(view);
+        if !index_entries {
+            return description;
+        }
         let mut seen = HashSet::new();
         for (row, step) in view.steps.iter().enumerate() {
             let mut path = Vec::new();

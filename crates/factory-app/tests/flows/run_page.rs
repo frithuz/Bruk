@@ -147,8 +147,11 @@ fn fixture(n: u32) -> WorkflowRunViewData {
 }
 
 fn save(db: &ProjectDatabase, run: WorkflowRunViewData) {
+    db.save_workflow_run(&record(run)).unwrap();
+}
+fn record(run: WorkflowRunViewData) -> PersistedWorkflowRun {
     let n = run.run_number;
-    db.save_workflow_run(&PersistedWorkflowRun {
+    PersistedWorkflowRun {
         id: format!("run-{n}"),
         project_id: 1,
         project_name: run.project_name.clone(),
@@ -166,8 +169,7 @@ fn save(db: &ProjectDatabase, run: WorkflowRunViewData) {
         view: run,
         started_at: 1_740_000_000,
         finished_at: Some(1_740_000_001),
-    })
-    .unwrap();
+    }
 }
 
 fn setup(first: WorkflowRunViewData) -> TempDir {
