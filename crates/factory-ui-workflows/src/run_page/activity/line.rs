@@ -192,4 +192,81 @@ impl Line {
         .collect::<Vec<_>>()
         .join(", ")
     }
+
+    pub fn render(self, open: bool, hit: Option<find::Hit>) -> View {
+        let row = view()
+            .min_w(px(0.))
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.))
+            .items_center()
+            .child((!self.time.is_empty()).then(|| {
+                text(self.time)
+                    .test_id("rp-entry-time")
+                    .tabular_nums()
+                    .min_w(px(66.))
+                    .flex_shrink_0()
+                    .text_size(px(13.))
+                    .text_color(palette::text_secondary())
+            }))
+            .child(
+                text(self.verb)
+                    .min_w(px(67.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(13.))
+                    .text_color(palette::text_primary()),
+            )
+            .child(
+                text(self.target)
+                    .shrink_and_truncate_middle()
+                    .flex_grow(1.)
+                    .basis(px(115.))
+                    .text_size(px(13.5))
+                    .text_color(palette::text_primary()),
+            )
+            .child((!self.status.is_empty()).then(|| {
+                text(self.status)
+                    .shrink_and_wrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(13.))
+                    .text_color(if self.error {
+                        palette::destructive_text()
+                    } else {
+                        palette::text_secondary()
+                    })
+            }))
+            .child(self.since.map(latest::elapsed))
+            .child(if open {
+                icons::chevron_down(palette::text_secondary())
+            } else {
+                icons::chevron_right(palette::text_secondary())
+            });
+        // Most previews have one line. Only group rows that include
+        // a child agent, a search match or a storage notice.
+        let preview = if self.owner.is_empty() && self.note.is_empty() && hit.is_none() {
+            row
+        } else {
+            view()
+                .min_w(px(0.))
+                .gap(px(4.))
+                .child((!self.owner.is_empty()).then(|| {
+                    text(self.owner)
+                        .shrink_and_wrap()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_secondary())
+                }))
+                .child(row)
+                .child(hit.map(find::Hit::render))
+                .child((!self.note.is_empty()).then(|| {
+                    text(self.note)
+                        .shrink_and_wrap()
+                        .text_size(px(13.))
+                        .text_color(palette::warning_text())
+                }))
+        };
+        preview
+            .ml(px(self.depth.min(3) as f32 * 12.))
+            .accessibility_elements_hidden(true)
+    }
 }

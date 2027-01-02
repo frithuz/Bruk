@@ -458,6 +458,9 @@ fn entry(log: Log, i: Address) -> impl IntoElement {
     });
     let hit = computed(move || {
         log.filters.with(|f| {
+            if f.query.is_empty() {
+                return None;
+            }
             page.description.with(|d| {
                 page.run.with(|r| {
                     line.with(|l| {
@@ -519,91 +522,10 @@ fn entry(log: Log, i: Address) -> impl IntoElement {
         .border_b_1()
         .border_color(palette::divider_color())
         .hover(|s| s.bg(palette::sidebar_hover_bg()))
-        .child(
-            view()
-                .min_w(px(0.))
-                .gap(px(4.))
-                .ml(px(line.with_untracked(|l| l.depth.min(3) as f32 * 12.)))
-                .accessibility_elements_hidden(true)
-                .child(when(
-                    move || line.with(|l| !l.owner.is_empty()),
-                    move || {
-                        text(move || line.with(|l| l.owner.clone()))
-                            .shrink_and_wrap()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_secondary())
-                    },
-                ))
-                .child(
-                    view()
-                        .min_w(px(0.))
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            text(move || line.with(|l| l.time.clone()))
-                                .test_id("rp-entry-time")
-                                .tabular_nums()
-                                .min_w(px(66.))
-                                .flex_shrink_0()
-                                .text_size(px(13.))
-                                .text_color(palette::text_secondary()),
-                        )
-                        .child(
-                            text(move || line.with(|l| l.verb))
-                                .min_w(px(67.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(13.))
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            view()
-                                .min_w(px(0.))
-                                .flex_grow(1.)
-                                .flex_shrink(1.)
-                                .basis(px(115.))
-                                .child(
-                                    text(move || line.with(|l| l.target.clone()))
-                                        .shrink_and_truncate_middle()
-                                        .text_size(px(13.5))
-                                        .text_color(palette::text_primary()),
-                                ),
-                        )
-                        .child(
-                            text(move || line.with(|l| l.status.clone()))
-                                .shrink_and_wrap()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(13.))
-                                .text_color(move || {
-                                    if line.with(|l| l.error) {
-                                        palette::destructive_text()
-                                    } else {
-                                        palette::text_secondary()
-                                    }
-                                }),
-                        )
-                        .child(dynamic(move || line.with(|l| l.since).map(latest::elapsed)))
-                        .child(dynamic(move || {
-                            if open.get() {
-                                icons::chevron_down(palette::text_secondary())
-                            } else {
-                                icons::chevron_right(palette::text_secondary())
-                            }
-                        })),
-                )
-                .child(dynamic(move || hit.get().map(find::Hit::render)))
-                .child(when(
-                    move || line.with(|l| !l.note.is_empty()),
-                    move || {
-                        text(move || line.with(|l| l.note.clone()))
-                            .shrink_and_wrap()
-                            .text_size(px(13.))
-                            .text_color(palette::warning_text())
-                    },
-                )),
-        );
+        // Keep the native button and its focus when a preview changes.
+        // Only the affected row redraws, with one subscription for the
+        // whole preview instead of a separate effect on each label.
+        .child(dynamic(move || line.get().render(open.get(), hit.get())));
     view().min_w(px(0.)).child(control).child(when(
         move || open.get(),
         move || output::details(log, i, key),

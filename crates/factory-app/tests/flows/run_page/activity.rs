@@ -87,6 +87,8 @@ fn overlapping_attempts_keep_their_own_order_and_rows_survive_a_replacement() {
         label.contains("exit 1") && label.contains("Incomplete capture"),
         "{label}"
     );
+    app.wait_for("id:rp-log-entry >> nth=0 >> text:/Incomplete capture/")
+        .unwrap();
     assert_eq!(app.screen().id(first).unwrap(), before);
     assert!(app.has_focus_ring(first));
     run.facts
@@ -152,6 +154,7 @@ fn legacy_rows_leave_the_time_blank_and_show_whats_next_without_a_duration() {
             .matches("id:rp-still-to-come >> text:launch_error")
             .unwrap()
     );
+    assert!(!app.screen().matches("id:rp-entry-time").unwrap());
     assert_eq!(
         name(&app, "id:rp-log-entry >> nth=0"),
         "Used, Catalog notes, finished"
