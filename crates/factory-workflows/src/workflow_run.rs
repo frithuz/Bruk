@@ -1334,6 +1334,9 @@ impl WorkflowRunViewData {
                 "Reply to the agent in the Inbox.".into()
             }
             RunExecutionState::WaitingForSetup => "Waiting for a session setup decision".into(),
+            RunExecutionState::Paused if self.facts.storage.is_some() => {
+                crate::output::StoragePause::QUIT_WARNING.into()
+            }
             RunExecutionState::Paused => {
                 "Progress saved. You can quit Bruk and resume this run later.".into()
             }

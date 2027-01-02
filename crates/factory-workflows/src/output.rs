@@ -110,6 +110,8 @@ pub struct StoragePause {
 }
 
 impl StoragePause {
+    pub const QUIT_WARNING: &'static str = "Unsaved output may be lost if you quit.";
+
     pub fn message(&self) -> String {
         let issue = match self.reason {
             Failure::DiskFull => "The disk is full.",
@@ -117,8 +119,9 @@ impl StoragePause {
             Failure::Lost => "Some tool output couldn’t be saved. The result is incomplete.",
         };
         format!(
-            "{issue} Check step {}. Free space in Settings › Advanced or restore access to storage, then choose Resume. Unsaved output may be lost if you quit.",
-            self.step + 1
+            "{issue} Check step {}. Free space in Settings › Advanced or restore access to storage, then choose Resume. {}",
+            self.step + 1,
+            Self::QUIT_WARNING
         )
     }
 }

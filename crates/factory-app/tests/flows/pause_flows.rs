@@ -909,6 +909,35 @@ states:
     let id = wait_for_run_saved(&mut app, 1, RunExecutionState::Paused);
     let paused = db.get_workflow_run_by_id(&id).unwrap().unwrap();
     let entry = paused.view.facts.storage.unwrap().entry;
+    app.wait_for("id:wf-output-cleanup").unwrap();
+    let footer_warns = app
+        .screen()
+        .matches("id:run-footer-summary >> text:Unsaved output may be lost if you quit.")
+        .unwrap();
+
+    // This run was already paused before the profile pause. Its
+    // buffered output still depends on the current process.
+    app.press_key("mod+i").unwrap();
+    app.press("id:inbox-pause-all").unwrap();
+    app.wait_for("Resume All Work").unwrap();
+    let profile_warns = app
+        .screen()
+        .shows("Work is paused. Unsaved output may be lost if you quit.");
+    assert!(
+        footer_warns && profile_warns,
+        "footer warns {footer_warns}, profile warns {profile_warns}, says safe to quit {}",
+        app.screen()
+            .shows("Paused · progress saved. Safe to quit Bruk.")
+    );
+    app.press("id:inbox-pause-all").unwrap();
+    app.wait_for("Pause All Work").unwrap();
+    app.press("id:sidebar-run-history-1").unwrap();
+    app.press("id:runs-row-1").unwrap();
+    app.wait_for("id:wf-output-cleanup").unwrap();
+    assert_eq!(
+        db.get_workflow_run_by_id(&id).unwrap().unwrap().status,
+        RunExecutionState::Paused
+    );
     fs::remove_file(&output).unwrap();
     app.wait_for("id:wf-output-cleanup").unwrap();
     app.press("id:wf-output-cleanup").unwrap();

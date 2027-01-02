@@ -87,6 +87,12 @@ your Mac. If Bruk cannot save, keep it open, fix the storage problem and choose
 [interrupted work](#checking-interrupted-work) when you reopen Bruk. New work stays
 blocked if Bruk saved the pause request.
 
+If a run has [unsaved tool output](following-a-run.md#storage-pauses-and-cleanup),
+keep Bruk open. Even a run that paused before you chose **Pause All Work** can
+have output in memory. Restore access or free space, then choose **Resume All Work**.
+Open any run still paused for storage and choose **Resume** to save its pending
+output.
+
 Choose **Resume All Work** in the Inbox or menu bar when you're ready. Bruk resumes
 the runs it paused as project slots become available. Queued chat messages can go
 through once the current turn has finished. Runs you paused separately stay paused.
@@ -95,10 +101,11 @@ attention. Stopped work stays stopped.
 
 To pause just one run, open it and choose **Run › Pause** (⌘.) or **Pause Run** in
 the header or command palette. This covers all its lanes. Other runs and chats can
-keep working. Once the run says **Paused**, Bruk has saved the results so far,
-the time left on workflow timers and the run's place in the queue. An unanswered
-approval stays open. Each answer belongs to just that request. Bruk checks a
-[review saved for resume](following-a-run.md#answer-a-review) before applying it.
+keep working. A normal pause saves the results so far, the time left on workflow
+timers and the run's place in the queue. Check for a storage warning before quitting.
+An unanswered approval stays open. Each answer belongs to just that request.
+Bruk checks a [review saved for resume](following-a-run.md#answer-a-review)
+before applying it.
 
 Open the same run from Run history and choose **Run › Resume** (⌘.). While it says
 **Resuming**, Bruk checks the workspace and access. It uses the saved workflow and

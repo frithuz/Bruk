@@ -9,7 +9,10 @@ use factory_storage::ProjectDatabase;
 use serde::{Deserialize, Serialize};
 
 use crate::chats::{chat_registry, chats};
-use crate::runs::{hold::held_runs, registry::runner_registry};
+use crate::runs::{
+    hold::{HeldRuns, held_runs},
+    registry::runner_registry,
+};
 use crate::state::{core, update_app_state};
 use crate::work_queue::queues;
 use factory_workflows::{RunExecutionState, RunStatusEvent};
@@ -258,7 +261,7 @@ fn confirm() {
             ProfilePause::write(s.core.db.as_ref(), Some(scope))
         });
         pause.error = result.err();
-        s.shell.status_message = pause.message();
+        s.shell.status_message = pause.message(s.held);
     });
 }
 
@@ -359,7 +362,7 @@ pub(crate) fn resume_waiting() {
 }
 
 impl ProfilePause {
-    fn message(&self) -> Option<String> {
+    fn message(&self, held: &HeldRuns) -> Option<String> {
         if self.draining {
             return Some(if self.detail.is_empty() {
                 "Pausing · saving work…".into()
@@ -371,7 +374,22 @@ impl ProfilePause {
             return Some(format!("Pause could not be saved. Do not quit. {error}"));
         }
         self.scope.as_ref().map(|scope| {
-            if scope.confirmed {
+            // Pause All only owns the work it stopped. The safety
+            // message also applies to runs that were already held.
+            if held
+                .runs
+                .values()
+                .any(|r| r.saved.view.facts.storage.is_some())
+                || held
+                    .interrupted
+                    .values()
+                    .any(|r| r.saved.view.facts.storage.is_some())
+            {
+                format!(
+                    "Work is paused. {}",
+                    factory_workflows::output::StoragePause::QUIT_WARNING
+                )
+            } else if scope.confirmed {
                 "Paused · progress saved. Safe to quit Bruk.".into()
             } else {
                 "Work is blocked. Review failed or interrupted runs and chats before continuing."
@@ -398,7 +416,7 @@ pub fn work_pause_label() -> &'static str {
 }
 
 pub fn work_pause_message() -> Option<String> {
-    core().with(|c| c.pause.message())
+    core().with(|c| held_runs().with(|held| c.pause.message(held)))
 }
 
 pub fn toggle_pause_all_work() {
