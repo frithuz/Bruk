@@ -83,98 +83,174 @@ pub struct Layout {
     pub simple: Option<Simple>,
 }
 
+mod choices;
+
 impl Layout {
     pub(super) fn place(plan: &Plan, m: Metrics, folded: &BTreeSet<String>) -> Self {
+        let mut layout = Self {
+            width: m.width.max(64.),
+            ..Self::default()
+        };
+        for part in plan.parts() {
+            if part.is_some_and(|name| folded.contains(name)) {
+                continue;
+            }
+            let mut block = plan.part(m, part);
+            for s in &mut block.stations {
+                s.circle.y += layout.height;
+                s.text.y += layout.height;
+            }
+            for c in &mut block.captions {
+                c.bounds.y += layout.height;
+            }
+            for t in &mut block.tracks {
+                for p in &mut t.points {
+                    p.y += layout.height;
+                }
+            }
+            layout.stations.extend(block.stations);
+            layout.captions.extend(block.captions);
+            layout.tracks.extend(block.tracks);
+            layout.simple = block.simple;
+            layout.height += block.height;
+        }
+        layout
+    }
+}
+
+impl Plan {
+    /// The same named part may own multiple regions of the chart.
+    pub fn parts(&self) -> Vec<Option<&str>> {
+        let mut seen = BTreeSet::new();
+        self.stops
+            .iter()
+            .map(|s| s.part.as_deref())
+            .filter(|key| seen.insert(*key))
+            .collect()
+    }
+
+    pub fn part(&self, m: Metrics, part: Option<&str>) -> Layout {
         let m = Metrics {
             width: m.width.max(64.),
             line: m.line.max(12.),
             em: m.em.max(9.),
         };
-        let room = m.width - 32.;
-        let columns = (room / m.column()).floor().clamp(1., 8.) as usize;
-        let mut layout = Self {
+        let columns = ((m.width - 72.) / m.column()).floor().clamp(1., 8.) as usize;
+        let mut layout = Layout {
             width: m.width,
-            simple: plan.simple.or((columns == 1).then_some(Simple::Narrow)),
-            ..Self::default()
+            simple: self.simple.or((columns == 1).then_some(Simple::Narrow)),
+            ..Layout::default()
         };
-        let visible = |id: &usize| {
-            plan.stops[*id]
-                .part
-                .as_ref()
-                .is_none_or(|p| !folded.contains(p))
-        };
+        let ids = (0..self.stops.len()).filter(|&id| self.stops[id].part.as_deref() == part);
         if layout.simple.is_some() {
-            layout.ordered(plan, m, (0..plan.stops.len()).filter(visible));
+            layout.ordered(self, m, ids);
             return layout;
         }
-        let mut remaining = (0..plan.stops.len())
-            .filter(visible)
-            .collect::<BTreeSet<_>>();
+        let mut remaining = ids.collect::<BTreeSet<_>>();
+        let main = self
+            .main
+            .iter()
+            .copied()
+            .filter(|id| remaining.contains(id))
+            .collect::<Vec<_>>();
         let mut previous = None;
-        let mut start = 0;
-        while start < plan.main.len() {
-            let id = plan.main[start];
-            let part = &plan.stops[id].part;
-            let size = plan.main[start..]
-                .iter()
-                .take(columns)
-                .take_while(|&&i| plan.stops[i].part == *part)
-                .count();
-            let row = &plan.main[start..start + size];
-            start += size;
-            if !visible(&id) {
-                previous = None;
-                continue;
+        for row in main.chunks(columns) {
+            let points = layout.row(self, m, row, &mut remaining);
+            let (first, point) = points[0];
+            if let Some((prior, from)) = previous
+                && let Some(connection) = self.link(prior, first)
+            {
+                let y = point.y - m.pitch() + m.diameter() / 2. - 4.;
+                layout.track(
+                    connection,
+                    true,
+                    vec![
+                        from,
+                        Point {
+                            x: m.width - 8.,
+                            y: from.y,
+                        },
+                        Point { x: m.width - 8., y },
+                        Point { x: 8., y },
+                        Point { x: 8., y: point.y },
+                        point,
+                    ],
+                );
             }
-            let mut x0 = None;
-            let top = layout.height;
-            for (i, &id) in row.iter().enumerate() {
-                remaining.remove(&id);
-                let col = (room / row.len() as f32).min(m.column() * 1.45);
-                let x = m.width * 0.5 + (i as f32 + 0.5 - row.len() as f32 * 0.5) * col;
-                let point = layout.stop(id, m, x, top, col - 12.);
-                if let Some((prior, from)) = previous
-                    && let Some(connection) = plan.link(prior, id)
-                {
-                    if i == 0 {
-                        let y = top - 12.;
-                        layout.track(
-                            connection,
-                            true,
-                            vec![
-                                from,
-                                Point {
-                                    x: m.width - 8.,
-                                    y: from.y,
-                                },
-                                Point { x: m.width - 8., y },
-                                Point { x: 8., y },
-                                Point { x: 8., y: point.y },
-                                point,
-                            ],
+            for &id in row {
+                for (k, c) in self.outgoing(id) {
+                    if let Destination::Finish(_) = c.to
+                        && (self.main.last() != Some(&id) || self.condition(c).is_some())
+                    {
+                        layout.caption(
+                            m,
+                            format!("End at {} · {}", self.stops[id].title, self.reason(c)),
+                            Some(id),
+                            Some(k),
                         );
-                    } else {
-                        layout.track(connection, false, vec![from, point]);
                     }
                 }
-                x0.get_or_insert(layout.stations.len() - 1);
-                previous = Some((id, point));
             }
-            layout.height = top + m.pitch();
-            let first = x0.unwrap();
-            let points = layout.stations[first..]
-                .iter()
-                .map(|s| (s.id, s.circle.center()))
-                .collect::<Vec<_>>();
-            layout.arcs(plan, m, &points, &mut remaining);
+            previous = points.last().copied();
             layout.height += 24.;
         }
-        // Off-line work remains selectable with explicit connections,
-        // even when there is no room to draw a branching track.
-        layout.ordered(plan, m, remaining.into_iter());
+
+        let mut others = remaining.clone();
+        for id in &main {
+            others.remove(id);
+        }
+        while let Some(&start) = others.first() {
+            let mut line = vec![start];
+            others.remove(&start);
+            while line.len() < columns {
+                let last = *line.last().unwrap();
+                let mut out = self.outgoing(last).filter_map(|(_, c)| match c.to {
+                    Destination::Stop(to) if c.retry.is_none() && others.contains(&to) => Some(to),
+                    _ => None,
+                });
+                let Some(to) = out.next() else { break };
+                if out.next().is_some()
+                    || !self.stops[to].lanes.is_empty()
+                    || !self.stops[last].lanes.is_empty()
+                {
+                    break;
+                }
+                others.remove(&to);
+                line.push(to);
+            }
+            layout.side(self, m, &line, &mut remaining);
+            others.retain(|id| remaining.contains(id));
+        }
         layout
     }
+}
 
+impl Layout {
+    fn row(
+        &mut self,
+        plan: &Plan,
+        m: Metrics,
+        row: &[usize],
+        remaining: &mut BTreeSet<usize>,
+    ) -> Vec<(usize, Point)> {
+        let top = self.height;
+        let col = ((m.width - 72.) / row.len() as f32).min(m.column() * 1.45);
+        let mut points: Vec<(usize, Point)> = vec![];
+        for (i, &id) in row.iter().enumerate() {
+            remaining.remove(&id);
+            let x = m.width * 0.5 + (i as f32 + 0.5 - row.len() as f32 * 0.5) * col;
+            let point = self.stop(id, m, x, top, col - 12.);
+            if let Some(&(prior, from)) = points.last()
+                && let Some(connection) = plan.link(prior, id)
+            {
+                self.track(connection, false, vec![from, point]);
+            }
+            points.push((id, point));
+        }
+        self.height = top + m.pitch();
+        self.arcs(plan, m, &points, remaining);
+        points
+    }
     fn stop(&mut self, id: usize, m: Metrics, x: f32, top: f32, w: f32) -> Point {
         let size = m.diameter();
         let circle = Rect {
@@ -206,10 +282,11 @@ impl Layout {
         target: Option<usize>,
         connection: Option<usize>,
     ) {
+        let inset = if self.simple.is_some() { 12. } else { 34. };
         let bounds = Rect {
-            x: 16.,
+            x: inset,
             y: self.height + 4.,
-            w: m.width - 32.,
+            w: m.width - 2. * inset,
             h: (m.line * 2.).max(40.),
         };
         self.height = bounds.bottom() + 6.;
@@ -349,7 +426,7 @@ impl Layout {
             // The outer return may share its first or last stop with
             // a self-loop. Route around that loop's label and jobs in
             // the gutter, turning just below the main station.
-            let half = ((m.width - 32.) / points.len() as f32).min(m.column() * 1.45) * 0.5;
+            let half = ((m.width - 72.) / points.len() as f32).min(m.column() * 1.45) * 0.5;
             let arm = |at| {
                 if i == j {
                     half - 14.

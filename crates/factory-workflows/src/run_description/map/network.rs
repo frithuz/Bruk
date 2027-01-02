@@ -75,6 +75,7 @@ impl Plan {
         } else {
             plan.find_detours();
         }
+        plan.progress = plan.progress(run, d);
         plan
     }
 
@@ -120,6 +121,7 @@ impl Plan {
                             edge: e.index,
                             from: qualify(&node.frame, &node.card.path),
                             trigger: e.trigger.clone(),
+                            invoke: e.invoke_id.clone(),
                             words: e.route_words().map(str::to_owned),
                             guard: e.guard.clone(),
                             counter: e.counter.clone(),

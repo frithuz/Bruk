@@ -298,3 +298,164 @@ fn route_layout_for_a_hundred_states() {
         assert!(timings[15].as_millis() < 50);
     }
 }
+#[test]
+fn a_prior_choice_and_the_latest_bypass_remain_separate() {
+    // Build -> optional approval -> publish -> back to Build.
+    let mut r = view(synthetic(&[vec![1, 2], vec![2], vec![0, 3]]));
+    let diagram = r.chart.as_ref().unwrap();
+    let edge = |u: usize, i: usize| diagram.cards[u + 1].edges[i].index.unwrap();
+    let taken = |u, i| crate::route::Taken {
+        frame: NodePath::new(),
+        invocation: None,
+        attempt: None,
+        edge: edge(u, i),
+        join: None,
+    };
+    r.steps = [0, 1, 2, 0]
+        .into_iter()
+        .map(|i| crate::RunStepDetail {
+            node_path: format!("s{i}/work{i}").parse().unwrap(),
+            status: crate::RunStepStatus::Done,
+            ..Default::default()
+        })
+        .collect();
+    let read = |r: &View| Plan::new(r, &Description::from_view(r));
+    let unknown = read(&r);
+    let optional = unknown.link(0, 1).unwrap();
+    assert_eq!(unknown.progress.travel[optional], Travel::Unknown);
+    r.facts.route.taken = vec![taken(0, 0), taken(1, 0), taken(2, 0)];
+    let earlier = read(&r);
+    assert_eq!(earlier.progress.marks[1].state, State::Done);
+    assert_eq!(earlier.progress.travel[optional], Travel::Taken);
+    r.facts.route.taken.push(taken(0, 1));
+    let now = read(&r);
+    assert_eq!(now.progress.travel[optional], Travel::Bypassed);
+    assert_eq!(now.progress.travel[now.link(0, 2).unwrap()], Travel::Taken);
+    assert_eq!(
+        now.progress.marks[1],
+        Mark {
+            state: State::Skipped,
+            visits: 1,
+            ended_here: false
+        }
+    );
+    assert_eq!(now.progress.marks[0].visits, 2);
+    assert_eq!(now.progress.marks[2].state, State::Done);
+    assert_eq!(
+        now.decisions[now.connections[optional].decisions[0]].occurrences,
+        [0]
+    );
+    assert_eq!(
+        earlier.layout(Metrics::new(880.), &BTreeSet::new()),
+        now.layout(Metrics::new(880.), &BTreeSet::new())
+    );
+}
+
+#[test]
+fn failure_before_future_work_keeps_the_rest_of_the_track_hollow() {
+    let mut r = view(synthetic(&[vec![1], vec![2], vec![3]]));
+    r.execution_state = RunExecutionState::Failed;
+    r.facts.route.taken.push(crate::route::Taken {
+        edge: 0,
+        attempt: None,
+        invocation: None,
+        frame: NodePath::new(),
+        join: None,
+    });
+    r.active_step_index = 1;
+    r.steps = vec![crate::RunStepStatus::Done, crate::RunStepStatus::Failed]
+        .into_iter()
+        .enumerate()
+        .map(|(i, status)| crate::RunStepDetail {
+            node_path: format!("s{i}/work{i}").parse().unwrap(),
+            status,
+            ..Default::default()
+        })
+        .collect();
+    let p = Plan::new(&r, &Description::from_view(&r));
+    assert_eq!(p.progress.travel[p.link(0, 1).unwrap()], Travel::Taken);
+    assert_eq!(p.progress.travel[p.link(1, 2).unwrap()], Travel::Ahead);
+    assert!(p.progress.marks[1].ended_here);
+    assert_eq!(p.progress.marks[1].state, State::Failed);
+    assert_eq!(p.progress.marks.iter().filter(|m| m.ended_here).count(), 1);
+}
+#[test]
+fn implement_feature_has_a_choice_with_a_rejoin_a_correction_and_an_early_end() {
+    let p = plan(saved("project/implement-feature"));
+    let pos = |id: &str| {
+        p.stops
+            .iter()
+            .position(|s| matches!(&s.key,StepKey::Path(path) if path.id()==Some(id)))
+            .unwrap()
+    };
+    let approve = pos("approve_major");
+    let publish = pos("publish");
+    let correct = pos("correct_tests");
+    let explain = p
+        .stops
+        .iter()
+        .position(|s| s.title == "Explain and cancel the issue")
+        .unwrap();
+    for width in [560., 880., 1200.] {
+        let l = p.layout(Metrics::new(width), &BTreeSet::new());
+        let y = |id| l.stations.iter().find(|s| s.id == id).unwrap().circle.y;
+        assert!(y(approve) > y(publish));
+        assert!(y(correct) > y(pos("green")));
+        assert!(y(explain) > y(pos("challenge")));
+        for words in [
+            "A breaking change needs your approval",
+            "Rejoins at Commit",
+            "The issue needs no change",
+            "End · Cancellation of this issue is confirmed",
+        ] {
+            assert!(
+                l.captions.iter().any(|c| c.text.contains(words)),
+                "missing {words} at {width} in {:?}",
+                l.captions.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            l.tracks
+                .iter()
+                .any(|t| t.connection == p.link(approve, publish).unwrap())
+        );
+    }
+}
+
+#[test]
+fn a_failure_path_with_real_work_keeps_the_explanation_and_its_end() {
+    let p = plan(drawn(
+        r#"
+id: failed
+initial: check
+states:
+  check:
+    invoke:
+      id: run
+      src: bruk.shell
+      onDone: {target: done}
+      onError: {description: The test could not start, target: explain}
+  explain:
+    invoke:
+      id: explain
+      src: bruk.agent
+      onDone: {description: The reason was posted, target: failed}
+  failed:
+    invoke: {id: error, src: bruk.fail}
+  done: {type: final}
+"#,
+    ));
+    let l = p.layout(Metrics::new(880.), &BTreeSet::new());
+    assert_eq!(keys(&p, &p.main), "run");
+    assert_eq!(l.stations.len(), 2);
+    assert!(l.stations[1].circle.y > l.stations[0].circle.y);
+    assert_eq!(
+        l.captions[0].text,
+        "Choice at check · The test could not start"
+    );
+    assert_eq!(
+        l.captions[1].text,
+        "Ends in failure · The reason was posted"
+    );
+    verify(&l);
+}

@@ -3,6 +3,8 @@
 //! visits and transitions supply their state without moving any boxes.
 mod layout;
 mod network;
+mod progress;
+pub use progress::{Mark, Progress, State, Travel};
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +46,7 @@ pub struct Decision {
     pub edge: Option<usize>,
     pub from: NodePath,
     pub trigger: String,
+    pub invoke: Option<String>,
     pub words: Option<String>,
     pub guard: Option<String>,
     pub counter: Option<(String, u32)>,
@@ -84,6 +87,7 @@ pub struct Plan {
     pub decisions: Vec<Decision>,
     pub main: Vec<StopId>,
     pub loops: Vec<Loop>,
+    pub progress: Progress,
     pub simple: Option<Simple>,
 }
 
