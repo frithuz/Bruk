@@ -16,6 +16,7 @@ pub mod module_chrome;
 pub mod module_slots;
 pub mod module_view;
 pub mod review;
+pub mod run_focus;
 pub mod run_form;
 pub mod run_status;
 pub mod secrets;

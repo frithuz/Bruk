@@ -284,7 +284,16 @@ pub(super) fn panel(page: Page, gate: Option<String>) -> impl IntoElement {
                 .rounded(px(10.))
                 .bg(palette::subtle_surface_bg())
                 .test_id("rp-change-decision")
-                .child(inspector::label("Your review"))
+                .child(
+                    view()
+                        .element_ref(&in_view("decision"))
+                        .role(AccessibilityRole::Header)
+                        .label("Your review")
+                        .focusable(true)
+                        .test_id("rp-decision-heading")
+                        .focus_visible(factory_ui_common::controls::focus_ring)
+                        .child(inspector::label("Your review")),
+                )
                 .child(review::decision(page, &id, Surface::Change)),
         );
     }
@@ -298,10 +307,18 @@ pub(super) fn side(page: Page, gate: Option<String>) -> impl IntoElement {
     let mut body = view().min_w(px(0.)).p(px(16.)).gap(px(14.));
     if let Some(id) = &gate {
         body = body
-            .child(inspector::label("Your review").role(AccessibilityRole::Header))
+            .child(
+                inspector::details_heading()
+                    .label("Your review")
+                    .child(inspector::label("Your review")),
+            )
             .child(review::decision(page, id, Surface::Inspector));
     } else {
-        body = body.child(inspector::label("Run changes").role(AccessibilityRole::Header));
+        body = body.child(
+            inspector::details_heading()
+                .label("Run changes")
+                .child(inspector::label("Run changes")),
+        );
         let original = computed(move || {
             page.run.with(|r| {
                 r.steps

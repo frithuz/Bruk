@@ -5,7 +5,7 @@ use factory_workflows::{
     run_facts::RunFact,
 };
 
-fn call(name: &str, number: u64) -> Entry {
+pub(crate) fn call(name: &str, number: u64) -> Entry {
     let mut entry = recorded_tool(name, true);
     let record = entry.metadata().as_mut().unwrap();
     record.initial.sequence = number;
@@ -16,7 +16,7 @@ fn call(name: &str, number: u64) -> Entry {
 fn log(run: &mut WorkflowRunViewData, n: u64) {
     run.steps[0].transcript = (0..n).map(|i| call(&format!("Check {i}"), i)).collect();
 }
-fn name(app: &App, item: &str) -> String {
+pub(crate) fn name(app: &App, item: &str) -> String {
     app.screen()
         .accessibility(Some(item))
         .unwrap()

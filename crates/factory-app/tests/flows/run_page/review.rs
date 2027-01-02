@@ -1,7 +1,7 @@
 use super::*;
 use crate::common::wait_for_run_saved;
 
-pub(super) const REVIEW: &str = r#"id: release
+pub(crate) const REVIEW: &str = r#"id: release
 meta: {bruk: {name: Release}}
 initial: review
 states:
@@ -18,7 +18,7 @@ states:
   done: {type: final}
 "#;
 
-pub(super) fn result(temp: &TempDir, app: &mut App) -> WorkflowRunViewData {
+pub(crate) fn result(temp: &TempDir, app: &mut App) -> WorkflowRunViewData {
     let id = wait_for_run_saved(app, 1, RunExecutionState::Succeeded);
     ProjectDatabase::open(temp.path().join("factory.db"))
         .unwrap()
@@ -69,7 +69,7 @@ fn repeated_review_has_an_empty_note_and_competing_approval_shortcuts_submit_onc
     }
 }
 
-pub(super) fn worktree(project: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn worktree(project: &std::path::Path) -> std::path::PathBuf {
     let list = std::process::Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .current_dir(project)
@@ -115,18 +115,19 @@ fn an_unreported_file_edit_blocks_approval_and_keeps_the_original_draft() {
 fn approval_shortcut_stays_on_the_selected_parallel_request() {
     let temp = TempDir::new().unwrap();
     let mut app = launch(&temp, PARALLEL);
-    app.wait_for("id:rp-request-1").unwrap();
-    app.press("id:rp-request-0").unwrap();
+    app.wait_for("id:rp-request >> nth=1 >> text:/Your review is needed/")
+        .unwrap();
+    app.press("id:rp-request >> nth=0").unwrap();
     app.wait_for("id:review-row-0").unwrap();
     app.type_text("id:rp-review-note", "First note").unwrap();
-    app.press("id:rp-request-1").unwrap();
+    app.press("id:rp-request >> nth=1").unwrap();
     app.wait_for("id:review-row-1").unwrap();
     app.type_text("id:rp-review-note", "Second note").unwrap();
     app.press_key("mod+enter").unwrap();
-    app.wait_for_gone("id:rp-request-1", crate::common::RUN_WAIT)
+    app.wait_for_gone("id:rp-request >> nth=1", crate::common::RUN_WAIT)
         .unwrap();
     app.press_key("mod+enter").unwrap();
-    app.press("id:rp-request-0").unwrap();
+    app.press("id:rp-request >> nth=0").unwrap();
     app.wait_for("id:review-row-0").unwrap();
     assert_eq!(
         app.screen().input_text("id:rp-review-note").unwrap(),
@@ -143,7 +144,7 @@ fn approval_shortcut_stays_on_the_selected_parallel_request() {
     }
 }
 
-pub(super) const PARALLEL: &str = r#"id: release
+pub(crate) const PARALLEL: &str = r#"id: release
 meta: {bruk: {name: Release}}
 initial: checks
 states:

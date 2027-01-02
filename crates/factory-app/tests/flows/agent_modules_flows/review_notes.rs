@@ -43,6 +43,16 @@ fn begin(temp: &TempDir, fake: &Fake) -> App {
     app
 }
 
+pub(crate) fn with_review(answer: impl FnOnce(&mut App)) {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = begin(&temp, &fake);
+    answer(&mut app);
+    wait_for_run_saved(&mut app, 1, State::Succeeded);
+    assert_eq!(fake.prompt_texts().len(), 2);
+}
+
 fn write_note(app: &mut App) {
     app.press("id:rp-add-note").unwrap();
     app.type_text("id:rp-part-note", "Add the tax.").unwrap();

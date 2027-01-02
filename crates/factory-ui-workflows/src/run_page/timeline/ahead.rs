@@ -128,7 +128,7 @@ impl Ahead {
 }
 
 fn card(board: Board, job: ReadSignal<Job>, show_who: bool) -> impl IntoElement {
-    let anchor = focus(format!("upcoming-{}", job.with_untracked(|j| j.path.clone())).as_str());
+    let anchor = in_view(format!("upcoming-{}", job.with_untracked(|j| j.path.clone())).as_str());
     anchor.on_focus_in(move || reveal(anchor));
     let selected = computed(move || board.page.selection.get() == Some(job.with(Job::target)));
     let title = move || job.with(|j| j.title.clone());

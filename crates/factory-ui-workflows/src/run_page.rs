@@ -65,34 +65,7 @@ fn reveal(anchor: ElementRef) {
     );
 }
 
-pub(super) fn focus(key: impl Into<nav::Focus>) -> ElementRef {
-    let key = key.into();
-    let anchor = element_ref();
-    let at = key.clone();
-    anchor.on_focus_in(move || {
-        if let Some(run) = store::audit::active_run_id() {
-            nav::remember(&run, |m| m.reading.focus = Some(at.clone()));
-        }
-    });
-    effect(move || {
-        if nav::restore().as_ref() == Some(&key) {
-            let to = key.clone();
-            after_answer(move || {
-                if anchor.node().is_some() && nav::arrival().2.as_ref() == Some(&to) {
-                    anchor.focus();
-                    anchor.reveal(
-                        RevealOptions::default()
-                            .vertical(ScrollAlignment::Nearest)
-                            .animated(false),
-                    );
-                    anchor.set_accessibility_focus();
-                    nav::arrived(&to);
-                }
-            });
-        }
-    });
-    anchor
-}
+pub(super) use factory_ui_common::run_focus::{focus, in_view};
 
 pub fn run_page_view() -> impl IntoElement {
     let page = Page::new();
@@ -119,8 +92,12 @@ pub fn run_page_view() -> impl IntoElement {
                     .flex_1()
                     .min_h(px(0.))
                     .min_w(px(0.))
-                    .child(header::toolbar(page))
+                    .child(header::heading(page))
                     .child(panes(page))
+                    .child(dynamic(move || {
+                        page.id.get();
+                        work::steering(page)
+                    }))
             },
         ))
 }
@@ -228,11 +205,11 @@ fn content(page: Page) -> impl IntoElement {
             area
         }))
         .child(work::questions())
-        .child(work::steering(page))
 }
 fn back_button() -> impl IntoElement {
     button()
         .test_id("rp-back")
+        .element_ref(&focus("back"))
         .accessibility_label(|| Some(SharedString::from(nav::return_label())))
         .on_press(nav::back)
         .flex_row()
@@ -256,6 +233,7 @@ fn back_button() -> impl IntoElement {
 pub fn view_menu_items(enabled: bool) -> Vec<MenuItem> {
     nav::COMMANDS
         .iter()
+        .chain(nav::FOCUS_COMMANDS.iter())
         .map(|command| {
             MenuItem::new(command.label)
                 .shortcut(command.shortcut)

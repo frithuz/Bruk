@@ -194,6 +194,7 @@ pub struct Reading {
     pub expanded: BTreeSet<EntryKey>,
     pub top: Option<(ActivityRow, Points)>,
     pub focus: Option<Focus>,
+    pub in_view: Option<(Screen, Focus)>,
     pub revision: u64,
 }
 
@@ -244,6 +245,9 @@ impl Navigation {
         }
         self.filters = Filters::at(&to.screen);
         self.history.push(from);
+        if matches!(to.screen, Screen::Changes(_)) {
+            self.restore = Some(Focus::from("back"));
+        }
         self.current = Some(to);
     }
     fn origin(&self, id: &str) -> Origin {
@@ -296,8 +300,11 @@ pub fn revision() -> u64 {
 pub fn arrival() -> (u64, bool, Option<Focus>) {
     nav().with_untracked(|n| (n.revision, n.returning, n.restore.clone()))
 }
+pub fn request_focus(to: Focus) {
+    nav().update(|n| n.restore = Some(to));
+}
 pub fn focus_answer(round: &str) {
-    nav().update(|n| n.restore = Some(Focus::Named(format!("question-{round}-0"))));
+    request_focus(Focus::Named(format!("question-{round}-0")));
 }
 pub fn open_pull_request(url: &str) {
     use crate::state::{PathLookup, core};
@@ -325,6 +332,7 @@ pub fn switch(main: Main) {
         n.depart();
         n.filters = Filters::default();
         n.main = main;
+        n.restore = Some(Focus::from(main.id()));
         n.current = None;
         n.history.clear();
     });
@@ -570,6 +578,48 @@ pub fn changes() {
     });
     open(Screen::Changes(gate));
 }
+pub const FOCUS_COMMANDS: [Command; 2] = [
+    Command {
+        id: "focus-run",
+        label: "Focus Run View",
+        shortcut: "alt+mod+left",
+        perform: focus_run,
+    },
+    Command {
+        id: "focus-run-inspector",
+        label: "Focus Run Inspector",
+        shortcut: "alt+mod+right",
+        perform: focus_inspector,
+    },
+];
+
+fn focus_inspector() {
+    batch(|| {
+        if !crate::workflow_run_inspector_visible() {
+            crate::toggle_workflow_run_inspector();
+        }
+        request_focus(Focus::from("step-details"));
+    });
+}
+
+pub fn focus_run() {
+    let Some(id) = active_run_id() else { return };
+    let here = screen();
+    let to = recall(&id, |m| m.reading.in_view.clone())
+        .filter(|(s, _)| s == &here)
+        .map(|(_, f)| f)
+        .unwrap_or_else(|| start_of(&here));
+    request_focus(to);
+}
+
+pub fn start_of(screen: &Screen) -> Focus {
+    match screen {
+        Screen::Main(main) => Focus::from(main.id()),
+        Screen::Activity(_) => Focus::from("log-heading"),
+        _ => Focus::from("back"),
+    }
+}
+
 pub const COMMANDS: [Command; 5] = [
     Command {
         id: "run-story",

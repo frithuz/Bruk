@@ -32,8 +32,8 @@ pub(super) fn header(
     // for exactly this version so it cannot hide a later change.
     let toggled = ctx.expanded(&format!("fold-{key}"));
     let open = computed(move || toggled.get() == checked());
-    let fold = focus(ctx.key(&format!("section-{key}")).as_str());
-    let seen = focus(ctx.key(&format!("seen-{key}")).as_str());
+    let fold = in_view(ctx.key(&format!("section-{key}")).as_str());
+    let seen = in_view(ctx.key(&format!("seen-{key}")).as_str());
     fold.on_focus_in(move || reveal(fold));
     seen.on_focus_in(move || reveal(seen));
 

@@ -83,7 +83,20 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
     let count = computed(move || drafts::count(&gate));
     let gate = t.gate.clone();
     let problem = computed(move || drafts::problem(&gate));
-    let note = element_ref();
+    let key = format!(
+        "review-{}-{}",
+        t.gate,
+        match surface {
+            Surface::Change => "change",
+            Surface::Inbox => "inbox",
+            Surface::Inspector => "inspector",
+        }
+    );
+    let note = match surface {
+        Surface::Inbox => element_ref(),
+        Surface::Inspector => crate::run_focus::focus(key.as_str()),
+        Surface::Change => crate::run_focus::in_view(key.as_str()),
+    };
     note.on_focus_in(move || {
         note.reveal(
             RevealOptions::default()
@@ -114,7 +127,7 @@ pub fn controls(t: Target, blocked: Signal<bool>, surface: Surface) -> AnyElemen
         .multiline(true)
         .value(move || review::draft(&v))
         .on_change(move |s: &str| review::set_draft(&change, s.to_owned()))
-        .disabled(move || disabled.get())
+        .readonly(move || disabled.get())
         .h(px(62.))
         .px(px(10.))
         .rounded(px(7.))

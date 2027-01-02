@@ -18,12 +18,12 @@ use nsh_core::{
 };
 use tempfile::TempDir;
 
-mod activity;
+pub(super) mod activity;
 mod change;
-mod inbox;
-mod review;
-mod route;
-mod timeline;
+pub(super) mod inbox;
+pub(super) mod review;
+pub(super) mod route;
+pub(super) mod timeline;
 
 #[component]
 pub(super) fn RunWindow() -> impl IntoElement {
@@ -128,6 +128,18 @@ pub(super) fn RunWindow() -> impl IntoElement {
                         .unwrap();
                     store::open_inbox_for_request(&req.id);
                 }),
+        );
+        commands.push(
+            MenuItem::new("Pause or resume")
+                .shortcut("mod+.")
+                .disabled(!run)
+                .on_select(store::toggle_pause_workflow_run),
+        );
+        commands.push(
+            MenuItem::new("Stop")
+                .shortcut("mod+shift+.")
+                .disabled(!run)
+                .on_select(store::stop_workflow_run),
         );
         commands.push(find_menu_item(run && activity.get()));
         set_application_menu(vec![MenuItem::submenu("View", commands)]);
@@ -242,7 +254,7 @@ fn record(run: WorkflowRunViewData) -> PersistedWorkflowRun {
     }
 }
 
-fn setup(first: WorkflowRunViewData) -> TempDir {
+pub(crate) fn setup(first: WorkflowRunViewData) -> TempDir {
     let dir = TempDir::new().unwrap();
     let db = ProjectDatabase::open(dir.path().join("factory.db")).unwrap();
     db.register_project("payments", dir.path(), "main", "")
@@ -251,7 +263,7 @@ fn setup(first: WorkflowRunViewData) -> TempDir {
     save(&db, fixture(2));
     dir
 }
-fn start(dir: &TempDir) -> App {
+pub(crate) fn start(dir: &TempDir) -> App {
     let db = dir.path().join("factory.db");
     let mut app = start_window(Root::new::<RunWindow>(|| ()), move || {
         store::init_with_database_path(&db, factory_runner::LocalRunner);
@@ -260,7 +272,7 @@ fn start(dir: &TempDir) -> App {
     app.wait_for("id:rp-headline").unwrap();
     app
 }
-fn selected(app: &App, name: &str) {
+pub(crate) fn selected(app: &App, name: &str) {
     for tab in ["story", "route", "timeline"] {
         assert_eq!(
             app.screen()
@@ -448,10 +460,10 @@ fn hidden_panel_does_not_hide_parallel_requests() {
     let dir = setup(run);
     let mut app = start(&dir);
     app.press_key("alt+mod+i").unwrap();
-    app.wait_for("id:rp-request-0").unwrap();
-    app.press("id:rp-request-1").unwrap();
+    app.wait_for("id:rp-request >> nth=0").unwrap();
+    app.press("id:rp-request >> nth=1").unwrap();
     app.wait_for("id:rp-explanation >> text:Review 1").unwrap();
-    app.press("id:rp-request-0").unwrap();
+    app.press("id:rp-request >> nth=0").unwrap();
     app.wait_for("id:rp-explanation >> text:Review 0").unwrap();
 }
 
@@ -631,7 +643,7 @@ fn silence_before_work_agent_silence_and_a_storage_hold_are_distinct() {
     assert_eq!(call_name(&app), "The disk is full, Step 1");
 }
 
-fn in_progress() -> WorkflowRunViewData {
+pub(crate) fn in_progress() -> WorkflowRunViewData {
     let mut run = fixture(1);
     run.execution_state = RunExecutionState::Running;
     let first = &mut run.steps[0];
@@ -642,7 +654,7 @@ fn in_progress() -> WorkflowRunViewData {
     run
 }
 
-fn refresh(app: &mut App, dir: &TempDir, run: WorkflowRunViewData) {
+pub(crate) fn refresh(app: &mut App, dir: &TempDir, run: WorkflowRunViewData) {
     save(
         &ProjectDatabase::open(dir.path().join("factory.db")).unwrap(),
         run,
@@ -693,7 +705,7 @@ fn questions_and_gates_keep_the_draft_and_its_recipient() {
         Some("Check totalsx")
     );
     app.wait_for("id:wf-run-suggestion-0-0").unwrap();
-    app.press("id:rp-request-1").unwrap();
+    app.press("id:rp-request >> nth=1").unwrap();
     app.wait_for("id:rp-explanation >> text:Review a patch")
         .unwrap();
     app.wait_for("Tell Reader something while it works")
@@ -743,7 +755,7 @@ fn modules_follow_the_selected_step_and_remain_available_at_narrow_widths() {
     app.press("id:wf-tab-module-acme-insights-coverage")
         .unwrap();
     app.wait_for("Coverage at Read the issue").unwrap();
-    app.press("id:rp-request-0").unwrap();
+    app.press("id:rp-request >> nth=0").unwrap();
     app.wait_for("Notes on Read changes").unwrap();
     app.wait_for("Coverage at Read changes").unwrap();
     app.press_key("mod+4").unwrap();
@@ -836,7 +848,7 @@ states:
     assert!(page.parts.iter().any(|part| part.text == "checked"));
 }
 
-fn story_fixture() -> WorkflowRunViewData {
+pub(crate) fn story_fixture() -> WorkflowRunViewData {
     use factory_workflows::{
         catalog::{Catalog, builtins},
         chart::diagram::Diagram,

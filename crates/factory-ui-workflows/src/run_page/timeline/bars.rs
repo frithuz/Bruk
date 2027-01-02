@@ -177,7 +177,7 @@ pub(super) fn plot(board: Board, row: ReadSignal<Row>) -> View {
 
 fn button_for(board: Board, b: ReadSignal<Item>) -> impl IntoElement {
     let Key { visit, interval } = b.with_untracked(|i| i.bar.key.clone());
-    let anchor = focus(format!("time-{visit:?}-{interval}").as_str());
+    let anchor = in_view(format!("time-{visit:?}-{interval}").as_str());
     anchor.on_focus_in(move || reveal(anchor));
     let id = visit.clone();
     let selected = computed(move || board.selected(&id));

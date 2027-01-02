@@ -100,7 +100,7 @@ fn caption(board: Board, i: usize, item: ReadSignal<Item>, rect: Memo<Rect>) -> 
         .justify_center()
         .child(dynamic(move || {
             if let Some(id) = target.get() {
-                let anchor = focus(format!("route-note-{i}-{id}").as_str());
+                let anchor = in_view(format!("route-note-{i}-{id}").as_str());
                 anchor.on_focus_in(move || reveal(anchor));
                 button()
                     .test_id("rp-route-jump")
@@ -165,7 +165,7 @@ fn group(board: Board, k: usize, item: ReadSignal<Item>, rect: Memo<Rect>) -> An
             .child(title.role(AccessibilityRole::Header))
             .into_element();
     }
-    let anchor = focus(format!("lanes-{path}").as_str());
+    let anchor = in_view(format!("lanes-{path}").as_str());
     anchor.on_focus_in(move || reveal(anchor));
     row.child(
         button()
@@ -353,7 +353,7 @@ fn icon(state: State) -> AnyElement {
 }
 fn stop(board: Board, id: usize, item: ReadSignal<Item>, rect: Memo<Rect>) -> impl IntoElement {
     let page = board.page;
-    let anchor = focus(format!("route-stop-{id}").as_str());
+    let anchor = in_view(format!("route-stop-{id}").as_str());
     anchor.on_focus_in(move || {
         board.pin(id);
         board.focused.set(Some(id));

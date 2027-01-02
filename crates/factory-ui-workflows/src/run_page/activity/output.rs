@@ -84,12 +84,12 @@ fn message(value: String, markdown: bool) -> AnyElement {
     col.into_element()
 }
 
-pub(super) fn details(page: Page, i: usize, key: Memo<Option<EntryKey>>) -> AnyElement {
+pub(super) fn details(page: Page, i: Address, key: Memo<Option<EntryKey>>) -> AnyElement {
     let run = page.id.get_untracked();
     let changed = computed(move || {
         page.description.with(|d| {
             page.run.with(|r| {
-                let e = d.entries.get(i)?.get(r)?;
+                let e = d.entries.get(i.get()?)?.get(r)?;
                 (!matches!(e, Entry::ToolCall { .. })).then(|| {
                     (
                         e.record().map(|m| m.updated),
@@ -108,7 +108,7 @@ pub(super) fn details(page: Page, i: usize, key: Memo<Option<EntryKey>>) -> AnyE
         let _ = changed.get();
         page.description.with_untracked(|d| {
             page.run.with_untracked(|r| {
-                let loc = d.entries.get(i)?;
+                let loc = d.entries.get(i.get_untracked()?)?;
                 let e = loc.get(r)?;
                 let shell = r
                     .steps
@@ -168,7 +168,7 @@ pub(super) fn details(page: Page, i: usize, key: Memo<Option<EntryKey>>) -> AnyE
         .into_element()
 }
 
-fn preview(page: Page, i: usize) -> impl IntoElement {
+fn preview(page: Page, i: Address) -> impl IntoElement {
     dynamic(move || {
         page.description.with(|d| {
             page.run.with(|r| {
@@ -176,7 +176,7 @@ fn preview(page: Page, i: usize) -> impl IntoElement {
                     target,
                     output_lines,
                     ..
-                } = d.entries.get(i)?.get(r)?
+                } = d.entries.get(i.get()?)?.get(r)?
                 else {
                     return None;
                 };
@@ -210,11 +210,11 @@ fn preview(page: Page, i: usize) -> impl IntoElement {
     })
 }
 
-fn tools(page: Page, i: usize) -> impl IntoElement {
+fn tools(page: Page, i: Address) -> impl IntoElement {
     let info = computed(move || {
         page.description.with(|d| {
             page.run.with(|r| {
-                let entry = d.entries.get(i)?.get(r)?;
+                let entry = d.entries.get(i.get()?)?.get(r)?;
                 let record = entry.record()?;
                 let mut facts = Vec::new();
                 if let Some(code) = record.exit_code {
@@ -239,7 +239,7 @@ fn tools(page: Page, i: usize) -> impl IntoElement {
     )
 }
 
-fn tool(page: Page, i: usize, run: &str, id: Option<EntryId>, command: bool) -> AnyElement {
+fn tool(page: Page, i: Address, run: &str, id: Option<EntryId>, command: bool) -> AnyElement {
     let col = view().min_w(px(0.)).gap(px(6.)).child(tools(page, i));
     let Some(id) = id else {
         return col
@@ -251,7 +251,7 @@ fn tool(page: Page, i: usize, run: &str, id: Option<EntryId>, command: bool) -> 
     let update = computed(move || {
         page.description.with(|d| {
             page.run.with(|r| {
-                let e = d.entries.get(i)?.get(r)?;
+                let e = d.entries.get(i.get()?)?.get(r)?;
                 Some((
                     e.record()?.updated,
                     e.running(),

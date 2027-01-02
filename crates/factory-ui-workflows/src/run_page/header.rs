@@ -73,6 +73,7 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
         .child(
             control()
                 .test_id("wf-header-pause")
+                .element_ref(&focus("pause"))
                 .accessibility_label(|| {
                     Some(SharedString::from(if paused() {
                         "Resume Run"
@@ -91,6 +92,7 @@ pub(super) fn toolbar(page: Page) -> impl IntoElement {
         .child(
             control()
                 .test_id("wf-header-stop")
+                .element_ref(&focus("stop"))
                 .accessibility_label("Stop Run")
                 .disabled(|| store::active_workflow_run_state().is_terminal())
                 .on_press(store::stop_workflow_run)
@@ -225,39 +227,43 @@ pub(super) fn heading(page: Page) -> impl IntoElement {
         parts.join(" · ")
     });
     let expanded = signal(false);
-    view()
-        .test_id("rp-heading")
-        .px(px(24.))
-        .pt(px(20.))
-        .gap(px(5.))
-        .min_w(px(0.))
-        .child(
-            text(move || headline.get())
-                .test_id("rp-headline")
-                .role(AccessibilityRole::Header)
-                .shrink_and_wrap()
-                .text_size(px(27.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(palette::text_primary()),
-        )
-        .child(when(
-            move || context.with(|s| !s.is_empty()),
-            move || {
-                button()
-                    .test_id("rp-context")
-                    .accessibility_label(move || Some(SharedString::from(context.get())))
-                    .on_press(move || expanded.update(|v| *v = !*v))
-                    .min_w(px(0.))
-                    .items_start()
-                    .child(
-                        text(move || context.get())
-                            .test_id("rp-context-text")
-                            .shrink_and_wrap()
-                            .number_of_lines(move || if expanded.get() { 0u32 } else { 2 })
-                            .text_size(px(13.5))
-                            .text_color(palette::text_secondary()),
-                    )
-            },
-        ))
-        .child(latest::line(page))
+    scroll().max_h(relative(0.44)).min_w(px(0.)).child(
+        view()
+            .test_id("rp-heading")
+            .px(px(24.))
+            .pt(px(12.))
+            .gap(px(5.))
+            .min_w(px(0.))
+            .child(
+                text(move || headline.get())
+                    .test_id("rp-headline")
+                    .role(AccessibilityRole::Header)
+                    .shrink_and_wrap()
+                    .text_size(px(27.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette::text_primary()),
+            )
+            .child(when(
+                move || context.with(|s| !s.is_empty()),
+                move || {
+                    button()
+                        .test_id("rp-context")
+                        .element_ref(&focus("context"))
+                        .accessibility_label(move || Some(SharedString::from(context.get())))
+                        .on_press(move || expanded.update(|v| *v = !*v))
+                        .min_w(px(0.))
+                        .items_start()
+                        .child(
+                            text(move || context.get())
+                                .test_id("rp-context-text")
+                                .shrink_and_wrap()
+                                .number_of_lines(move || if expanded.get() { 0u32 } else { 2 })
+                                .text_size(px(13.5))
+                                .text_color(palette::text_secondary()),
+                        )
+                },
+            ))
+            .child(toolbar(page))
+            .child(latest::line(page)),
+    )
 }

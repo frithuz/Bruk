@@ -11,7 +11,7 @@ mod agent_editor;
 mod artifacts;
 mod pending_settings;
 mod recovery;
-mod review_notes;
+pub(super) mod review_notes;
 mod version_pins;
 
 use std::{
@@ -11014,6 +11014,26 @@ fn pausing_all_work_preserves_the_queue_owner_and_refills_once_after_restart() {
 
 #[test]
 fn direct_run_page_sends_a_live_question_round_once() {
+    with_question(|app| {
+        app.tab_to("id:rp-right-now-step");
+        app.press_key("space").unwrap();
+        app.press_key("x").unwrap();
+        assert_eq!(
+            app.screen().input_text("id:wf-run-answer-0").unwrap(),
+            Some("x")
+        );
+        app.press("id:wf-run-suggestion-0-0").unwrap();
+        app.press_key("mod+2").unwrap();
+        app.press_key("mod+3").unwrap();
+        assert_eq!(
+            app.screen().input_text("id:wf-run-answer-0").unwrap(),
+            Some("main")
+        );
+        app.press("id:wf-run-send-answers").unwrap();
+    });
+}
+
+pub(super) fn with_question(answer: impl FnOnce(&mut App)) {
     let fake = Fake::ready();
     let _modules = with_fake(&fake);
     let temp = TempDir::new().unwrap();
@@ -11055,21 +11075,7 @@ states:
     );
     app.wait_for_within("id:wf-run-suggestion-0-0", WAIT)
         .unwrap();
-    app.tab_to("id:rp-right-now-step");
-    app.press_key("space").unwrap();
-    app.press_key("x").unwrap();
-    assert_eq!(
-        app.screen().input_text("id:wf-run-answer-0").unwrap(),
-        Some("x")
-    );
-    app.press("id:wf-run-suggestion-0-0").unwrap();
-    app.press_key("mod+2").unwrap();
-    app.press_key("mod+3").unwrap();
-    assert_eq!(
-        app.screen().input_text("id:wf-run-answer-0").unwrap(),
-        Some("main")
-    );
-    app.press("id:wf-run-send-answers").unwrap();
+    answer(&mut app);
     wait_for_run_saved(&mut app, 1, factory_workflows::RunExecutionState::Succeeded);
     let seen = responses.lock().unwrap();
     assert_eq!(seen.len(), 1);
@@ -11114,7 +11120,7 @@ states:
     app.wait_for("id:rp-heading >> text:Your help is needed with setup")
         .unwrap();
     app.press_key("mod+2").unwrap();
-    app.press("id:rp-request-0").unwrap();
+    app.press("id:rp-request >> nth=0").unwrap();
     app.wait_for("id:wf-inspector-panel >> id:wf-mcp-gate")
         .unwrap();
     app.press("id:wf-mcp-start-without").unwrap();
@@ -11220,4 +11226,57 @@ states:
     ] {
         assert!(text.contains(marker), "missing {marker}");
     }
+}
+
+pub(super) fn with_child_result(test: impl FnOnce(&mut App, &dyn Fn())) {
+    let fake = Fake::ready();
+    let _modules = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("project");
+    add_agents(
+        &temp.path().join("factory.db"),
+        &[AgentProviderId::from_static("claude")],
+    );
+    init_repo(&repo);
+    write_lead_agents(&repo);
+    write_delegate_workflow(&repo);
+    let workflow = std::fs::read_to_string(repo.join(".agents/bruk/workflows/delegate.yaml"))
+        .unwrap()
+        .replace("id: delegate", "id: release")
+        .replace("name: Delegate", "name: Release");
+    fake.script(|turn| {
+        if turn.text == "Inspect changes." {
+            turn.emit(AgentEvent::ToolCallStarted(
+                ToolCall::new("scan", "Child results", ToolKind::Read)
+                    .with_status(ToolCallStatus::InProgress),
+            ));
+            turn.hold();
+            let result = format!(
+                "first\n{}\nmiddle\n{}\nlast\n",
+                "a".repeat(1_100_000),
+                "b".repeat(1_100_000)
+            );
+            turn.emit(AgentEvent::ToolCallUpdated(
+                ToolCallUpdate::new("scan")
+                    .with_output_text(result)
+                    .with_status(ToolCallStatus::Completed),
+            ));
+            turn.reply("Checked the changes.");
+        } else {
+            let mut bruk = turn.bruk();
+            let id = bruk.delegate("Inspect changes.");
+            turn.fake.wait_until(WAIT, None, |s| s.turn_held);
+            for i in 0..100 {
+                turn.emit(AgentEvent::ToolCallStarted(
+                    ToolCall::new(format!("file-{i}"), format!("File {i}"), ToolKind::Read)
+                        .with_status(ToolCallStatus::Completed),
+                ));
+            }
+            bruk.wait(&[&id]);
+            turn.reply("All checked.");
+        }
+        done()
+    });
+    let mut app = crate::run_page::launch(&temp, &workflow);
+    test(&mut app, &|| fake.state().release_turn = true);
 }

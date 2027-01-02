@@ -15,8 +15,16 @@ pub(super) fn link(
     action: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     let title = title.into();
+    link_text(move || title.clone(), action)
+}
+
+fn link_text(
+    title: impl Fn() -> String + Clone + 'static,
+    action: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let label = title.clone();
     button()
-        .accessibility_label(title.clone())
+        .accessibility_label(move || Some(SharedString::from(label())))
         .on_press(action)
         .self_start()
         .max_w(relative(1.))
@@ -324,46 +332,67 @@ pub(super) fn duration(ms: u64) -> String {
     }
 }
 
+pub(super) fn details_heading() -> View {
+    let anchor = focus("step-details");
+    anchor.on_focus_in(move || reveal(anchor));
+    view()
+        .test_id("rp-step-details")
+        .element_ref(&anchor)
+        .role(AccessibilityRole::Header)
+        .focusable(true)
+        .focus_visible(factory_ui_common::controls::focus_ring)
+        .min_w(px(0.))
+        .rounded(px(5.))
+}
+
+fn title(f: &Facts) -> View {
+    if f.title.is_empty() {
+        return view().child(label("Step details"));
+    }
+    let mut title = view().min_w(px(0.)).gap(px(5.));
+    if !f.status.is_empty() {
+        let (color, icon) = if f.good {
+            (
+                palette::success_text(),
+                icons::check(palette::success_text()),
+            )
+        } else if f.problem {
+            (
+                palette::destructive_text(),
+                icons::alert_circle(palette::destructive_text()),
+            )
+        } else if f.status == "Waiting" {
+            (
+                palette::warning_text(),
+                icons::shield_approval(palette::warning_text()),
+            )
+        } else {
+            (
+                palette::accent_text(),
+                icons::clock_progress(14., palette::accent_text()),
+            )
+        };
+        title = title.child(
+            view()
+                .gap(px(5.))
+                .flex_row()
+                .items_center()
+                .child(view().accessibility_elements_hidden(true).child(icon))
+                .child(label(f.status.clone()).text_color(color)),
+        );
+    }
+    title = title.child(
+        label(f.title.clone())
+            .test_id("rp-selection-title")
+            .text_size(px(18.)),
+    );
+    title
+}
+
 fn summary(f: &Facts, show_routes: bool) -> AnyElement {
-    let mut col = view().test_id("rp-explanation").gap(px(14.)).min_w(px(0.));
+    let mut col = view().gap(px(14.)).min_w(px(0.));
     if !f.title.is_empty() {
         let mut title = view().min_w(px(0.)).gap(px(5.));
-        if !f.status.is_empty() {
-            let (color, icon) = if f.good {
-                (
-                    palette::success_text(),
-                    icons::check(palette::success_text()),
-                )
-            } else if f.problem {
-                (
-                    palette::destructive_text(),
-                    icons::alert_circle(palette::destructive_text()),
-                )
-            } else if f.status == "Waiting" {
-                (
-                    palette::warning_text(),
-                    icons::shield_approval(palette::warning_text()),
-                )
-            } else {
-                (
-                    palette::accent_text(),
-                    icons::clock_progress(14., palette::accent_text()),
-                )
-            };
-            title = title.child(
-                view()
-                    .gap(px(5.))
-                    .flex_row()
-                    .items_center()
-                    .child(icon)
-                    .child(label(f.status.clone()).text_color(color)),
-            );
-        }
-        title = title.child(
-            label(f.title.clone())
-                .test_id("rp-selection-title")
-                .text_size(px(18.)),
-        );
         for line in &f.description {
             title = title.child(body(line.clone()))
         }
@@ -608,9 +637,23 @@ fn step_panel(page: Page, id: &str) -> impl IntoElement + use<> {
         .child(
             remembered_scroll(id, "inspector").child(
                 view()
+                    .test_id("rp-explanation")
                     .min_w(px(0.))
                     .p(px(16.))
                     .gap(px(14.))
+                    .child(
+                        details_heading()
+                            .label(move || {
+                                facts.with(|f| {
+                                    if f.title.is_empty() {
+                                        "Step details".to_string()
+                                    } else {
+                                        format!("Step details, {}, {}", f.title, f.status)
+                                    }
+                                })
+                            })
+                            .child(dynamic(move || facts.with(title))),
+                    )
                     .child(when(
                         move || page.selection.with(Option::is_some),
                         || {
@@ -630,6 +673,46 @@ fn step_panel(page: Page, id: &str) -> impl IntoElement + use<> {
         )
 }
 
+/// Keep a request under the keyboard while its neighbors change.
+/// If it closes, move to another request without selecting or
+/// answering it. The same rule applies to the Timeline action band.
+#[derive(Clone, Copy)]
+pub(super) struct RequestFocus(Signal<Option<String>>);
+
+impl RequestFocus {
+    pub(super) fn watch(keys: impl Fn() -> Vec<String> + 'static) -> Self {
+        let active = signal(None::<String>);
+        effect(move || {
+            let keys = keys();
+            if let Some(old) = active.get_untracked()
+                && !keys.contains(&old)
+                && nav::arrival().2.is_none()
+            {
+                active.set(None);
+                let next = keys
+                    .into_iter()
+                    .next()
+                    .map(nav::Focus::Named)
+                    .unwrap_or_else(|| {
+                        nsh_core::element::untracked(|| nav::start_of(&nav::screen()))
+                    });
+                nav::request_focus(next);
+            }
+        });
+        Self(active)
+    }
+
+    pub(super) fn anchor(self, key: String) -> ElementRef {
+        let anchor = in_view(key.as_str());
+        anchor.on_focus_in(move || {
+            self.0.set(Some(key.clone()));
+            reveal(anchor);
+        });
+        anchor.on_focus_out(move || self.0.set(None));
+        anchor
+    }
+}
+
 /// Requests must remain reachable independently of inspector visibility.
 /// Include concurrent jobs here too so following live work is a choice.
 pub(super) fn requests(page: Page) -> impl IntoElement {
@@ -645,6 +728,18 @@ pub(super) fn requests(page: Page) -> impl IntoElement {
                         label += &format!(" · {}", v.title);
                         requested.push(v.row);
                     }
+                    // An active try can start waiting without changing
+                    // its place under the keyboard. A try may have several
+                    // independent permission prompts at once.
+                    let key = match v {
+                        Some(v) if request.kind != RequestKind::Permission => {
+                            format!("job-{:?}", v.id)
+                        }
+                        _ => format!(
+                            "request-{:?}-{:?}-{:?}-{}",
+                            request.kind, request.row, request.id, request.path
+                        ),
+                    };
                     let select = match (request.kind, request.id) {
                         (RequestKind::Review, Some(gate)) => Selection::Gate(gate),
                         _ => v
@@ -653,17 +748,26 @@ pub(super) fn requests(page: Page) -> impl IntoElement {
                     };
                     // The Timeline has a per-occurrence action band.
                     if page.screen.get() != Screen::Main(Main::Timeline) {
-                        buttons.push((label, select));
+                        buttons.push((key, label, select));
                     }
                 }
                 let other = d
                     .visits
                     .iter()
-                    .filter(|v| live(v.status) && !requested.contains(&v.row))
+                    .filter(|v| {
+                        live(v.status)
+                            && !requested.contains(&v.row)
+                            && !r
+                                .steps
+                                .get(v.row)
+                                .and_then(|s| s.gate_id.as_ref())
+                                .is_some_and(|id| r.facts.queued_reviews.contains_key(id))
+                    })
                     .collect::<Vec<_>>();
                 if buttons.len() + other.len() > 1 {
                     buttons.extend(other.into_iter().map(|v| {
                         (
+                            format!("job-{:?}", v.id),
                             format!("{} · {}", v.label(), v.title),
                             Selection::Visit(v.id.clone()),
                         )
@@ -673,34 +777,41 @@ pub(super) fn requests(page: Page) -> impl IntoElement {
             })
         })
     });
-    dynamic(move || {
-        let choices = choices.get();
-        if choices.is_empty() {
-            return None;
-        }
-        let mut items = view()
-            .test_id("rp-requests")
-            .gap(px(8.))
-            .min_w(px(0.))
-            .flex_row()
-            .flex_wrap()
-            .px(px(18.))
-            .py(px(4.));
-        for (i, (title, to)) in choices.into_iter().enumerate() {
-            items = items.child(
-                link(title, move || {
-                    if matches!(page.screen.get_untracked(), Screen::Changes(_)) {
-                        if let Selection::Gate(id) = &to {
-                            nav::open(Screen::Changes(Some(id.clone())));
-                            return;
-                        }
-                        nav::open(Screen::Main(nav::main_view()));
-                    }
-                    nav::inspect(to.clone())
-                })
-                .test_id(&format!("rp-request-{i}")),
-            );
-        }
-        Some(items)
-    })
+    let active = RequestFocus::watch(move || {
+        choices.with(|v| v.iter().map(|(k, _, _)| k.clone()).collect())
+    });
+    when(
+        move || choices.with(|v| !v.is_empty()),
+        move || {
+            view()
+                .test_id("rp-requests")
+                .gap(px(8.))
+                .min_w(px(0.))
+                .flex_row()
+                .flex_wrap()
+                .px(px(18.))
+                .py(px(4.))
+                .child(each(
+                    move || choices.get(),
+                    |(k, _, _)| k.clone(),
+                    move |item, _| {
+                        let anchor = active.anchor(item.with_untracked(|(key, _, _)| key.clone()));
+                        let title = move || item.with(|(_, label, _)| label.clone());
+                        link_text(title, move || {
+                            let to = item.with_untracked(|(_, _, to)| to.clone());
+                            if matches!(page.screen.get_untracked(), Screen::Changes(_)) {
+                                if let Selection::Gate(id) = to {
+                                    nav::open(Screen::Changes(Some(id)));
+                                    return;
+                                }
+                                nav::open(Screen::Main(nav::main_view()));
+                            }
+                            nav::inspect(to)
+                        })
+                        .element_ref(&anchor)
+                        .test_id("rp-request")
+                    },
+                ))
+        },
+    )
 }

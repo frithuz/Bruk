@@ -249,7 +249,7 @@ fn part(board: Board, name: String) -> View {
             "Show stops"
         }
     };
-    let anchor = focus(format!("part-{name}").as_str());
+    let anchor = in_view(format!("part-{name}").as_str());
     let pin = name.clone();
     anchor.on_focus_in(move || {
         board.heading.set(Some(anchor));

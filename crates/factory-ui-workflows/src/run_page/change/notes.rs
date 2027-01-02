@@ -46,7 +46,7 @@ pub(super) fn editor(ctx: Context, section: Section) -> impl IntoElement {
     });
     let anchor = |suffix| {
         let name = section.with(|s| ctx.key(&format!("note-{}-{suffix}", s.id)));
-        let a = focus(name.as_str());
+        let a = in_view(name.as_str());
         a.on_focus_in(move || reveal(a));
         a
     };

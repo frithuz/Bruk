@@ -138,7 +138,7 @@ fn section(
     }
     for (entry, command) in &part.commands {
         let entry = entry.clone();
-        let anchor = focus(ctx.key(&format!("command-{entry:?}")).as_str());
+        let anchor = in_view(ctx.key(&format!("command-{entry:?}")).as_str());
         anchor.on_focus_in(move || reveal(anchor));
         heading = heading.child(
             inspector::link(format!("Command · {command}"), move || {
@@ -161,7 +161,7 @@ fn message(ctx: Context, key: &str, v: &DescriptionBy) -> View {
     // Until the first native text layout, keep expansion available.
     let long = signal(true);
     let multiline = v.message.lines().count() > 3;
-    let anchor = focus(ctx.key(&key).as_str());
+    let anchor = in_view(ctx.key(&key).as_str());
     anchor.on_focus_in(move || reveal(anchor));
     let label = move || if open.get() { "Show less" } else { "Read all" };
     view()
@@ -215,7 +215,7 @@ fn toggle_all(ctx: Context, change: &Change, files: Vec<Signal<bool>>) -> impl I
             "Collapse all"
         }
     };
-    let anchor = focus(ctx.key(&format!("toggle-all-{:?}", change.lane)).as_str());
+    let anchor = in_view(ctx.key(&format!("toggle-all-{:?}", change.lane)).as_str());
     anchor.on_focus_in(move || reveal(anchor));
     button()
         .test_id("rp-toggle-files")
@@ -263,7 +263,7 @@ fn file(
     }
     let key = format!("{key}-{}", f.version);
     let anchor = |name| {
-        let anchor = focus(ctx.key(&format!("{name}-{key}")).as_str());
+        let anchor = in_view(ctx.key(&format!("{name}-{key}")).as_str());
         anchor.on_focus_in(move || reveal(anchor));
         anchor
     };

@@ -68,6 +68,8 @@ pub const BUILTIN_SHORTCUTS: &[&str] = &[
     "mod+3",
     "mod+4",
     "mod+5",
+    "alt+mod+left",
+    "alt+mod+right",
     "ctrl+cmd+f",
     // Project
     "mod+0",
@@ -695,6 +697,20 @@ mod tests {
     fn every_builtin_shortcut_is_one_bruk_can_read() {
         for shortcut in BUILTIN_SHORTCUTS {
             assert!(keystroke(shortcut).is_some(), "{shortcut}");
+        }
+    }
+
+    #[test]
+    fn all_run_actions_win_against_module_aliases() {
+        let mut keys = crate::run_page::COMMANDS
+            .into_iter()
+            .chain(crate::run_page::FOCUS_COMMANDS)
+            .map(|c| c.shortcut)
+            .collect::<Vec<_>>();
+        keys.extend(["cmd+f", "cmd+enter", "cmd+.", "shift+cmd+.", "option+cmd+i"]);
+        for key in keys {
+            let resolved = resolve_commands(&[chrome("acme.run", &[("review", Some(key))])]);
+            assert!(resolved[0].shortcut.is_none(), "{key}");
         }
     }
 

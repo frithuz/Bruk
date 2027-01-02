@@ -53,7 +53,7 @@ pub(super) fn finish(
     );
     run.steps[row].status = status;
 }
-fn busy() -> WorkflowRunViewData {
+pub(crate) fn busy() -> WorkflowRunViewData {
     let mut run = in_progress();
     run.facts.task = Some("Make totals balance".into());
     run.steps[0].agent.provider = "Codex".into();

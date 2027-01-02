@@ -2795,6 +2795,7 @@ pub(super) fn composer(
                 .child(
                     input(label)
                         .test_id("wf-run-steer-input")
+                        .element_ref(&factory_ui_common::run_focus::focus("steer"))
                         .value(move || steer_draft.get())
                         .on_change(move |value: &str| steer_draft.set(value.to_owned()))
                         .on_submit(move |_: &str| submit())

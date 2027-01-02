@@ -52,7 +52,7 @@ pub(super) fn section(board: Board) -> impl IntoElement {
 
 fn row(board: Board, r: ReadSignal<Other>) -> impl IntoElement {
     let id = r.with_untracked(|r| r.id.clone());
-    let anchor = focus(nav::Focus::OtherRun(id.clone()));
+    let anchor = in_view(nav::Focus::OtherRun(id.clone()));
     anchor.on_focus_in(move || reveal(anchor));
     let comparable = computed(move || {
         board.time.with(|t| {

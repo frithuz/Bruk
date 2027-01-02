@@ -15,7 +15,6 @@ struct Review {
     choices: Vec<GateChoice>,
     target: Option<store::review::Target>,
     snapshot: bool,
-    changed: bool,
     answered: bool,
 }
 
@@ -30,13 +29,6 @@ impl Review {
                 && (!state.is_held() || store::workflow_run_waiting_review_steps().contains(&row));
             let changes = &run.facts.changes;
             let snapshot = step.gate_id.as_ref().and_then(|key| changes.gates.get(key));
-            let changed = snapshot.is_some_and(|s| {
-                let latest = match &s.lane {
-                    Some(path) => changes.lanes.get(path),
-                    None => changes.latest.as_ref(),
-                };
-                latest.is_some_and(|latest| latest.key != s.key)
-            });
             Some(Self {
                 run: page.id.get(),
                 row,
@@ -55,7 +47,6 @@ impl Review {
                             d.at_row(row)
                                 .is_some_and(|v| v.consequence.choice.is_some())
                         })),
-                changed,
             })
         })
     }
@@ -77,15 +68,33 @@ impl Review {
                 .element_ref(&anchor)
                 .test_id("rp-look"),
             );
-            if self.changed {
-                area = area
-                    .child(inspector::body(
-                        "Work continued after this review was requested.",
-                    ))
-                    .child(inspector::link("See later changes", || {
-                        nav::open(Screen::Changes(None))
-                    }));
-            }
+            let id = self.gate.clone();
+            area = area.child(when(
+                move || {
+                    nav::Active.with(|run| {
+                        let changes = &run.facts.changes;
+                        let snapshot = id.as_ref().and_then(|key| changes.gates.get(key));
+                        snapshot.is_some_and(|s| {
+                            let latest = match &s.lane {
+                                Some(path) => changes.lanes.get(path),
+                                None => changes.latest.as_ref(),
+                            };
+                            latest.is_some_and(|latest| latest.key != s.key)
+                        })
+                    })
+                },
+                || {
+                    view()
+                        .gap(px(8.))
+                        .min_w(px(0.))
+                        .child(inspector::body(
+                            "Work continued after this review was requested.",
+                        ))
+                        .child(inspector::link("See later changes", || {
+                            nav::open(Screen::Changes(None))
+                        }))
+                },
+            ));
         }
         area = area.child(factory_ui_common::artifacts::panel(
             store::artifacts::Source::Step {
@@ -135,6 +144,27 @@ impl Review {
     }
 }
 
+/// Watch from outside the changing controls. Only move focus when
+/// the decision under the keyboard disappears, never on a background
+/// answer while the operator is working elsewhere.
+fn decision_area(shown: Memo<Option<Review>>, surface: Surface) -> View {
+    let anchor = element_ref();
+    let inside = signal(false);
+    anchor.on_focus_in(move || inside.set(true));
+    anchor.on_focus_out(move || inside.set(false));
+    effect(move || {
+        let available = shown.with(|r| r.as_ref().is_some_and(|r| r.pending && r.target.is_some()));
+        if !available && inside.get_untracked() && nav::arrival().2.is_none() {
+            nav::request_focus(nav::Focus::from(if surface == Surface::Change {
+                "decision"
+            } else {
+                "step-details"
+            }));
+        }
+    });
+    view().min_w(px(0.)).element_ref(&anchor)
+}
+
 pub(super) fn requests(page: Page, row: Memo<Option<usize>>) -> impl IntoElement {
     let review = computed(move || Review::new(page, row.get()?));
     let start = computed(move || {
@@ -149,7 +179,7 @@ pub(super) fn requests(page: Page, row: Memo<Option<usize>>) -> impl IntoElement
         page.run
             .with(|run| run.steps.get(row.get()?)?.next_callout.clone())
     });
-    view()
+    decision_area(review, Surface::Inspector)
         .gap(px(8.))
         .child(dynamic(move || {
             start.with(|gate| {
@@ -179,15 +209,12 @@ pub(super) fn decision(page: Page, gate: &str, surface: Surface) -> impl IntoEle
                 .iter()
                 .position(|s| s.gate_id.as_ref() == Some(&gate))
         })?;
-        let mut review = Review::new(page, row)?;
-        // Later checkout updates don't affect the controls or their caret.
-        review.changed = false;
-        Some(review)
+        Review::new(page, row)
     });
-    dynamic(move || {
+    decision_area(shown, surface).child(dynamic(move || {
         match shown.get() {
         Some(r) => r.render(Some(surface)),
         None => inspector::body("This review is unavailable. Check Inbox for the current request or start a new run for a fresh review.").into_element(),
     }
-    })
+    }))
 }

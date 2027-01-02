@@ -23,6 +23,11 @@ pub(super) fn index(description: Memo<Arc<Description>>) -> Memo<Arc<Vec<Row>>> 
     })
 }
 
+/// Flattening a new child message can shift every subsequent entry
+/// in the description. Keep the control keyed to the entry and only
+/// update its address, even if its visual position stays the same.
+type Address = Memo<Option<usize>>;
+
 #[derive(Clone, Copy)]
 struct Log {
     page: Page,
@@ -110,7 +115,7 @@ impl Log {
             expanded: signal(expanded),
         }
     }
-    fn keyboard(self, anchor: ElementRef, entry: Option<usize>) {
+    fn keyboard(self, anchor: ElementRef, entry: Option<Address>) {
         use nsh_core::element::{KeyOptions, on_key_with};
         let active = signal(false);
         anchor.on_focus_in(move || active.set(true));
@@ -127,7 +132,7 @@ impl Log {
                         for_focus: true,
                         ..Default::default()
                     },
-                    move |_| self.seek(entry, key),
+                    move |_| self.seek(entry.and_then(|at| at.get_untracked()), key),
                 );
             }
         });
@@ -224,10 +229,10 @@ impl Log {
             self.list.scroll_to_end(false);
         }
     }
-    fn render(self, row: Row) -> AnyElement {
+    fn render(self, row: Row, address: Address) -> AnyElement {
         let page = self.page;
         match row {
-            Row::Entry(i) => entry(self, i).into_element(),
+            Row::Entry(_) => entry(self, address).into_element(),
             Row::Heading(i) => dynamic(move || {
                 page.description.with(|d| {
                     page.run.with(|r| {
@@ -394,11 +399,11 @@ fn files(page: Page, attempt: String) -> impl IntoElement {
         ))
 }
 
-fn entry(log: Log, i: usize) -> impl IntoElement {
+fn entry(log: Log, i: Address) -> impl IntoElement {
     let page = log.page;
     let key = computed(move || {
         page.description
-            .with(|d| d.entries.get(i).map(|e| e.key.clone()))
+            .with(|d| d.entries.get(i.get()?).map(|e| e.key.clone()))
     });
     let open = computed(move || {
         key.with(|key| {
@@ -408,21 +413,23 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
     });
     let line = computed(move || {
         page.description
-            .with(|d| page.run.with(|r| Line::new(r, d.entries.get(i)?)))
+            .with(|d| page.run.with(|r| Line::new(r, d.entries.get(i.get()?)?)))
             .unwrap_or_default()
     });
     let hit = computed(move || {
         log.filters.with(|f| {
             page.description.with(|d| {
                 page.run.with(|r| {
-                    line.with(|l| find::Hit::new(d.entries.get(i)?.get(r)?, &l.owner, &f.query))
+                    line.with(|l| {
+                        find::Hit::new(d.entries.get(i.get()?)?.get(r)?, &l.owner, &f.query)
+                    })
                 })
             })
         })
     });
     let anchor = key
         .get_untracked()
-        .map_or_else(element_ref, |key| focus(nav::Focus::Entry(key)));
+        .map_or_else(element_ref, |key| in_view(nav::Focus::Entry(key)));
     anchor.on_focus_in(move || {
         anchor.reveal(
             RevealOptions::default()
@@ -568,7 +575,14 @@ fn entry(log: Log, i: usize) -> impl IntoElement {
 
 pub(super) fn panel(page: Page) -> impl IntoElement {
     let log = Log::new(page);
-    nsh_core::element::on_key("escape", |_| nav::back());
+    nsh_core::element::on_key_with(
+        "escape",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::NotEditing,
+            ..Default::default()
+        },
+        |_| nav::back(),
+    );
     let list_ref = log.list;
     let (_, returning, restore) = nav::arrival();
     let heading = focus("log-heading");
@@ -591,6 +605,25 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
         });
     }
     log.save_scroll();
+    let reading = signal(false);
+    list_ref.on_focus_in(move || reading.set(true));
+    list_ref.on_focus_out(move || reading.set(false));
+    // A completion can drop the focused row from a live filter.
+    // Return to the list heading so arrows still reach the results.
+    effect(move || {
+        if log.filters.get() == nav::Filters::default() {
+            return;
+        }
+        log.rows.with(|_| ());
+        if reading.get_untracked()
+            && log.pending.with_untracked(Option::is_none)
+            && let Some(nav::Focus::Entry(key)) =
+                nav::recall(&page.id.get_untracked(), |m| m.reading.focus.clone())
+            && log.position(&nav::ActivityRow::Entry(key)).is_none()
+        {
+            nav::request_focus(nav::Focus::from("log-heading"));
+        }
+    });
     let following = signal(true);
     let more = signal(false);
     let newest = computed(move || log.newest());
@@ -611,7 +644,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
             }
             previous.set(filters);
         } else if n > old {
-            if following.get_untracked() {
+            if following.get_untracked() && !reading.get_untracked() {
                 after_answer(move || log.show_newest());
             } else {
                 more.set(true);
@@ -622,7 +655,15 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
         move || log.rows.with(|rows| rows.len()),
         move |at| {
             let row = computed(move || log.row(at.index()));
-            dynamic(move || row.get().map(|item| log.render(item)))
+            let identity = computed(move || page.description.with(|d| row.get()?.key(d)));
+            let address = computed(move || match row.get() {
+                Some(Row::Entry(i)) => Some(i),
+                _ => None,
+            });
+            dynamic(move || {
+                identity.get()?;
+                row.get_untracked().map(|item| log.render(item, address))
+            })
         },
     )
     .test_id("rp-activity-list")
@@ -698,6 +739,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
             move || {
                 inspector::link("Show new activity", move || {
                     log.show_newest();
+                    heading.focus();
                     more.set(false);
                     following.set(true);
                 })

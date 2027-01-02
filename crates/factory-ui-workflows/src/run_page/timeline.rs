@@ -274,7 +274,7 @@ fn untimed(board: Board) -> impl IntoElement {
                     |(key, _): &(VisitId, String)| key.clone(),
                     move |row, _| {
                         let id = row.with_untracked(|(id, _)| id.clone());
-                        let anchor = focus(format!("untimed-{id:?}").as_str());
+                        let anchor = in_view(format!("untimed-{id:?}").as_str());
                         anchor.on_focus_in(move || reveal(anchor));
                         let label = move || row.with(|(_, label)| label.clone());
                         let chosen = id.clone();

@@ -1,14 +1,14 @@
 use super::*;
 use crate::common::{RUN_WAIT, wait_for_run_saved};
 
-fn start_report(temp: &TempDir) -> App {
+pub(crate) fn start_report(temp: &TempDir) -> App {
     crate::agent_modules_flows::init_repo(&temp.path().join("project"));
     let mut app = launch(temp, &change::report());
     app.wait_for("id:review-row-1").unwrap();
     app
 }
 
-fn open_change(app: &mut App) {
+pub(crate) fn open_change(app: &mut App) {
     app.wait_for("id:inbox-look-at-change").unwrap();
     app.tab_to("id:inbox-look-at-change");
     app.press_key("space").unwrap();
@@ -39,7 +39,8 @@ fn back_from_activity_returns_to_the_exact_request_then_a_second_occurrence_star
         .unwrap();
     app.press("id:rp-back").unwrap();
     app.wait_for("id:rp-change-command").unwrap();
-    app.press("id:rp-change-command").unwrap();
+    app.tab_to("id:rp-change-command");
+    app.press_key("space").unwrap();
     app.wait_for("id:rp-open-entry >> text:/echo done/ >> nth=0")
         .unwrap();
     app.press_key("escape").unwrap();
@@ -55,7 +56,7 @@ fn back_from_activity_returns_to_the_exact_request_then_a_second_occurrence_star
     app.press("id:inbox-request-changes").unwrap();
     app.wait_for("id:rp-route-stop-0").unwrap();
     selected(&app, "route");
-    app.wait_for("id:rp-request-0").unwrap();
+    app.wait_for("id:rp-request >> nth=0").unwrap();
     app.press_key("mod+i").unwrap();
     app.wait_for("id:review-row-2").unwrap();
     assert_eq!(
@@ -149,7 +150,8 @@ states:
 fn concurrent_gates_do_not_take_each_others_selection_draft_or_notification() {
     let temp = TempDir::new().unwrap();
     let mut app = launch(&temp, review::PARALLEL);
-    app.wait_for("id:rp-request-1").unwrap();
+    app.wait_for("id:rp-request >> nth=1 >> text:/Your review is needed/")
+        .unwrap();
     app.press_key("mod+i").unwrap();
     app.wait_for("id:inbox-note-input").unwrap();
     let first = usize::from(app.screen().matches("id:review-row-1").unwrap());
@@ -163,8 +165,9 @@ fn concurrent_gates_do_not_take_each_others_selection_draft_or_notification() {
         .unwrap();
     app.type_text("id:change-review-note", "Later").unwrap();
     app.press("id:change-approve").unwrap();
-    app.wait_for_gone("id:rp-request-1", RUN_WAIT).unwrap();
-    app.wait_for("id:rp-request-0").unwrap();
+    app.wait_for_gone("id:rp-request >> nth=1", RUN_WAIT)
+        .unwrap();
+    app.wait_for("id:rp-request >> nth=0").unwrap();
     app.press_key("mod+i").unwrap();
     app.wait_for(&format!("id:review-row-{first}")).unwrap();
     assert_eq!(

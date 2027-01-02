@@ -89,9 +89,8 @@ impl Pending {
         }
     }
 }
-fn action(p: ReadSignal<Pending>) -> View {
-    let anchor = focus(p.with_untracked(Pending::key).as_str());
-    anchor.on_focus_in(move || reveal(anchor));
+fn action(p: ReadSignal<Pending>, active: inspector::RequestFocus) -> View {
+    let anchor = active.anchor(p.with_untracked(Pending::key));
     let label = move || p.with(Pending::button);
     view()
         .min_w(px(0.))
@@ -183,6 +182,9 @@ impl Band {
 pub(super) fn band(board: Board) -> impl IntoElement {
     let page = board.page;
     let band = computed(move || Band::read(page));
+    let active = inspector::RequestFocus::watch(move || {
+        band.with(|b| b.pending.iter().map(Pending::key).collect())
+    });
     let required = computed(move || band.with(|b| !b.pending.is_empty() || b.next.is_some()));
     let idle = computed(move || band.with(|b| b.pending.is_empty()));
     when(
@@ -232,7 +234,7 @@ pub(super) fn band(board: Board) -> impl IntoElement {
                 .child(each(
                     move || band.with(|b| b.pending.clone()),
                     Pending::key,
-                    move |p, _| action(p),
+                    move |p, _| action(p, active),
                 ))
                 .child(when(
                     move || idle.get() && required.get(),

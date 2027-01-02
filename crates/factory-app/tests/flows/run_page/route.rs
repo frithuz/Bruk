@@ -13,7 +13,7 @@ fn fix() -> WorkflowRunViewData {
     r.steps[0].title = "Read issue & plan".into();
     r
 }
-fn stop(run: &WorkflowRunViewData, job: &str) -> String {
+pub(crate) fn stop(run: &WorkflowRunViewData, job: &str) -> String {
     let p = Plan::new(run, &Description::from_view(run));
     let id = p
         .stops
@@ -80,7 +80,7 @@ fn each_stop_is_one_native_button_and_selects_the_exact_step() {
     app.wait_for("id:rp-story-scroll").unwrap();
 }
 
-fn advance(run: &mut WorkflowRunViewData, path: &str, title: &str) {
+pub(crate) fn advance(run: &mut WorkflowRunViewData, path: &str, title: &str) {
     run.steps[run.active_step_index].status = RunStepStatus::Done;
     run.active_step_index = run.steps.len();
     run.steps.push(RunStepDetail {
@@ -184,7 +184,7 @@ fn expands_seven_lanes_without_the_inspector_and_returns_focus_on_collapse() {
     assert!(app.screen().selected(&job).unwrap());
 }
 
-fn feature() -> WorkflowRunViewData {
+pub(crate) fn feature() -> WorkflowRunViewData {
     let mut run = in_progress();
     let catalog = factory_workflows::BrukCatalog::load_for_project(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
@@ -204,7 +204,7 @@ fn feature() -> WorkflowRunViewData {
     run
 }
 
-fn part(app: &App, index: usize, open: bool) {
+pub(crate) fn part(app: &App, index: usize, open: bool) {
     let selector = format!("id:rp-part-toggle >> nth={index}");
     let control = app.screen().accessibility_state(&selector).unwrap();
     assert_eq!(control.expanded, Some(open), "part {index}");

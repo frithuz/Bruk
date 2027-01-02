@@ -87,7 +87,7 @@ fn kinds(log: Log) -> impl IntoElement {
 }
 
 pub(super) fn bar(log: Log) -> impl IntoElement {
-    let find = focus("find");
+    let find = in_view("find");
     let revision = computed(nav::find_revision);
     let initial = revision.get_untracked();
     effect(move || {
@@ -132,30 +132,21 @@ pub(super) fn bar(log: Log) -> impl IntoElement {
                 .child(field("Show", 145.).child(kinds(log)))
                 .child(
                     field("Find", 155.).child(
-                        view()
+                        input("Find in Activity")
+                            .element_ref(&find)
+                            .test_id("rp-find")
+                            .placeholder("File, command or text")
+                            .value(move || log.filters.with(|f| f.query.clone()))
+                            .on_change(|s: &str| nav::filter(|f| f.query = s.to_owned()))
                             .h(px(28.))
                             .min_w(px(0.))
                             .px(px(8.))
-                            .flex_row()
-                            .items_center()
                             .bg(palette::control_bg())
                             .rounded(px(7.))
                             .border_1()
                             .border_color(palette::field_border())
-                            .focus_within(factory_ui_common::controls::focus_ring)
-                            .child(
-                                input("Find in Activity")
-                                    .element_ref(&find)
-                                    .test_id("rp-find")
-                                    .placeholder("File, command or text")
-                                    .value(move || log.filters.with(|f| f.query.clone()))
-                                    .on_change(|s: &str| nav::filter(|f| f.query = s.to_owned()))
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .bg(AdaptiveColor::TRANSPARENT)
-                                    .text_size(px(13.))
-                                    .text_color(palette::text_primary()),
-                            ),
+                            .text_size(px(13.))
+                            .text_color(palette::text_primary()),
                     ),
                 ),
         )
