@@ -9,6 +9,10 @@ setup() {
   cd "$root"
   cp Cargo.toml Cargo.lock rust-toolchain.toml deny.toml nsh.json build-channel channels.json "$work"
   cp -R .cargo .config assets crates man protocol scripts "$work"
+  # The desktop flow binary embeds the project workflow, composite and
+  # snapshot script even when nextest selects only the manual tests.
+  mkdir "$work/.agents"
+  cp -R .agents/bruk "$work/.agents/"
   # The desktop embeds files from examples. Leave the standalone module's
   # build outputs and vendored dependencies in the original checkout.
   set -o pipefail
