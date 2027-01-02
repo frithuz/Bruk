@@ -11,6 +11,7 @@ use factory_workflows::{
     run_facts::WaitingFor,
 };
 mod ahead;
+mod attention;
 mod bars;
 mod clock;
 
@@ -134,6 +135,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
                         width.set(w);
                     }
                 })
+                .child(attention::band(board))
                 .child(when(move || has_time.get(), move || table(board)))
                 .child(when(
                     move || !has_time.get(),

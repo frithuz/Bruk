@@ -190,6 +190,9 @@ states:
     );
     let plan = Upcoming::from_view(&view);
     assert_eq!(plan.actions[0].path, path("both/one/review/gate"));
+    let pending = plan.next_request(&view).unwrap();
+    assert_eq!(pending.path, path("both/one/review/gate"));
+    assert_eq!(pending.when, "In a parallel lane");
     assert_eq!(
         step(&plan, "both/one/review/gate").lanes,
         [path("both/one")]

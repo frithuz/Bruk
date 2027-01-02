@@ -30,6 +30,7 @@ pub struct Next {
     pub phrase: Option<String>,
     pub src: String,
     pub agent: Option<String>,
+    pub conversation: bool,
     pub required: bool,
     pub conditions: Vec<String>,
     pub lanes: Vec<NodePath>,
@@ -206,6 +207,7 @@ impl Upcoming {
                         phrase: node.card.story.next.clone(),
                         src: work.src.clone(),
                         agent: work.agent.clone(),
+                        conversation: work.conversation,
                         required: required[i],
                         conditions: here.conditions.clone(),
                         lanes: node.lanes.clone(),
@@ -417,4 +419,58 @@ fn cycle<'a>(
     }
     path.reverse();
     path
+}
+
+/// A reason for the next operator action, independent of how many
+/// upcoming steps fit on screen. Shared with the other-run summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestAhead {
+    pub path: NodePath,
+    pub title: String,
+    pub when: String,
+}
+impl Upcoming {
+    pub fn next_request(&self, view: &View) -> Option<RequestAhead> {
+        let action = self.actions.iter().find(|a| !a.pending)?;
+        let at = self.steps.iter().position(|s| s.path == action.path)?;
+        let step = &self.steps[at];
+        let previous = self.steps[..at]
+            .iter()
+            .rev()
+            .find(|s| s.required && s.src != "bruk.fail" && s.lanes == step.lanes);
+        let active = view
+            .steps
+            .iter()
+            .filter(|s| s.status == Status::Running)
+            .filter(|s| {
+                step.lanes
+                    .last()
+                    .is_none_or(|lane| s.node_path.is_within(lane))
+            })
+            .collect::<Vec<_>>();
+        let when = if let Some(note) = &action.condition {
+            if note == "Depending on the result" {
+                note.clone()
+            } else {
+                format!("Conditional · {note}")
+            }
+        } else if let Some(join) = &step.after_join {
+            join.clone()
+        } else if let Some(prior) = previous.filter(|s| !s.title.is_empty()) {
+            format!("After “{}”", prior.title)
+        } else if let [job] = active.as_slice()
+            && !job.title.is_empty()
+        {
+            format!("After “{}”", job.title)
+        } else if !step.lanes.is_empty() {
+            "In a parallel lane".into()
+        } else {
+            "If the run continues".into()
+        };
+        Some(RequestAhead {
+            path: step.path.clone(),
+            title: step.title.clone(),
+            when,
+        })
+    }
 }

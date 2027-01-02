@@ -393,6 +393,7 @@ fn future_stop_uses_frozen_words_and_keeps_raw_conditions_closed() {
         entry: true,
         lane: false,
         invocations: vec![Call {
+            conversation: false,
             agent: None,
             revise: None,
             id: "job".into(),

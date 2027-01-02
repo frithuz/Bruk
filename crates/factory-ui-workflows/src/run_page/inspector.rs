@@ -638,7 +638,10 @@ pub(super) fn requests(page: Page) -> impl IntoElement {
                             .map(|v| Selection::Visit(v.id.clone()))
                             .unwrap_or_else(|| Selection::Step(StepKey::Path(request.path))),
                     };
-                    buttons.push((label, select));
+                    // The Timeline has a per-occurrence action band.
+                    if page.screen.get() != Screen::Main(Main::Timeline) {
+                        buttons.push((label, select));
+                    }
                 }
                 let other = d
                     .visits

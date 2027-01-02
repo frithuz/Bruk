@@ -284,3 +284,114 @@ fn next_steps_have_no_time_scale_and_follow_saved_assignments() {
     assert!(!app.screen().matches(next).unwrap());
     assert!(!app.screen().matches("id:rp-ahead-title").unwrap());
 }
+
+#[test]
+fn questions_and_multiple_pending_reviews_precede_the_work_and_have_separate_targets() {
+    let mut run = in_progress();
+    begin(&mut run, 0, "work", 0);
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    show(&mut app);
+    app.wait_for("id:rp-needed >> text:No action needed right now")
+        .unwrap();
+    for (i, gate) in ["patch", "docs"].iter().enumerate() {
+        run.steps.push(RunStepDetail {
+            title: format!("Review {gate}"),
+            step_kind: "approval_gate".into(),
+            gate_id: Some(format!("gate-{gate}")),
+            node_path: format!("phase/{gate}").parse().unwrap(),
+            number: i + 2,
+            status: RunStepStatus::NeedsApproval,
+            ..Default::default()
+        });
+        begin(&mut run, i + 1, gate, 1000);
+        waiting(&mut run, i + 1, gate, 1100, WaitingFor::Review);
+    }
+    run.steps.push(RunStepDetail {
+        number: 4,
+        title: "Confirm the name".into(),
+        step_kind: "agent_task".into(),
+        node_path: "name/change".parse().unwrap(),
+        status: RunStepStatus::WaitingForAnswers,
+        question_round: Some(factory_workflows::QuestionRound {
+            id: "round-a".into(),
+            questions: vec![factory_types::AgentQuestion {
+                question: "Which product?".into(),
+                options: vec![],
+            }],
+        }),
+        ..Default::default()
+    });
+    begin(&mut run, 3, "agent", 1200);
+    waiting(&mut run, 3, "agent", 2600, WaitingFor::Questions);
+    refresh(&mut app, &dir, run);
+    app.wait_for("id:rp-needed >> text:You’re needed").unwrap();
+    assert_eq!(app.screen().count("id:rp-time-request").unwrap(), 3);
+    app.wait_for("id:rp-needed >> text:/Now · Review docs · Since/")
+        .unwrap();
+    let l = Layout::of(app.screen());
+    assert!(l.edges("id:rp-needed").bottom < l.edges("id:rp-time-table").top);
+    app.press_key("alt+mod+i").unwrap();
+    app.press("id:rp-time-request >> nth=1").unwrap();
+    app.wait_for("id:rp-explanation >> text:Review docs")
+        .unwrap();
+    app.press("id:rp-time-request >> nth=0").unwrap();
+    app.wait_for("id:rp-explanation >> text:Review patch")
+        .unwrap();
+    app.tab_to("id:rp-time-request >> nth=2");
+    app.press_key("space").unwrap();
+    assert!(app.has_focus_ring("id:wf-run-answer-0"));
+}
+
+#[test]
+fn conditional_review_beyond_the_visible_boxes_and_conversation_are_still_announced() {
+    use factory_workflows::{
+        chart::{Document, diagram::Diagram},
+        projection::Projection,
+        registry::Registry,
+        route::Frame,
+    };
+    use serde_json::json;
+    let mut states = json!({});
+    for i in 0..6 {
+        states[format!("s{i}")] = json!({"invoke":{"id":format!("a{i}"),"src":"bruk.agent",
+            "input":{"agent":"Reader","conversation":i==2},"onDone":{"target":format!("s{}",i+1)}}});
+    }
+    states["s6"] = json!({"invoke":{"id":"check","src":"bruk.shell","onDone":[
+        {"guard":{"type":"bruk.when","params":{"expr":"event.output.exit_code == 0"}},"target":"review"},
+        {"target":"done"}]}});
+    states["review"] = json!({"meta":{"bruk":{"name":"Decide about release"}},"invoke":{"id":"gate","src":"bruk.gate","onDone":{"target":"done"}}});
+    states["done"] = json!({"type":"final"});
+    let doc =
+        Document::parse(&json!({"id":"late","initial":"s0","states":states}).to_string()).unwrap();
+    let mut r = in_progress();
+    r.steps[0].node_path = "s0/a0".parse().unwrap();
+    r.chart = Some(Diagram::build(
+        &doc,
+        &Projection::build(&doc, &Registry::default()),
+    ));
+    r.facts.route.frames = vec![Frame {
+        active: vec!["s0".parse().unwrap()],
+        ..Default::default()
+    }];
+    begin(&mut r, 0, "read", 0);
+    let d = setup(r);
+    let mut app = start(&d);
+    show(&mut app);
+    app.wait_for("id:rp-next-review >> text:Decide about release")
+        .unwrap();
+    app.wait_for("id:rp-next-review >> text:/Conditional · It passes/")
+        .unwrap();
+    app.wait_for("id:rp-needed >> text:/Reader may have questions/")
+        .unwrap();
+    assert_eq!(app.screen().count("id:rp-upcoming").unwrap(), 5);
+    assert!(
+        !app.screen()
+            .matches("id:rp-upcoming >> text:Decide about release")
+            .unwrap()
+    );
+    app.press("id:rp-next-review >> text:Decide about release")
+        .unwrap();
+    app.wait_for("id:rp-explanation >> text:Decide about release")
+        .unwrap();
+}
