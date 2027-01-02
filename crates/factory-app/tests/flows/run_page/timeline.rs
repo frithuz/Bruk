@@ -1,0 +1,189 @@
+use super::*;
+use chrono::{Local, TimeZone};
+use factory_workflows::run_facts::{Moment, RunFact, Timing, WaitingFor};
+
+const START: i64 = 1_740_000_000_000;
+fn event(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64, change: Timing) {
+    run.facts.apply(
+        &run.steps,
+        &RunFact::TimingV1 {
+            at: Moment {
+                tick_ms: tick as u64,
+                unix_ms: START + tick,
+                segment: 1,
+            },
+            row,
+            attempt: id.into(),
+            change,
+        },
+    );
+}
+fn begin(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64) {
+    event(
+        run,
+        row,
+        id,
+        tick,
+        Timing::Start {
+            lanes: vec![],
+            configured_agent: None,
+        },
+    );
+}
+fn waiting(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64, reason: WaitingFor) {
+    event(run, row, id, tick, Timing::Wait { reason });
+}
+fn finish(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64, status: RunStepStatus) {
+    event(
+        run,
+        row,
+        id,
+        tick,
+        Timing::End {
+            status,
+            duration_ms: None,
+        },
+    );
+    run.steps[row].status = status;
+}
+fn busy() -> WorkflowRunViewData {
+    let mut run = in_progress();
+    run.facts.task = Some("Make totals balance".into());
+    run.steps[0].agent.provider = "Codex".into();
+    let mut test = run.steps[0].clone();
+    test.node_path = "test/job".parse().unwrap();
+    test.title = "Test the patch".into();
+    test.number = 2;
+    run.steps.push(test);
+    let mut machine = RunStepDetail {
+        title: "Build".into(),
+        node_path: "build/job".parse().unwrap(),
+        number: 3,
+        step_kind: "shell_command".into(),
+        ..Default::default()
+    };
+    machine.git.machine = "This Mac".into();
+    run.steps.push(machine);
+    begin(&mut run, 0, "plan", 0);
+    begin(&mut run, 1, "test", 10_000);
+    finish(&mut run, 1, "test", 10_005, RunStepStatus::Failed);
+    waiting(&mut run, 0, "plan", 60_000, WaitingFor::Questions);
+    event(&mut run, 0, "plan", 120_000, Timing::Work);
+    waiting(&mut run, 0, "plan", 180_000, WaitingFor::Permission);
+    begin(&mut run, 2, "build", 180_010);
+    finish(&mut run, 2, "build", 235_000, RunStepStatus::Done);
+    event(&mut run, 0, "plan", 260_000, Timing::Work);
+    finish(&mut run, 0, "plan", 300_000, RunStepStatus::Done);
+    run.execution_state = RunExecutionState::Succeeded;
+    run.facts.ended_ms = Some(START + 300_000);
+    run
+}
+
+fn show(app: &mut App) {
+    app.press_key("mod+3").unwrap();
+    app.wait_for("id:rp-time-table").unwrap();
+}
+
+#[test]
+fn stacks_calls_and_selects_the_exact_try_from_an_accessible_table() {
+    let mut run = busy();
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    show(&mut app);
+    for (key, role) in [
+        ("id:rp-time-table", AccessibilityRole::Table),
+        ("id:rp-time-row >> nth=0", AccessibilityRole::Row),
+        ("id:rp-plot >> nth=0", AccessibilityRole::Cell),
+    ] {
+        assert_eq!(
+            app.screen().accessibility(Some(key)).unwrap().unwrap().role,
+            Some(role)
+        );
+    }
+    app.wait_for("text:Reader · Codex").unwrap();
+    app.wait_for("text:This Mac").unwrap();
+    app.wait_for("text:/Succeeded/").unwrap();
+    let you = "id:rp-time-row >> nth=1";
+    app.wait_for(&format!("{you} >> text:You")).unwrap();
+    assert_eq!(
+        app.screen()
+            .count(&format!("{you} >> id:rp-time-bar"))
+            .unwrap(),
+        2
+    );
+    app.wait_for(&format!("{you} >> text:Wait ended >> nth=0"))
+        .unwrap();
+    let short = "id:rp-time-bar >> nth=1";
+    let item = app.screen().accessibility(Some(short)).unwrap().unwrap();
+    assert_eq!(item.role, Some(AccessibilityRole::Button));
+    for term in [
+        "Test the patch",
+        "try 1",
+        "Started",
+        "5 ms",
+        "Didn’t pass",
+        "Minimum display width",
+    ] {
+        assert!(item.name.contains(term), "{item:?}");
+    }
+    let frame = Layout::of(app.screen());
+    assert!(frame.edges(short).top > frame.edges("id:rp-time-bar >> nth=0").bottom);
+    app.tab_to(short);
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-explanation >> text:Test the patch")
+        .unwrap();
+    assert!(app.screen().selected(short).unwrap());
+    let visit = app.screen().id(short).unwrap();
+    run.execution_state = RunExecutionState::Running;
+    run.facts.ended_ms = None;
+    run.steps[1].status = RunStepStatus::Running;
+    begin(&mut run, 1, "retry", 301_000);
+    refresh(&mut app, &dir, run.clone());
+    app.wait_for("text:/Now/").unwrap();
+    assert_eq!(app.screen().id(short).unwrap(), visit);
+    assert!(app.has_focus_ring(short));
+    assert!(app.screen().selected(short).unwrap());
+    app.wait_for("id:rp-try-1").unwrap();
+    for (state, label) in [
+        (RunExecutionState::Failed, "Failed"),
+        (RunExecutionState::Stopped, "Stopped"),
+    ] {
+        run.execution_state = state;
+        run.facts.ended_ms = Some(START + 360_000);
+        refresh(&mut app, &dir, run.clone());
+        app.wait_for(&format!("text:/{label}/")).unwrap();
+    }
+}
+
+#[test]
+fn a_shared_break_marks_both_ends_and_dates_when_crossing_midnight() {
+    let mut r = busy();
+    let midnight = Local
+        .with_ymd_and_hms(2025, 2, 22, 0, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    let at = midnight + 123_000;
+    begin(&mut r, 1, "retry", at - START);
+    finish(
+        &mut r,
+        1,
+        "retry",
+        at - START + 100_000,
+        RunStepStatus::Done,
+    );
+    r.facts.ended_ms = Some(at + 100_000);
+    let dir = setup(r);
+    let mut app = start(&dir);
+    show(&mut app);
+    app.wait_for("id:rp-axis >> text:/Feb 22/").unwrap();
+    app.wait_for("id:rp-scale-notes >> text:/time compressed/")
+        .unwrap();
+    assert!(app.screen().count("id:rp-break").unwrap() >= 3);
+    for width in [950., 490., 380.] {
+        resize_window_holding(&mut app, "id:rp-page", Size::new(px(width), px(900.)));
+        let l = Layout::of(app.screen());
+        l.assert_within_sides("id:rp-time-table", "id:rp-timeline-scroll");
+        l.assert_within_sides("id:rp-through", "id:rp-timeline-scroll");
+        l.assert_within_sides("id:rp-time-bar >> nth=0", "id:rp-timeline-scroll");
+    }
+}

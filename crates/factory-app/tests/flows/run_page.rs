@@ -21,6 +21,7 @@ use tempfile::TempDir;
 mod activity;
 mod review;
 mod route;
+mod timeline;
 
 #[component]
 pub(super) fn RunWindow() -> impl IntoElement {

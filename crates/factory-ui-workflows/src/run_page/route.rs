@@ -146,14 +146,6 @@ impl Board {
     }
 }
 
-fn reveal(anchor: ElementRef) {
-    anchor.reveal(
-        RevealOptions::default()
-            .vertical(ScrollAlignment::Nearest)
-            .animated(false),
-    );
-}
-
 pub(super) fn panel(page: Page) -> impl IntoElement {
     let board = Board::new(page);
     let id = page.id.get_untracked();

@@ -12,6 +12,7 @@ pub mod headline;
 pub mod map;
 pub mod review;
 pub mod story;
+pub mod timeline;
 pub mod upcoming;
 pub use upcoming::Upcoming;
 #[cfg(test)]

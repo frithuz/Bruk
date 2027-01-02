@@ -17,6 +17,7 @@ mod latest;
 mod review;
 mod route;
 mod story;
+mod timeline;
 mod work;
 
 #[derive(Clone, Copy)]
@@ -51,6 +52,14 @@ impl Page {
             selection: computed(nav::selection),
         }
     }
+}
+
+fn reveal(anchor: ElementRef) {
+    anchor.reveal(
+        RevealOptions::default()
+            .vertical(ScrollAlignment::Nearest)
+            .animated(false),
+    );
 }
 
 pub(super) fn focus(key: impl Into<nav::Focus>) -> ElementRef {
@@ -199,6 +208,9 @@ fn content(page: Page) -> impl IntoElement {
             }
             if screen == Screen::Main(Main::Route) {
                 area = area.child(route::panel(page));
+            }
+            if screen == Screen::Main(Main::Timeline) {
+                area = area.child(timeline::panel(page));
             }
             if matches!(screen, Screen::Activity(_)) {
                 area = area.child(activity::panel(page));
