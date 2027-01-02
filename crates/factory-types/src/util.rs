@@ -108,6 +108,12 @@ pub fn format_cost_micros(micros: u64, is_estimate: bool) -> String {
     format_cost_cents(micros_to_cents(micros), is_estimate)
 }
 
+/// Show measured run, step and subagent time in minutes and whole seconds.
+pub fn format_duration_ms(ms: u64) -> String {
+    let seconds = ms / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 /// Formats a length of time in words: "10 minutes", "1 minute", "90 seconds", "250 ms".
 pub fn format_span(span: Duration) -> String {
     let secs = span.as_secs();

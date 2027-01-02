@@ -1,6 +1,6 @@
 //! Apply live and persisted events through the same run view transitions.
 
-use factory_types::{SubagentEnd, SubagentStatus};
+use factory_types::{SubagentEnd, SubagentStatus, format_duration_ms};
 use factory_workflows::{
     node_path::NodePath,
     run_status::RunStatusEvent,
@@ -677,13 +677,6 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             }
         }
     }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    let secs = ms / 1000;
-    let mins = secs / 60;
-    let rem = secs % 60;
-    format!("{mins}:{rem:02}")
 }
 
 #[cfg(test)]

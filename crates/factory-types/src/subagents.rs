@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::format_cost_micros;
+use crate::util::{format_cost_micros, format_duration_ms};
 
 /// How a subagent's run stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -275,12 +275,6 @@ impl SubagentWait {
         }
         lines
     }
-}
-
-/// `1:04`, as a step's duration reads.
-fn format_duration_ms(ms: u64) -> String {
-    let secs = ms / 1000;
-    format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 #[cfg(test)]

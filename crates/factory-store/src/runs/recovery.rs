@@ -205,6 +205,9 @@ fn project_saved(
     saved.view.usage = host.usage.clone();
     saved.branch_name = host.branch_name.clone();
     saved.duration_ms = host.elapsed_ms;
+    // An interrupted run can have a checkpoint after its last
+    // RunFinished event, or no such event at all.
+    saved.view.total_elapsed = factory_types::format_duration_ms(host.elapsed_ms);
     saved.total_tokens = host.usage.tokens;
     saved.total_cost_micros = host.usage.spent_micros;
     let status = match journal.phase() {

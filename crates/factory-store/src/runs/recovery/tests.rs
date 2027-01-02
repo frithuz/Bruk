@@ -56,7 +56,7 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
             WorkKind::Issue,
             123,
         )),
-        elapsed_ms: 44,
+        elapsed_ms: 64_999,
         ..Default::default()
     };
     let run = PersistedWorkflowRun {
@@ -162,7 +162,10 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
         assert!(item.error.is_none());
         assert_eq!(item.saved.status, RunExecutionState::Interrupted);
         assert_eq!(item.saved.work_key, host.work_key);
-        assert_eq!(item.saved.duration_ms, 44);
+        // This journal has only a RunStarted event. The checkpoint
+        // still knows how much time elapsed before the interruption.
+        assert_eq!(item.saved.duration_ms, host.elapsed_ms);
+        assert_eq!(item.saved.view.total_elapsed, "1:04");
         assert_eq!(
             item.journal.as_ref().unwrap().revision(),
             journal.revision()
@@ -184,6 +187,7 @@ fn repeated_discovery_neither_consumes_a_receipt_nor_releases_a_work_item() {
         .unwrap()
         .unwrap();
     assert_eq!(saved.status, RunExecutionState::Stopped);
+    assert_eq!(saved.view.total_elapsed, "1:04");
     assert!(saved.finished_at.is_some());
 }
 

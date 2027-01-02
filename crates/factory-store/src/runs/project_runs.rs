@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use factory_config::{AttentionRequestBody, InboxState};
 use factory_storage::{WorkflowRunSummary, format_tokens};
-use factory_types::{ProjectId, WorkKey};
+use factory_types::{ProjectId, WorkKey, format_duration_ms};
 use factory_workflows::{RunExecutionState, RunStepStatus, RunUsage, WorkflowRunViewData};
 
 use crate::runs::hold::{HeldRunBanner, HeldRuns};
@@ -139,10 +139,7 @@ impl ProjectRun {
     pub fn timing_label(&self, now: i64) -> String {
         let started = format!("Started {}", ago(now.saturating_sub(self.started_at)));
         match self.duration_ms {
-            Some(ms) => {
-                let secs = ms / 1000;
-                format!("{started} · took {}:{:02}", secs / 60, secs % 60)
-            }
+            Some(ms) => format!("{started} · took {}", format_duration_ms(ms)),
             None => started,
         }
     }

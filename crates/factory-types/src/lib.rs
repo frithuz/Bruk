@@ -51,9 +51,9 @@ pub use secrets::{
 pub use subagents::{SubagentEnd, SubagentRef, SubagentRun, SubagentStatus, SubagentWait};
 pub use util::{
     BRUK_APP_VERSION, BRUK_DATA_SCHEMA, cents_to_micros, current_unix_millis, current_unix_seconds,
-    expand_tilde, format_cost_cents, format_cost_micros, format_dollars_cents, format_span,
-    format_whole_or_cents, is_executable_file, metadata_is_executable, micros_to_cents,
-    system_time_now,
+    expand_tilde, format_cost_cents, format_cost_micros, format_dollars_cents, format_duration_ms,
+    format_span, format_whole_or_cents, is_executable_file, metadata_is_executable,
+    micros_to_cents, system_time_now,
 };
 pub use work::{ProjectSourceId, WorkKey, WorkKind};
 pub use workflow::{
