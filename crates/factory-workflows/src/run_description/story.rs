@@ -74,10 +74,10 @@ impl Paragraph {
             link: Some(Link {
                 target: Target::Future(next.path.clone()),
                 title: next.title.clone(),
-                status: if next.required {
-                    "Upcoming"
-                } else {
+                status: if next.conditional() {
                     "Possible"
+                } else {
+                    "Upcoming"
                 }
                 .into(),
             }),
@@ -484,39 +484,46 @@ impl Description {
                 continue;
             }
             p.sentence();
+            let decision = match next.conditions.as_slice() {
+                [one] if !gate => fragment(one.strip_prefix("You ")),
+                _ => None,
+            };
             if gate {
-                p.say(if next.required {
-                    "You’ll decide at "
-                } else {
+                p.say(if next.conditional() {
                     "You may need to decide at "
+                } else {
+                    "You’ll decide at "
                 });
                 p.next(next, quoted(&next.title));
-            } else if let Some(words) = present(next.phrase.as_deref()) {
-                p.say(if !next.required {
-                    "The workflow may "
-                } else if tests {
-                    "If the tests pass, the workflow will "
-                } else if shown > 0 {
-                    "Then it can "
-                } else {
-                    "The workflow will "
-                });
-                p.next(next, words);
-                if self.step(&StepKey::Path(next.path.clone())).is_some() {
-                    p.say(" again")
-                }
             } else {
-                p.say(if next.required {
-                    "The workflow will run "
+                if let Some(action) = decision {
+                    p.say(format!("If you {action}, the workflow can "));
+                } else if next.conditional() {
+                    p.say("The workflow may ");
+                } else if tests {
+                    p.say("If the tests pass, the workflow will ");
+                } else if shown > 0 {
+                    p.say("Then it can ");
                 } else {
-                    "The workflow may run "
-                });
-                p.next(next, quoted(&next.title));
+                    p.say("The workflow will ");
+                }
+                if let Some(words) = present(next.phrase.as_deref()) {
+                    p.next(next, words);
+                    if self
+                        .step(&StepKey::Path(next.path.clone()))
+                        .is_some_and(|s| s.tries > 0)
+                    {
+                        p.say(" again")
+                    }
+                } else {
+                    p.say("run ");
+                    p.next(next, quoted(&next.title));
+                }
             }
             if let Some(join) = &next.after_join {
                 p.say(format!(" ({join})"))
             }
-            if !next.conditions.is_empty() {
+            if decision.is_none() && !next.conditions.is_empty() {
                 p.say(format!(" — {}", next.conditions.join(" or ")))
             }
             p.stop();

@@ -32,10 +32,18 @@ pub struct Next {
     pub step_kind: Option<String>,
     pub agent: Option<String>,
     pub conversation: bool,
+    /// Every remaining successful route includes this work. A pending
+    /// decision can still defer it or end the run before it starts.
     pub required: bool,
     pub conditions: Vec<String>,
     pub lanes: Vec<NodePath>,
     pub after_join: Option<String>,
+}
+
+impl Next {
+    pub fn conditional(&self) -> bool {
+        !self.required || !self.conditions.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,16 +198,17 @@ impl Upcoming {
                 here.join = Some(join_words(policy).to_owned());
             }
             if let Some(work) = node.work {
-                if required[i] {
-                    here.conditions.clear();
-                }
+                // Keep the pending choice on the first visible step of
+                // its branch, even if every successful route ultimately
+                // passes that step. It can still be skipped this round.
+                let conditional = !required[i] || here.decision;
                 if !current.contains(&node.path) {
                     if work.src == "bruk.gate" && !pending.contains(&node.path) {
                         result.actions.push(Action {
                             path: node.path.clone(),
                             pending: false,
                             title: node.card.title.clone(),
-                            condition: (!required[i]).then(|| here.condition()),
+                            condition: conditional.then(|| here.condition()),
                         });
                     }
                     result.steps.push(Next {
@@ -211,10 +220,18 @@ impl Upcoming {
                         agent: work.agent.clone(),
                         conversation: work.conversation,
                         required: required[i],
-                        conditions: here.conditions.clone(),
+                        conditions: if conditional {
+                            here.conditions.clone()
+                        } else {
+                            vec![]
+                        },
                         lanes: node.lanes.clone(),
                         after_join: here.join.take(),
                     });
+                }
+                here.decision = false;
+                if required[i] {
+                    here.conditions.clear();
                 }
             }
             for link in &node.links {
@@ -249,10 +266,12 @@ impl Upcoming {
                         failure,
                     });
                     if edge.guard.is_some() || node.links.len() > 1 || edge.trigger == "onError" {
+                        next.decision |= pending.contains(&node.path);
                         next.add(&condition);
                         continue;
                     }
                 }
+                next.decision |= here.decision;
                 for condition in &here.conditions {
                     next.add(condition);
                 }
@@ -264,6 +283,7 @@ impl Upcoming {
 
 #[derive(Clone, Default)]
 struct Hints {
+    decision: bool,
     conditions: Vec<String>,
     join: Option<String>,
 }

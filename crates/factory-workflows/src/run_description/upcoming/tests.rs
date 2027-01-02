@@ -350,3 +350,63 @@ fn only_a_redacted_literal_from_the_saved_definition_can_assign_future_work() {
     let old: Diagram = serde_json::from_value(legacy).unwrap();
     assert_eq!(polish(&old), None);
 }
+
+#[test]
+fn a_pending_decision_keeps_its_condition_and_a_skip_is_not_a_previous_try() {
+    let chart = draw(
+        r#"
+id: delivery
+initial: review
+states:
+  review:
+    invoke:
+      id: decision
+      src: bruk.gate
+      onDone:
+        - description: You request changes
+          guard: {type: bruk.when, params: {expr: "event.output.choice == 'request_changes'"}}
+          target: revise
+        - description: You approve the note
+          target: check
+  revise:
+    invoke: {id: revise, src: bruk.shell, onDone: {target: review}}
+  check:
+    meta: {bruk: {story: {next: check the approved note}}}
+    invoke: {id: check, src: bruk.shell, onDone: {target: done}}
+  done: {type: final}
+"#,
+    );
+    let mut view = run(chart, vec![frame("", &["review"], &[])], &[]);
+    view.execution_state = RunExecutionState::NeedsApproval;
+    view.steps = vec![
+        RunStepDetail {
+            title: "Check the note".into(),
+            node_path: path("check/check"),
+            status: Status::Skipped,
+            ..Default::default()
+        },
+        RunStepDetail {
+            title: "Review the note".into(),
+            node_path: path("review/decision"),
+            status: Status::NeedsApproval,
+            ..Default::default()
+        },
+    ];
+    let d = crate::run_description::Description::from_view(&view);
+    let next = d.story(&view, 1).next;
+    assert_eq!(
+        next.text(),
+        "If you approve the note, the workflow can check the approved note."
+    );
+    let check = step(&d.upcoming, "check/check");
+    assert!(check.required); // Required for success, once the operator agrees.
+    assert_eq!(check.conditions, ["You approve the note"]);
+    assert_eq!(
+        next.words
+            .iter()
+            .find_map(|w| w.link.as_ref())
+            .unwrap()
+            .status,
+        "Possible"
+    );
+}
