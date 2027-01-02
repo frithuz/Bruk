@@ -204,3 +204,83 @@ fn a_partial_upgrade_keeps_only_known_intervals_on_the_scale() {
     assert!(app.screen().selected("id:rp-route-stop-2").unwrap());
     assert_eq!(app.screen().count("id:rp-route-marker").unwrap(), 3);
 }
+
+fn upcoming_fix() -> WorkflowRunViewData {
+    let mut r = story_fixture();
+    r.steps[0].node_path = "plan/read_plan".parse().unwrap();
+    r.steps[0].title = "Read issue & plan".into();
+    begin(&mut r, 0, "read", 0);
+    finish(&mut r, 0, "read", 60_000, RunStepStatus::Done);
+    begin(&mut r, 1, "edit", 60_001);
+    r.facts.tries[1].configured_agent = Some("implementer".into());
+    r
+}
+#[test]
+fn next_steps_have_no_time_scale_and_follow_saved_assignments() {
+    let mut run = upcoming_fix();
+    let d = setup(run.clone());
+    let mut app = start(&d);
+    show(&mut app);
+    let count = factory_workflows::run_description::Description::from_view(&run)
+        .upcoming
+        .steps
+        .iter()
+        .filter(|n| n.src != "bruk.fail")
+        .count();
+    assert!(count > 5);
+    assert_eq!(app.screen().count("id:rp-upcoming").unwrap(), 5);
+    app.wait_for(&format!("text:See {} more on the Route map", count - 5))
+        .unwrap();
+    let next = "id:rp-upcoming";
+    let mut width = None;
+    for i in 0..5 {
+        let key = format!("{next} >> nth={i}");
+        let el = app.screen().accessibility(Some(&key)).unwrap().unwrap();
+        for forbidden in ["AM", "PM", "%", "seconds", "minutes", "so far", "Now"] {
+            assert!(!el.name.contains(forbidden), "{el:?}");
+        }
+        let edges = Layout::of(app.screen()).edges(&key);
+        if let Some(w) = width {
+            assert_eq!(edges.width(), w);
+        }
+        width = Some(edges.width());
+        Layout::of(app.screen()).assert_within_sides(&key, "id:rp-timeline-scroll");
+    }
+    app.wait_for("id:rp-new-actors >> text:Run tests").unwrap();
+    let alternative = (0..5)
+        .map(|i| format!("{next} >> nth={i}"))
+        .find(|id| {
+            app.screen()
+                .accessibility(Some(id))
+                .unwrap()
+                .unwrap()
+                .name
+                .contains("fifth attempt")
+        })
+        .unwrap();
+    app.press(&alternative).unwrap();
+    app.wait_for("id:rp-explanation >> text:/fifth attempt/ >> nth=0")
+        .unwrap();
+    let known = "id:rp-time-row >> nth=1 >> id:rp-upcoming >> nth=0";
+    app.wait_for(&format!("{known} >> text:Polish for review"))
+        .unwrap();
+    app.tab_to(known);
+    app.press_key("space").unwrap();
+    app.wait_for("id:rp-explanation >> text:Polish for review")
+        .unwrap();
+    assert!(app.screen().selected(known).unwrap());
+    app.wait_for("id:rp-ahead >> text:/return to/ >> nth=0")
+        .unwrap();
+    resize_window_holding(&mut app, "id:rp-page", Size::new(px(470.), px(940.)));
+    assert_eq!(
+        app.screen().count("id:rp-ahead >> id:rp-upcoming").unwrap(),
+        5
+    );
+    app.press("id:rp-more-stops").unwrap();
+    app.wait_for("id:rp-route-scroll").unwrap();
+    app.press_key("mod+3").unwrap();
+    run.execution_state = RunExecutionState::Stopped;
+    refresh(&mut app, &d, run);
+    assert!(!app.screen().matches(next).unwrap());
+    assert!(!app.screen().matches("id:rp-ahead-title").unwrap());
+}

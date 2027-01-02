@@ -120,7 +120,7 @@ pub(super) fn plot(board: Board, row: ReadSignal<Row>) -> View {
         .test_id("rp-plot")
         .role(AccessibilityRole::Cell)
         .w(move || px(board.columns.get().track))
-        .h(move || {
+        .min_h(move || {
             px(bars
                 .with(|bars| (bars.iter().map(|b| b.at.line).max().unwrap_or(0) + 1) as f32 * LINE))
         })

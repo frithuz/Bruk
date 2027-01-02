@@ -95,7 +95,8 @@ impl Diagram {
             for id in card
                 .invocations
                 .iter_mut()
-                .filter_map(|c| c.revise.as_mut())
+                .flat_map(|c| [&mut c.revise, &mut c.agent])
+                .flatten()
             {
                 *id = redact(id);
             }

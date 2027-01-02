@@ -65,6 +65,9 @@ impl Story {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
+    /// Only a literal agent id is a known future assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revise: Option<String>,
     pub id: String,
@@ -118,6 +121,14 @@ impl Diagram {
                 invocations.insert((&site.state, id), site.value);
             }
             calls.entry(site.state.clone()).or_default().push(Call {
+                agent: site.value["input"]["agent"]
+                    .as_str()
+                    .filter(|id| {
+                        site.value["src"] == "bruk.agent"
+                            && !id.is_empty()
+                            && !id.contains(['$', '{'])
+                    })
+                    .map(str::to_owned),
                 revise: site.value["input"]["revise"].as_str().map(str::to_owned),
                 id: site.value["id"].as_str().unwrap_or("?").into(),
                 src: site.value["src"].as_str().unwrap_or("?").into(),

@@ -308,3 +308,42 @@ states:
     assert!(!plan.steps[0].required);
     assert_eq!(plan.steps[0].conditions, ["First reason", "Another reason"]);
 }
+
+#[test]
+fn only_a_redacted_literal_from_the_saved_definition_can_assign_future_work() {
+    let mut chart = saved("builtin/fix-issue");
+    let polish = |chart: &Diagram| {
+        chart
+            .cards
+            .iter()
+            .flat_map(|c| &c.invocations)
+            .find(|c| c.id == "polish")
+            .unwrap()
+            .agent
+            .clone()
+    };
+    assert_eq!(polish(&chart).as_deref(), Some("implementer"));
+    chart.redact(&|word| word.replace("implementer", "[redacted]"));
+    let view = run(
+        chart,
+        vec![
+            frame("", &["fix"], &[]),
+            frame("fix/fix_loop", &["test"], &[]),
+        ],
+        &["fix/fix_loop/test/run_tests"],
+    );
+    assert_eq!(
+        step(&Upcoming::from_view(&view), "polish/polish")
+            .agent
+            .as_deref(),
+        Some("[redacted]")
+    );
+    let mut legacy = serde_json::to_value(view.chart.unwrap()).unwrap();
+    for card in legacy["cards"].as_array_mut().unwrap() {
+        for call in card["invocations"].as_array_mut().unwrap() {
+            call.as_object_mut().unwrap().remove("agent");
+        }
+    }
+    let old: Diagram = serde_json::from_value(legacy).unwrap();
+    assert_eq!(polish(&old), None);
+}

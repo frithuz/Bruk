@@ -10,6 +10,7 @@ use factory_workflows::{
     },
     run_facts::WaitingFor,
 };
+mod ahead;
 mod bars;
 mod clock;
 
@@ -17,19 +18,35 @@ mod clock;
 struct Columns {
     who: f32,
     track: f32,
+    side: f32,
+    cell: f32,
 }
 impl Columns {
-    fn new(width: f32) -> Self {
-        if width < 425. {
-            Self {
-                who: width,
-                track: width,
-            }
+    fn new(width: f32, jobs: usize, has_time: bool) -> Self {
+        let who = if width < 425. { width } else { 116. };
+        let n = jobs.max(1) as f32;
+        let inline = jobs > 0 && has_time && width >= 590. && width >= n * 96. + 335.;
+        let per = if inline {
+            n
         } else {
-            Self {
-                who: 116.,
-                track: width - 116.,
-            }
+            n.min((width / 151.).floor().max(1.))
+        };
+        let cell = if inline {
+            (width * 0.48 / n).clamp(96., 171.).floor()
+        } else {
+            (width / per).floor().min(214.)
+        };
+        let side = if inline { cell * n } else { 0. };
+        let track = if who == width {
+            width
+        } else {
+            width - who - side
+        };
+        Self {
+            who,
+            track,
+            side,
+            cell,
         }
     }
 }
@@ -38,6 +55,7 @@ struct Board {
     page: Page,
     time: Memo<Arc<Timeline>>,
     columns: Memo<Columns>,
+    ahead: Memo<Arc<ahead::Ahead>>,
 }
 impl Board {
     fn for_run(page: Page, width: Signal<i32>) -> Self {
@@ -63,11 +81,22 @@ impl Board {
                     .with(|d| Arc::new(Timeline::new(r, d, start, now.get())))
             })
         });
-        let columns = computed(move || Columns::new(width.get().max(120) as f32));
+        let ahead = computed(move || {
+            page.description
+                .with(|d| time.with(|t| Arc::new(ahead::Ahead::new(d, t))))
+        });
+        let columns = computed(move || {
+            Columns::new(
+                width.get().max(120) as f32,
+                ahead.with(|a| a.jobs.len()),
+                time.with(|t| t.axis.is_some()),
+            )
+        });
         Self {
             page,
             time,
             columns,
+            ahead,
         }
     }
     fn visit<R>(self, i: usize, f: impl FnOnce(&Visit) -> R) -> Option<R> {
@@ -120,6 +149,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
                             }))
                     },
                 ))
+                .child(ahead::below(board))
                 .child(clock::notes(board))
                 .child(untimed(board)),
         )
@@ -156,8 +186,10 @@ fn table(board: Board) -> View {
                             .child(inspector::label(name).test_id("rp-time-actor")),
                     )
                     .child(bars::plot(board, r))
+                    .child(ahead::cell(board, Some(actor)))
             },
         ))
+        .child(ahead::new_actors(board))
         .border_b_1()
         .border_color(palette::gridline_color())
 }

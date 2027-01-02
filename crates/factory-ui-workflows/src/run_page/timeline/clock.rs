@@ -166,6 +166,7 @@ pub(super) fn header(board: Board) -> View {
                     .map(|a| ticks(a, board.columns.get().track, tail))
             })
         }))
+        .child(ahead::column(board))
 }
 
 pub(super) fn precise(ms: u64) -> String {
