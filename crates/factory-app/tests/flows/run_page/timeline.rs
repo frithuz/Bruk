@@ -19,7 +19,7 @@ fn event(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64, change:
         },
     );
 }
-fn begin(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64) {
+pub(super) fn begin(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64) {
     event(
         run,
         row,
@@ -34,7 +34,13 @@ fn begin(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64) {
 fn waiting(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64, reason: WaitingFor) {
     event(run, row, id, tick, Timing::Wait { reason });
 }
-fn finish(run: &mut WorkflowRunViewData, row: usize, id: &str, tick: i64, status: RunStepStatus) {
+pub(super) fn finish(
+    run: &mut WorkflowRunViewData,
+    row: usize,
+    id: &str,
+    tick: i64,
+    status: RunStepStatus,
+) {
     event(
         run,
         row,

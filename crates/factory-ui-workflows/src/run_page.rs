@@ -11,6 +11,7 @@ use nsh_core::{element::desktop::MenuItem, prelude::*};
 use std::sync::Arc;
 
 mod activity;
+mod change;
 mod header;
 mod inspector;
 mod latest;
@@ -165,11 +166,12 @@ fn panes(page: Page) -> impl IntoElement {
         }))
 }
 
-fn remembered_scroll(id: &str, pane: &'static str) -> Scroll {
+fn remembered_scroll(id: &str, pane: &str) -> Scroll {
     let offset = nav::recall(id, |memory| {
         memory.scroll.get(pane).copied().unwrap_or_default()
     });
     let id = id.to_owned();
+    let pane = pane.to_owned();
     scroll()
         .flex_1()
         .min_w(px(0.))
@@ -216,6 +218,9 @@ fn content(page: Page) -> impl IntoElement {
             }
             if matches!(screen, Screen::Activity(_)) {
                 area = area.child(activity::panel(page));
+            }
+            if let Screen::Changes(gate) = &screen {
+                area = area.child(change::panel(page, gate.clone()));
             }
             if let Screen::Module(reference) = screen {
                 area = area.child(work::module(page, reference));

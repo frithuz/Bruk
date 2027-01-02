@@ -1,7 +1,7 @@
 use super::*;
 use crate::common::wait_for_run_saved;
 
-const REVIEW: &str = r#"id: release
+pub(super) const REVIEW: &str = r#"id: release
 meta: {bruk: {name: Release}}
 initial: review
 states:
@@ -18,7 +18,7 @@ states:
   done: {type: final}
 "#;
 
-fn result(temp: &TempDir, app: &mut App) -> WorkflowRunViewData {
+pub(super) fn result(temp: &TempDir, app: &mut App) -> WorkflowRunViewData {
     let id = wait_for_run_saved(app, 1, RunExecutionState::Succeeded);
     ProjectDatabase::open(temp.path().join("factory.db"))
         .unwrap()

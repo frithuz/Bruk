@@ -19,6 +19,7 @@ use nsh_core::{
 use tempfile::TempDir;
 
 mod activity;
+mod change;
 mod review;
 mod route;
 mod timeline;

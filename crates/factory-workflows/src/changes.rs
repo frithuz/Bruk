@@ -10,6 +10,8 @@ pub enum Coverage {
     Complete,
     Partial,
     Unavailable,
+    /// A baseline existed but collecting the checkout failed.
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,41 @@ pub struct Line {
     pub old: Option<u32>,
     pub new: Option<u32>,
     pub text: String,
+}
+
+impl File {
+    /// Verify that the retained lines cover all measured edits. Gaps
+    /// between hunks must skip the same number of unchanged lines on
+    /// both sides. Metadata-only changes do not require a text patch.
+    pub fn complete_patch(&self, patch: Option<&[Line]>) -> bool {
+        let mut old = 0;
+        let mut new = 0;
+        let mut removed = 0;
+        let mut added = 0;
+        for line in patch.unwrap_or_default() {
+            let gap = |pos: u32, last: u32| pos.checked_sub(last)?.checked_sub(1);
+            let Some(skip) = line
+                .old
+                .and_then(|n| gap(n, old))
+                .or_else(|| line.new.and_then(|n| gap(n, new)))
+            else {
+                return false;
+            };
+            if line.old.is_some_and(|n| gap(n, old) != Some(skip))
+                || line.new.is_some_and(|n| gap(n, new) != Some(skip))
+            {
+                return false;
+            }
+            let (Some(a), Some(b)) = (old.checked_add(skip), new.checked_add(skip)) else {
+                return false;
+            };
+            old = line.old.unwrap_or(a);
+            new = line.new.unwrap_or(b);
+            removed += usize::from(line.new.is_none());
+            added += usize::from(line.old.is_none());
+        }
+        self.additions == added && self.deletions == removed
+    }
 }
 
 /// Identity of the checkout when the worker first opened this occurrence.
@@ -209,6 +246,11 @@ impl Changes {
         if let Some(id) = &update.gate {
             // Reopening a held gate must not bind it to a later copy.
             self.gates.entry(id.clone()).or_insert_with(|| next.clone());
+        }
+        // Consume only the lanes named by the recorded merge, after
+        // attributing files. Their review snapshots stay in gates.
+        for lane in &update.merged {
+            self.lanes.remove(lane);
         }
         if let Some(path) = &update.lane {
             self.lanes.insert(path.clone(), next);

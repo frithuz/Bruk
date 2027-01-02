@@ -207,6 +207,7 @@ impl Checkout {
             files: Default::default(),
         };
         let Some(base) = base else { return snapshot };
+        snapshot.coverage = Coverage::Failed;
         let index = scratch.with_extension("review-index");
         let prepared = mark_untracked_files(dir, &index).is_ok();
         let result = diff_git_command(

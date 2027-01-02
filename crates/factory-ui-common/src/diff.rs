@@ -108,7 +108,7 @@ pub fn diff_file_card(
 /// The saved preview contains the first hunk header and a bounded list of
 /// lines, sometimes from several hunks. Keep the header intact, reconstruct
 /// both sides from those lines, and avoid inventing source line numbers.
-fn preview(file: &DiffFileChange) -> View {
+pub fn preview(file: &DiffFileChange) -> View {
     let mut body = view()
         .test_id("diff-preview")
         .border_t_1()

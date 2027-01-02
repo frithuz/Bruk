@@ -176,6 +176,9 @@ fn switcher(page: Page) -> impl IntoElement {
 
 pub(super) fn heading(page: Page) -> impl IntoElement {
     let headline = computed(move || {
+        if matches!(page.screen.get(), Screen::Changes(_)) {
+            return "What changed".to_owned();
+        }
         page.run
             .with(|r| page.description.with(|d| d.headline(r).text))
     });

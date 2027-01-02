@@ -585,6 +585,18 @@ fn technical(page: Page, facts: Memo<Facts>) -> impl IntoElement {
 }
 
 pub(super) fn panel(page: Page, id: &str) -> impl IntoElement + use<> {
+    let id = id.to_owned();
+    let change = computed(move || match page.screen.get() {
+        Screen::Changes(gate) => Some(gate),
+        _ => None,
+    });
+    dynamic(move || match change.get() {
+        Some(gate) => super::change::side(page, gate).into_element(),
+        None => step_panel(page, &id).into_element(),
+    })
+}
+
+fn step_panel(page: Page, id: &str) -> impl IntoElement + use<> {
     let facts = computed(move || Facts::new(page));
     let row = computed(move || facts.with(|f| f.row));
     view()
@@ -676,7 +688,17 @@ pub(super) fn requests(page: Page) -> impl IntoElement {
             .py(px(4.));
         for (i, (title, to)) in choices.into_iter().enumerate() {
             items = items.child(
-                link(title, move || nav::inspect(to.clone())).test_id(&format!("rp-request-{i}")),
+                link(title, move || {
+                    if matches!(page.screen.get_untracked(), Screen::Changes(_)) {
+                        if let Selection::Gate(id) = &to {
+                            nav::open(Screen::Changes(Some(id.clone())));
+                            return;
+                        }
+                        nav::open(Screen::Main(nav::main_view()));
+                    }
+                    nav::inspect(to.clone())
+                })
+                .test_id(&format!("rp-request-{i}")),
             );
         }
         Some(items)

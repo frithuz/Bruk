@@ -6,6 +6,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub mod change;
 mod evidence;
 pub mod graph;
 pub mod headline;

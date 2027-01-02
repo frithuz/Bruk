@@ -388,6 +388,15 @@ pub fn return_label() -> String {
                 .is_some_and(|d| Some(&d.run) == run.as_ref())
         }) {
             Some(Origin::Inbox(_)) => "Back to Inbox".into(),
+            Some(Origin::Run(origin, ..))
+                if matches!(origin.screen, Screen::Changes(Some(_)))
+                    && matches!(
+                        n.current.as_ref().map(|d| &d.screen),
+                        Some(Screen::Changes(None))
+                    ) =>
+            {
+                "Back to review".into()
+            }
             Some(Origin::Run(origin, ..)) => format!("Back to {}", origin.screen.display()),
             None => format!("Back to {}", n.main.label()),
         }
@@ -536,6 +545,23 @@ pub struct Command {
     pub shortcut: &'static str,
     pub perform: fn(),
 }
+pub fn changes() {
+    let gate = Active.with_untracked(|r| {
+        if r.execution_state.is_terminal() {
+            return None;
+        }
+        let row = match selection() {
+            Some(s) => module_row(r, &s)?,
+            None => r.active_step_index,
+        };
+        let step = r.steps.get(row)?;
+        if step.status != factory_workflows::RunStepStatus::NeedsApproval {
+            return None;
+        }
+        step.gate_id.clone()
+    });
+    open(Screen::Changes(gate));
+}
 pub const COMMANDS: [Command; 5] = [
     Command {
         id: "run-story",
@@ -565,7 +591,7 @@ pub const COMMANDS: [Command; 5] = [
         id: "run-changes",
         label: "Changes",
         shortcut: "mod+5",
-        perform: || open(Screen::Changes(None)),
+        perform: changes,
     },
 ];
 

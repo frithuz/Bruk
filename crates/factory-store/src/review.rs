@@ -134,8 +134,10 @@ impl Target {
 /// request becomes the only pending one.
 pub(crate) fn displayed_gate() -> Result<Option<String>, Failure> {
     use crate::run_page::{self as nav, Screen, Selection};
-    if let Screen::Changes(Some(gate)) = nav::screen() {
-        return Ok(Some(gate));
+    if let Screen::Changes(gate) = nav::screen() {
+        // Latest changes can differ from the open review. Never fall
+        // back to a selected step when the operator is reading them.
+        return gate.map(Some).ok_or(Failure::Closed);
     }
     let Some(selected) = nav::selection() else {
         return Ok(None);
@@ -254,6 +256,20 @@ pub fn submit(t: &Target, mut answer: GateAnswer) {
     }
     if target(id).as_ref() != Some(t) {
         reject(id, Failure::Closed);
+        return;
+    }
+    if !matches!(answer, GateAnswer::RequestChanges { .. })
+        && with_request(id, |r, _| {
+            let changes = &r.facts.changes;
+            changes.gates.get(id).is_some_and(|s| {
+                s.files.iter().any(|f| {
+                    let patch = changes.patches.get(&f.file.version);
+                    !f.file.complete_patch(patch.map(|p| p.as_slice()))
+                })
+            })
+        }) == Some(true)
+    {
+        reject(id, Failure::Unavailable);
         return;
     }
     if !t.options().iter().any(|o| o.answer == answer) {

@@ -3,6 +3,7 @@
 use super::*;
 use crate::workflow_run as legacy;
 use factory_types::GateChoice;
+use factory_ui_common::review::Surface;
 use factory_workflows::RunStepStatus;
 
 #[derive(Clone, PartialEq)]
@@ -52,18 +53,21 @@ impl Review {
         })
     }
 
-    fn render(self) -> AnyElement {
+    fn render(self, inside: Option<Surface>) -> AnyElement {
         let blocked = signal(true);
         let mut area = view().gap(px(8.)).min_w(px(0.));
         if self.pending {
             area = area.child(inspector::label("Your review is needed"));
         }
-        if self.snapshot {
-            let gate = self.gate.clone();
+        if inside.is_none() {
+            let original = self.gate.is_some() && (self.pending || self.snapshot);
+            let anchor = focus("look-at-change");
+            let gate = self.gate.clone().filter(|_| original);
             area = area.child(
                 inspector::link("Look at the change", move || {
                     nav::open(Screen::Changes(gate.clone()))
                 })
+                .element_ref(&anchor)
                 .test_id("rp-look"),
             );
             if self.changed {
@@ -93,7 +97,7 @@ impl Review {
             area = area.child(factory_ui_common::review::controls(
                 target,
                 blocked,
-                factory_ui_common::review::Surface::Inspector,
+                inside.unwrap_or(Surface::Inspector),
             ));
         } else if self.pending && store::demo_mode() {
             area = area.child(legacy::review_gate_answers(
@@ -142,5 +146,27 @@ pub(super) fn requests(page: Page, row: Memo<Option<usize>>) -> impl IntoElement
                 .get()
                 .map(|(title, message)| legacy::next_callout_card(&title, &message).into_element())
         }))
-        .child(dynamic(move || review.get().map(Review::render)))
+        .child(dynamic(move || match review.get() {
+            Some(r) => r.render(None),
+            None => inspector::link("Look at the change", || nav::open(Screen::Changes(None)))
+                .test_id("rp-look")
+                .element_ref(&focus("look-at-change"))
+                .into_element(),
+        }))
+}
+
+pub(super) fn decision(page: Page, gate: &str, surface: Surface) -> impl IntoElement + use<> {
+    let gate = gate.to_owned();
+    let shown = computed(move || {
+        let row = page.run.with(|r| {
+            r.steps
+                .iter()
+                .position(|s| s.gate_id.as_ref() == Some(&gate))
+        })?;
+        let mut review = Review::new(page, row)?;
+        // Later checkout updates don't affect the controls or their caret.
+        review.changed = false;
+        Some(review)
+    });
+    dynamic(move || shown.get().map(|r| r.render(Some(surface))))
 }

@@ -53,6 +53,8 @@ fn actual_delta_after_line_120_and_full_revert() {
     let pa = &patch_a[&first[0].version];
     let pb = &patch_b[&second[0].version];
     assert_eq!(pa[..120], pb[..120]);
+    assert!(second[0].complete_patch(Some(pb)));
+    assert!(!second[0].complete_patch(Some(&pb[..120])));
     let last = pb.iter().rfind(|l| l.old.is_none()).unwrap();
     assert_eq!(last.new, Some(223));
     assert_eq!(last.text, "edited again 223\n");
@@ -100,7 +102,7 @@ fn rename_binary_mode_delete_untracked_and_multiline_redaction() {
     assert_eq!(lines[2].new, Some(3));
     let saved = serde_json::to_string(&patches).unwrap();
     assert!(!saved.contains("sensitive") && !saved.contains("material"));
-    assert_eq!(capture(Some("bad-base")).coverage, Coverage::Unavailable);
+    assert_eq!(capture(Some("bad-base")).coverage, Coverage::Failed);
     assert_eq!(capture(None).coverage, Coverage::Unavailable);
     assert!(
         run_git(root, &["diff", "--cached", "--name-only"])
