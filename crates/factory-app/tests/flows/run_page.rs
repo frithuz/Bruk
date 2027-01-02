@@ -67,6 +67,11 @@ pub(super) fn RunWindow() -> impl IntoElement {
                 .shortcut("mod+enter")
                 .on_select(store::approve_selected_workflow_run_review_gate),
         );
+        commands.push(
+            MenuItem::new("Delete previous fixture")
+                .shortcut("alt+mod+d")
+                .on_select(|| store::review_run_deletion("run-3").unwrap().delete()),
+        );
         commands.push(find_menu_item(matches!(nav::screen(), Screen::Activity(_))));
         set_application_menu(vec![MenuItem::submenu("View", commands)]);
     });
@@ -395,6 +400,7 @@ fn future_stop_uses_frozen_words_and_keeps_raw_conditions_closed() {
         entry: true,
         lane: false,
         invocations: vec![Call {
+            step_kind: None,
             conversation: false,
             agent: None,
             revise: None,

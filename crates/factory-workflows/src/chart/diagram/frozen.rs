@@ -21,9 +21,11 @@ impl Diagram {
         let build = |definition: &crate::frozen::Definition| -> Result<Self, String> {
             let doc = definition.document()?;
             let mut diagram = Self::build(&doc, &Projection::build(&doc, &registry));
-            for card in &diagram.cards {
-                for call in &card.invocations {
-                    if let Some(Operation::Composite(id)) = frozen.bindings.get(&call.src) {
+            for card in &mut diagram.cards {
+                for call in &mut card.invocations {
+                    let operation = frozen.bindings.get(&call.src);
+                    call.step_kind = operation.map(|op| op.step_kind(&call.src).to_owned());
+                    if let Some(Operation::Composite(id)) = operation {
                         diagram.calls.insert(card.path.child(&call.id), id.clone());
                     }
                 }
@@ -95,7 +97,7 @@ impl Diagram {
             for id in card
                 .invocations
                 .iter_mut()
-                .flat_map(|c| [&mut c.revise, &mut c.agent])
+                .flat_map(|c| [&mut c.revise, &mut c.agent, &mut c.step_kind])
                 .flatten()
             {
                 *id = redact(id);

@@ -48,7 +48,7 @@ fn section(title: &'static str) -> View {
     view().min_w(px(0.)).gap(px(5.)).child(label(title))
 }
 
-fn live(status: Status) -> bool {
+pub(super) fn live(status: Status) -> bool {
     matches!(
         status,
         Status::Running
@@ -609,6 +609,7 @@ pub(super) fn panel(page: Page, id: &str) -> impl IntoElement + use<> {
                     .child(dynamic(move || {
                         facts.with(|f| summary(f, page.screen.get() != Screen::Main(Main::Route)))
                     }))
+                    .child(super::timeline::inspector_line(page))
                     .child(super::route::details(page))
                     .child(review::requests(page, row))
                     .child(factory_ui_common::module_slots::module_inspector_panels())

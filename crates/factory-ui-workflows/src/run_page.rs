@@ -26,6 +26,7 @@ struct Page {
     run: nav::Active,
     activity: Memo<Arc<Vec<activity::Row>>>,
     description: Memo<Arc<Description>>,
+    history: Memo<Arc<nav::history::History>>,
     screen: Memo<Screen>,
     route: Memo<Arc<route::Plan>>,
     selection: Memo<Option<nav::Selection>>,
@@ -44,6 +45,7 @@ impl Page {
         });
         Self {
             id,
+            history: nav::history::watch(id, screen),
             run,
             activity: activity::index(description),
             description,

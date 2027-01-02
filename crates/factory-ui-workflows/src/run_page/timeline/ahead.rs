@@ -12,6 +12,7 @@ const LIMIT: usize = 5;
 pub(super) struct Job {
     pub path: NodePath,
     pub title: String,
+    pub kind: Option<String>,
     pub actor: Option<Actor>,
     pub who: String,
     pub why: String,
@@ -101,6 +102,7 @@ impl Ahead {
             let (actor, who) = match_actor(next, &t.rows);
             result.jobs.push(Job {
                 title: next.title.clone(),
+                kind: next.step_kind.clone(),
                 path: next.path.clone(),
                 actor,
                 who,

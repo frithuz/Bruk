@@ -14,6 +14,8 @@ mod ahead;
 mod attention;
 mod bars;
 mod clock;
+mod history;
+pub(super) use history::inspector_line;
 mod others;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -171,6 +173,7 @@ pub(super) fn panel(page: Page) -> impl IntoElement {
                     },
                 ))
                 .child(ahead::below(board))
+                .child(history::below(board))
                 .child(clock::notes(board))
                 .child(untimed(board))
                 .child(others::section(board)),
@@ -212,6 +215,7 @@ fn table(board: Board) -> View {
             },
         ))
         .child(ahead::new_actors(board))
+        .child(history::inline(board))
         .border_b_1()
         .border_color(palette::gridline_color())
 }

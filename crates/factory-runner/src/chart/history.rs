@@ -35,7 +35,7 @@ pub(crate) fn plan(work: &Work, desc: &Descriptor, title: String) -> PlannedStep
         node_path: work.id.path.clone(),
         title,
         actor_badge: desc.title.clone(),
-        step_kind: step_kind(&work.src, &desc.operation).to_owned(),
+        step_kind: desc.operation.step_kind(&work.src).to_owned(),
     }
 }
 
@@ -68,7 +68,7 @@ pub(crate) fn skipped(
         .frozen()
         .bindings
         .get(src)
-        .map_or(src, |op| step_kind(src, op));
+        .map_or(src, |op| op.step_kind(src));
     let actor_badge = registry
         .resolve(src)
         .map_or_else(|_| src.to_owned(), |descriptor| descriptor.title.clone());
@@ -81,18 +81,6 @@ pub(crate) fn skipped(
         step_kind: kind.to_owned(),
         branch: serde_json::from_value(e["branch"].clone()).unwrap_or_default(),
     })
-}
-
-fn step_kind<'a>(src: &'a str, operation: &Operation) -> &'a str {
-    match operation {
-        Operation::Shell => "shell_command",
-        Operation::Agent => "agent_task",
-        Operation::Gate => "approval_gate",
-        Operation::Comment => "comment_on_issue",
-        Operation::Status => "set_issue_status",
-        Operation::Module(..) => src.trim_start_matches("module/"),
-        _ => src,
-    }
 }
 
 impl Driver<'_> {

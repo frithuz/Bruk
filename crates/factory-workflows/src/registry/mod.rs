@@ -47,6 +47,22 @@ pub enum Operation {
     Composite(String),
 }
 
+impl Operation {
+    /// The history key must be identical for a future frozen invocation
+    /// and for a recorded dispatch of it, including module step names.
+    pub fn step_kind<'a>(&self, src: &'a str) -> &'a str {
+        match self {
+            Operation::Shell => "shell_command",
+            Operation::Agent => "agent_task",
+            Operation::Gate => "approval_gate",
+            Operation::Comment => "comment_on_issue",
+            Operation::Status => "set_issue_status",
+            Operation::Module(..) => src.trim_start_matches("module/"),
+            _ => src,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Binding {
     Literal,

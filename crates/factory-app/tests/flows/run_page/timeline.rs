@@ -1,4 +1,5 @@
 use super::*;
+mod history;
 use chrono::{Local, TimeZone};
 use factory_workflows::run_facts::{Moment, RunFact, Timing, WaitingFor};
 
