@@ -10,6 +10,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+// Allow room to edit the shipped Local feature workflow and its
+// Story text within the help server's 256 KiB request limit.
+pub(crate) const MAX_YAML_BYTES: usize = 128 * 1024;
+
 pub fn register(help: &mut Help) {
     help.add(
         "explain_workflow",
@@ -18,7 +22,7 @@ pub fn register(help: &mut Help) {
     );
     help.add(
         "validate_workflow",
-        "Check YAML and preview synthetic workflow events with the editor and shipped compiler. Maximum 65536 UTF-8 bytes.",
+        "Check YAML and preview synthetic workflow events with the editor and shipped compiler. Maximum 131072 UTF-8 bytes.",
         validate,
     );
 }
@@ -26,7 +30,7 @@ pub fn register(help: &mut Help) {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
-    #[schemars(length(max = 65536))]
+    #[schemars(length(max = MAX_YAML_BYTES))]
     pub yaml: String,
 }
 
@@ -37,8 +41,8 @@ pub struct Analysis {
 }
 
 pub fn analyze(yaml: &str) -> Result<Analysis, &'static str> {
-    if yaml.len() > 65536 {
-        return Err("Workflow exceeds 65536 bytes.");
+    if yaml.len() > MAX_YAML_BYTES {
+        return Err("Workflow exceeds 131072 bytes.");
     }
     let doc = match Document::parse_draft(yaml) {
         Ok(d) => d,

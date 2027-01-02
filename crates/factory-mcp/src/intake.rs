@@ -16,6 +16,7 @@ pub fn register(help: &mut Help) {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Intake {
+    #[schemars(length(max = crate::draft::MAX_YAML_BYTES))]
     yaml: String,
     /// issue or pull_request
     kind: String,

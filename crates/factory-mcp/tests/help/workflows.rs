@@ -199,7 +199,15 @@ fn validate_workflow() {
     }
     let warning = check("id: test\ninitial: a\nstates: {a: {type: final}, b: {type: final}}");
     assert!(!rows(&warning["warnings"]).is_empty());
-    c.rejects("validate_workflow", json!({"yaml":"x".repeat(65537)}));
+    // Enforce the UTF-8 byte budget even when there are fewer characters.
+    let mut at_limit = format!("{source}\n# ");
+    at_limit.push_str(&"x".repeat(128 * 1024 - at_limit.len() - 'é'.len_utf8()));
+    at_limit.push('é');
+    assert_eq!(check(&at_limit)["valid"], true);
+    at_limit.push('x');
+    for tool in ["validate_workflow", "explain_workflow"] {
+        c.rejects(tool, json!({"yaml":at_limit}));
+    }
     assert_eq!(
         check(&broken.replace("bruk.shel", "bruk.shell"))["valid"],
         true

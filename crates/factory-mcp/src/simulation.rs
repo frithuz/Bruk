@@ -23,6 +23,7 @@ pub fn register(help: &mut Help) {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Simulation {
+    #[schemars(length(max = crate::draft::MAX_YAML_BYTES))]
     yaml: String,
     #[serde(default)]
     inputs: serde_json::Map<String, Value>,

@@ -98,19 +98,13 @@ fn list(a: Filter) -> Result<Value, &'static str> {
 
 #[test]
 fn shipped_examples_bind() {
-    use factory_workflows::{DefinitionOrigin, WorkflowDef};
     assert!(EXAMPLES.windows(2).all(|pair| pair[0].id != pair[1].id));
     assert_eq!(EXAMPLES.iter().filter(|e| e.kind == "manual").count(), 12);
     assert!(OFFLINE.diagnostics.is_empty());
     for e in EXAMPLES.iter().filter(|e| e.kind != "composite") {
-        OFFLINE
-            .freeze_document(&WorkflowDef::from_chart(
-                &e.doc,
-                DefinitionOrigin::Project {
-                    file_path: Default::default(),
-                },
-            ))
-            .unwrap();
+        let analysis = crate::draft::analyze(e.doc.source())
+            .unwrap_or_else(|reason| panic!("{}: {reason}", e.id));
+        assert!(analysis.frozen.is_some(), "{}", e.id);
     }
 }
 
