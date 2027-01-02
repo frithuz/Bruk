@@ -28,6 +28,34 @@ fn fixture(change: &str) -> String {
 }
 
 #[test]
+fn manual_recheck_needs_a_readable_checkout_but_allows_new_edits() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("book.txt");
+    fs::write(&path, "First draft").unwrap();
+    init(d.path());
+    let base = Some("HEAD");
+    let seal = ReviewSeal {
+        coverage: Coverage::Complete,
+        key: key(d.path(), base, std::iter::empty::<String>()),
+        lane: None,
+    };
+    let check = |policy| verify(d.path(), base, &seal, policy);
+    assert_eq!(check(CheckoutPolicy::Unchanged), Ok(()));
+    fs::write(&path, "Polished by hand").unwrap();
+    assert_eq!(check(CheckoutPolicy::Unchanged), Err(ReviewFailure::Stale));
+    assert_eq!(check(CheckoutPolicy::RecheckEdits), Ok(()));
+    assert_eq!(
+        verify(
+            d.path(),
+            Some("missing"),
+            &seal,
+            CheckoutPolicy::RecheckEdits
+        ),
+        Err(ReviewFailure::Unavailable)
+    );
+}
+
+#[test]
 fn actual_delta_after_line_120_and_full_revert() {
     let dir = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();

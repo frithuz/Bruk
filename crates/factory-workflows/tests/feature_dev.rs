@@ -333,7 +333,19 @@ fn review_fixes_and_manual_polish_must_pass_checks_before_committing() {
     let saved = run.checkpoint();
     let mut restored = machine().restore(&saved).unwrap();
     assert_eq!(restored.pending(), run.pending());
+    use factory_workflows::changes::CheckoutPolicy::{RecheckEdits, Unchanged};
+    let mut frozen = Catalog::load(None, &builtins(), &[], Registry::default())
+        .freeze("builtin/local-feature")
+        .unwrap();
+    assert_eq!(restored.pending()[0].checkout_policy(&frozen), Unchanged);
     finish(&mut restored, "hold", json!({"choice":"polish"}));
+    let polish = &restored.pending()[0];
+    assert_eq!(polish.checkout_policy(&frozen), RecheckEdits);
+    frozen.workflow.canonical_id = "project/local-feature".into();
+    assert_eq!(polish.checkout_policy(&frozen), Unchanged);
+    frozen.workflow.canonical_id = "builtin/local-feature".into();
+    frozen.workflow.execution_digest.clear();
+    assert_eq!(polish.checkout_policy(&frozen), Unchanged);
     finish(&mut restored, "polish", json!({"choice":"resume"}));
     assert_eq!(restored.pending()[0].input["env"]["MANUAL"], "true");
     finish(

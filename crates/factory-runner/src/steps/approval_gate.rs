@@ -88,11 +88,11 @@ fn run_approval_gate(
             store.as_ref().is_some_and(|store| store.verify_review(&id))
         }) as crate::ReviewCheck)
     });
-    let original = input
+    let (original, policy) = input
         .machine
-        .map(|(_, dispatch)| dispatch.review.clone())
+        .map(|(_, dispatch)| (dispatch.review.clone(), dispatch.checkout_policy))
         .unwrap_or_default();
-    let checkout = crate::changes::Review::open(env, &gate_id, original);
+    let checkout = crate::changes::Review::open(env, &gate_id, original, policy);
     let answered = env
         .control
         .open_review(

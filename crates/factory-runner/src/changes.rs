@@ -8,7 +8,7 @@ use crate::{RunnerEvent, StepEnv};
 use checkout::Checkout;
 use factory_runner_api::ReviewFailure;
 use factory_workflows::{
-    changes::{Coverage, Delta, ReviewSeal, Update},
+    changes::{CheckoutPolicy, Coverage, Delta, ReviewSeal, Update},
     run_facts::RunFact,
 };
 use sha2::{Digest, Sha256};
@@ -203,12 +203,18 @@ pub(crate) enum ReviewOrigin {
 
 pub(crate) struct Review {
     pub seal: Option<ReviewSeal>,
+    policy: CheckoutPolicy,
     dir: PathBuf,
     base: Option<String>,
 }
 
 impl Review {
-    pub fn open(env: &StepEnv<'_>, gate: &str, original: ReviewOrigin) -> Self {
+    pub fn open(
+        env: &StepEnv<'_>,
+        gate: &str,
+        original: ReviewOrigin,
+        policy: CheckoutPolicy,
+    ) -> Self {
         let seal = match original {
             ReviewOrigin::First => capture(env, Point::Review(gate)).1,
             ReviewOrigin::Reopened(saved) => {
@@ -219,6 +225,7 @@ impl Review {
         };
         Self {
             seal,
+            policy,
             dir: env.working_dir.clone(),
             base: env
                 .lane
@@ -231,13 +238,14 @@ impl Review {
     }
     pub fn verify(&self) -> Result<(), ReviewFailure> {
         let seal = self.seal.as_ref().ok_or(ReviewFailure::Unavailable)?;
-        verify(&self.dir, self.base.as_deref(), seal)
+        verify(&self.dir, self.base.as_deref(), seal, self.policy)
     }
 }
 
 pub(crate) fn verify_saved(
     host: &factory_workflow_runtime::checkpoint::HostState,
     seal: &ReviewSeal,
+    policy: CheckoutPolicy,
 ) -> Result<(), ReviewFailure> {
     if let Some(path) = &seal.lane {
         let copy = host
@@ -245,7 +253,12 @@ pub(crate) fn verify_saved(
             .iter()
             .find(|c| &c.block.child(&c.lane) == path)
             .ok_or(ReviewFailure::Unavailable)?;
-        return verify(&copy.dir, Some(&copy.start), seal);
+        return verify(
+            &copy.dir,
+            Some(&copy.start),
+            seal,
+            CheckoutPolicy::Unchanged,
+        );
     }
     verify(
         &host.working_dir,
@@ -253,12 +266,19 @@ pub(crate) fn verify_saved(
             .as_deref()
             .or(host.diff_base_commit.as_deref()),
         seal,
+        policy,
     )
 }
 
-fn verify(dir: &Path, base: Option<&str>, seal: &ReviewSeal) -> Result<(), ReviewFailure> {
+fn verify(
+    dir: &Path,
+    base: Option<&str>,
+    seal: &ReviewSeal,
+    policy: CheckoutPolicy,
+) -> Result<(), ReviewFailure> {
     if seal.coverage != Coverage::Complete {
-        if base.is_none()
+        if policy == CheckoutPolicy::Unchanged
+            && base.is_none()
             && outside_git(dir)
             && seal.coverage == Coverage::Unavailable
             && key(dir, None, std::iter::empty::<String>()) == seal.key
@@ -272,7 +292,9 @@ fn verify(dir: &Path, base: Option<&str>, seal: &ReviewSeal) -> Result<(), Revie
     if now.coverage != Coverage::Complete {
         return Err(ReviewFailure::Unavailable);
     }
-    if key(dir, base, now.versions()) != seal.key {
+    // The single built-in manual editing checkpoint requires a fresh
+    // inspection even after a verified change. No other answer accepts it.
+    if policy == CheckoutPolicy::Unchanged && key(dir, base, now.versions()) != seal.key {
         return Err(ReviewFailure::Stale);
     }
     Ok(())

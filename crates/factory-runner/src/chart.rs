@@ -765,6 +765,7 @@ impl<'a> Driver<'a> {
         }
         let operation = StepDispatch {
             review,
+            checkout_policy: work.checkout_policy(self.session.execution.frozen()),
             id,
             module,
             files,

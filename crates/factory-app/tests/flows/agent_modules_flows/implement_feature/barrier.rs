@@ -12,7 +12,10 @@ use factory_workflow_runtime::{
     journal::{Journal, Phase, RecoveryAccess, Store},
 };
 use factory_workflows::{
-    changes::ReviewSeal, machine::WorkId, output::Sink, run_hold::MergeConflict,
+    changes::{CheckoutPolicy, ReviewSeal},
+    machine::WorkId,
+    output::Sink,
+    run_hold::MergeConflict,
 };
 use std::sync::mpsc;
 
@@ -39,8 +42,13 @@ impl Runner for BeforePublish {
         (handle, events)
     }
 
-    fn verify_checkout(&self, host: &HostState, seal: &ReviewSeal) -> Result<(), ReviewFailure> {
-        LocalRunner.verify_checkout(host, seal)
+    fn verify_checkout(
+        &self,
+        host: &HostState,
+        seal: &ReviewSeal,
+        policy: CheckoutPolicy,
+    ) -> Result<(), ReviewFailure> {
+        LocalRunner.verify_checkout(host, seal, policy)
     }
     fn recovery<'a>(
         &'a self,

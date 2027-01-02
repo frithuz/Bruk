@@ -102,6 +102,15 @@ impl File {
     }
 }
 
+/// An approval can only authorize the original checkout. A request
+/// to inspect new manual edits authorizes no version for delivery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckoutPolicy {
+    #[default]
+    Unchanged,
+    RecheckEdits,
+}
+
 /// Identity of the checkout when the worker first opened this occurrence.
 /// File versions include both paths, modes and content identities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

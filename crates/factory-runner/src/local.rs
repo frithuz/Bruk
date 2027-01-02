@@ -23,8 +23,9 @@ impl Runner for LocalRunner {
         &self,
         host: &factory_workflow_runtime::checkpoint::HostState,
         seal: &factory_workflows::changes::ReviewSeal,
+        policy: factory_workflows::changes::CheckoutPolicy,
     ) -> Result<(), factory_runner_api::ReviewFailure> {
-        crate::changes::verify_saved(host, seal)
+        crate::changes::verify_saved(host, seal, policy)
     }
 
     fn spawn(

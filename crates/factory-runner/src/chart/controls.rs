@@ -202,11 +202,16 @@ impl Driver<'_> {
                     .iter()
                     .find(|w| w.id == id)
                     .ok_or("Missing buffered work")?;
-                self.host
-                    .verify_deferred_review(work, output, self.store, |seal| {
-                        crate::changes::verify_saved(&self.host, seal)
+                self.host.verify_deferred_review(
+                    self.session.execution.frozen(),
+                    work,
+                    output,
+                    self.store,
+                    |seal, policy| {
+                        crate::changes::verify_saved(&self.host, seal, policy)
                             .map_err(|_| RunnerError::UnverifiedReview.to_string())
-                    })?;
+                    },
+                )?;
             }
             let event = self.session.execution.replay_result(id, result, self.store);
             self.transition(event)?;

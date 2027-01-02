@@ -201,6 +201,7 @@ pub(crate) struct LaneScope {
 /// must still belong to the same module when the worker reserves it.
 pub(crate) struct StepDispatch {
     pub(crate) review: crate::changes::ReviewOrigin,
+    pub(crate) checkout_policy: factory_workflows::changes::CheckoutPolicy,
     pub(crate) id: factory_module_api::verification::OperationId,
     pub(crate) module: Option<factory_module_api::ModuleId>,
     pub(crate) files: artifacts::BoundFiles,

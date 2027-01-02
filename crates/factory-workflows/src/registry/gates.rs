@@ -18,6 +18,36 @@ impl Work {
         (self.src == "bruk.gate").then(|| format!("{}:gate:{}", self.id.run_id, self.id.attempt))
     }
 
+    /// Local feature asks the operator to edit the checkout *while*
+    /// the polish gate waits. Its sole action runs a new inspection,
+    /// verification and review. Match the shipped execution definition,
+    /// never a project title, prompt, or a choice ID alone.
+    pub fn checkout_policy(
+        &self,
+        frozen: &crate::frozen::Frozen,
+    ) -> crate::changes::CheckoutPolicy {
+        use crate::changes::CheckoutPolicy;
+        static LOCAL_FEATURE: std::sync::LazyLock<Option<String>> =
+            std::sync::LazyLock::new(|| {
+                crate::chart::Document::parse(include_str!(
+                    "../../builtins/charts/local-feature.yaml"
+                ))
+                .ok()
+                .map(|doc| doc.digest())
+            });
+        if self.src == "bruk.gate"
+            && self.id.path.ids() == ["polish", "polish"]
+            && self.review_id().is_none()
+            && matches!(self.input["choices"].as_array().map(Vec::as_slice), Some([only]) if only["id"] == "resume")
+            && frozen.workflow.canonical_id == "builtin/local-feature"
+            && LOCAL_FEATURE.as_ref() == Some(&frozen.workflow.execution_digest)
+        {
+            CheckoutPolicy::RecheckEdits
+        } else {
+            CheckoutPolicy::Unchanged
+        }
+    }
+
     /// A live or restored occurrence accepts exactly the same choices.
     /// Lane choices come from the settled results of a completed join.
     pub fn answer_gate(

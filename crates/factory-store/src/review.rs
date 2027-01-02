@@ -410,7 +410,11 @@ fn send(t: &Target, mut answer: GateAnswer, reply: Reply) {
                             factory_storage::StorageError::Journal(_) => Failure::Closed,
                             _ => Failure::Storage,
                         })?;
-                    engine.verify_checkout(host, seal)?;
+                    engine.verify_checkout(
+                        host,
+                        seal,
+                        journal.checkpoint().checkout_policy(&check.gate),
+                    )?;
                 }
                 journal
                     .answering(&check.gate, &answer)

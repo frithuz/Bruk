@@ -281,6 +281,16 @@ impl Checkpoint {
             .filter(|id| !self.host.gate_answers.contains_key(id))
     }
 
+    pub fn checkout_policy(&self, key: &str) -> factory_workflows::changes::CheckoutPolicy {
+        self.state
+            .snapshot
+            .history()
+            .iter()
+            .find(|v| v.ended_ms.is_none() && v.work.gate_id().as_deref() == Some(key))
+            .map(|v| v.work.checkout_policy(&self.frozen))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn keep_gate_answer(
         &mut self,
         key: &str,

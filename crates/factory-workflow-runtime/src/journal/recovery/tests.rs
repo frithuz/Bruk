@@ -124,8 +124,9 @@ impl RecoveryAccess for Access {
         &self,
         _: &HostState,
         seal: &factory_workflows::changes::ReviewSeal,
+        policy: factory_workflows::changes::CheckoutPolicy,
     ) -> Result<(), String> {
-        if seal == &snapshot() {
+        if seal == &snapshot() && policy == factory_workflows::changes::CheckoutPolicy::Unchanged {
             Ok(())
         } else {
             Err("Checkout changed".into())

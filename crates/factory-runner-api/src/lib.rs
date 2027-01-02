@@ -26,6 +26,7 @@ pub trait Runner: Send + Sync {
         &self,
         _host: &factory_workflow_runtime::checkpoint::HostState,
         _seal: &factory_workflows::changes::ReviewSeal,
+        _policy: factory_workflows::changes::CheckoutPolicy,
     ) -> Result<(), ReviewFailure> {
         Err(ReviewFailure::Unavailable)
     }

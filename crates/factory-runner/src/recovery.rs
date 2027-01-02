@@ -215,8 +215,9 @@ impl RecoveryAccess for Providers<'_> {
         &self,
         host: &factory_workflow_runtime::checkpoint::HostState,
         seal: &factory_workflows::changes::ReviewSeal,
+        policy: factory_workflows::changes::CheckoutPolicy,
     ) -> Result<(), String> {
-        crate::changes::verify_saved(host,seal).map_err(|_|"Cannot verify the original review. Restore the reviewed checkout or start a new run for a fresh review.".to_owned())
+        crate::changes::verify_saved(host, seal, policy).map_err(|_|"Cannot verify the original review. Restore the reviewed checkout or start a new run for a fresh review.".to_owned())
     }
 
     fn workflow_events(

@@ -25,6 +25,7 @@ pub trait RecoveryAccess {
         &self,
         _host: &HostState,
         _seal: &factory_workflows::changes::ReviewSeal,
+        _policy: factory_workflows::changes::CheckoutPolicy,
     ) -> Result<(), String> {
         Err("Cannot verify the original review checkout".into())
     }
@@ -207,9 +208,13 @@ impl Journal {
                                 return Err("Invalid committed gate answer".into());
                             };
                             let host = self.checkpoint.host();
-                            host.verify_deferred_review(work, &output, store, |seal| {
-                                access.verify_checkout(host, seal)
-                            })?;
+                            host.verify_deferred_review(
+                                session.execution.frozen(),
+                                work,
+                                &output,
+                                store,
+                                |seal, policy| access.verify_checkout(host, seal, policy),
+                            )?;
                             Verification::Completed(output)
                         }
                         None => Verification::NeverExecuted,
@@ -318,9 +323,13 @@ impl Journal {
         for (id, result) in std::mem::take(&mut host.buffered) {
             if let Ok(work) = pending(&session, &id) {
                 if let Ok(output) = &result {
-                    host.verify_deferred_review(work, output, store, |seal| {
-                        access.verify_checkout(&host, seal)
-                    })?;
+                    host.verify_deferred_review(
+                        session.execution.frozen(),
+                        work,
+                        output,
+                        store,
+                        |seal, policy| access.verify_checkout(&host, seal, policy),
+                    )?;
                 }
                 let event = session.execution.replay_result(id, result, store);
                 events.extend(replay(&mut session, &mut host, access, event)?);
@@ -334,9 +343,13 @@ impl Journal {
                 Verification::NeverExecuted => continue,
                 Verification::Completed(value) => {
                     if let Ok(work) = pending(&session, &id) {
-                        host.verify_deferred_review(work, value, store, |seal| {
-                            access.verify_checkout(&host, seal)
-                        })?;
+                        host.verify_deferred_review(
+                            session.execution.frozen(),
+                            work,
+                            value,
+                            store,
+                            |seal, policy| access.verify_checkout(&host, seal, policy),
+                        )?;
                     }
                     let event =
                         session
@@ -424,10 +437,14 @@ impl HostState {
     /// Check it again just before advancing the interpreter.
     pub fn verify_deferred_review(
         &self,
+        frozen: &factory_workflows::frozen::Frozen,
         work: &Work,
         output: &Value,
         store: &dyn Store,
-        verify_checkout: impl FnOnce(&factory_workflows::changes::ReviewSeal) -> Result<(), String>,
+        verify_checkout: impl FnOnce(
+            &factory_workflows::changes::ReviewSeal,
+            factory_workflows::changes::CheckoutPolicy,
+        ) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(key) = work.gate_id() else {
             return Ok(());
@@ -443,7 +460,7 @@ impl HostState {
             .review_seals
             .get(&key)
             .ok_or("The original review was not recorded. Start a new run for a fresh review.")?;
-        verify_checkout(seal)
+        verify_checkout(seal, work.checkout_policy(frozen))
     }
 }
 
