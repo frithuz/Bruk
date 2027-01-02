@@ -41,7 +41,7 @@ fn every_state_has_a_reviewable_headline_and_status_without_inventing_an_outcome
             L::OnHold,
             "On hold — resolve the merge conflict",
         ),
-        (Interrupted, L::OnHold, "Bruk closed while this was running"),
+        (Interrupted, L::OnHold, "This run was interrupted"),
         (Succeeded, L::Done, "This run finished"),
         (Failed, L::Unfinished, "This run didn’t finish"),
         (Stopped, L::Stopped, "This run was stopped"),

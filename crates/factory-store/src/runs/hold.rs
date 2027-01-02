@@ -1193,6 +1193,24 @@ pub(crate) fn keep_held_gate_answer(
     }
     held_runs().update(|held| {
         if let Some(run) = held.runs.get_mut(&run_id) {
+            if let Some(resume) = &record.resume {
+                run.saved
+                    .view
+                    .facts
+                    .queued_reviews
+                    .clone_from(&resume.gate_answers);
+                run_views().update(|v| {
+                    let key = (
+                        run.saved.project_name.clone(),
+                        run.saved.workflow_name.clone(),
+                    );
+                    if v.workflow_run_slots.get(&key) == Some(&run_id)
+                        && let Some(view) = v.workflow_runs_detail.get_mut(&key)
+                    {
+                        view.facts.queued_reviews.clone_from(&resume.gate_answers);
+                    }
+                });
+            }
             run.record = record;
         }
     });
@@ -1362,7 +1380,11 @@ pub fn open_held_run(run_id: &str) {
             shell().update(|shell| {
                 run_views().update(|views| {
                     // A run of the workflow still going keeps its view, in the background.
-                    views.show_run(&key, &run.saved.id, run.saved.view.clone());
+                    let mut view = run.saved.view.clone();
+                    if let Some(resume) = &run.record.resume {
+                        view.facts.queued_reviews.clone_from(&resume.gate_answers);
+                    }
+                    views.show_run(&key, &run.saved.id, view);
                     views.active_workflow_run_key = key.clone();
                     views.workflow_run_selected_step = run.record.before_step.index;
                     views.workflow_run_tab = factory_workflows::RunDetailTab::Output;

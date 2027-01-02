@@ -11054,6 +11054,13 @@ states:
     );
     app.wait_for_within("id:wf-run-suggestion-0-0", WAIT)
         .unwrap();
+    app.tab_to("id:rp-right-now-step");
+    app.press_key("space").unwrap();
+    app.press_key("x").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:wf-run-answer-0").unwrap(),
+        Some("x")
+    );
     app.press("id:wf-run-suggestion-0-0").unwrap();
     app.press_key("mod+2").unwrap();
     app.press_key("mod+3").unwrap();

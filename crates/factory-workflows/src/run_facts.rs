@@ -88,6 +88,9 @@ pub enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum RunFact {
+    PullRequestV1 {
+        url: String,
+    },
     ContextV1 {
         task: String,
     },
@@ -125,6 +128,15 @@ pub enum RunFact {
 #[serde(default)]
 pub struct RunFacts {
     pub sequence: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_error: Option<String>,
+    /// Runtime projection of held answers. The sealed checkpoint owns the answers.
+    #[serde(skip)]
+    pub queued_reviews: std::collections::BTreeMap<String, crate::GateAnswer>,
     pub task: Option<String>,
     pub storage: Option<crate::output::StoragePause>,
     /// Keep the notice attached to the original call after Resume.
@@ -189,7 +201,7 @@ impl TryRecord {
 
 impl RunFacts {
     pub fn is_empty(&self) -> bool {
-        self.sequence == 0
+        self.sequence == 0 && self.run_error.is_none() && self.ended_ms.is_none()
     }
 
     /// Recovery can find work for which no end event reached the journal.
@@ -210,6 +222,11 @@ impl RunFacts {
         self.sequence += 1;
         let sequence = self.sequence;
         match fact {
+            RunFact::PullRequestV1 { url } => {
+                if pull_request(url).is_some() && !self.pull_requests.contains(url) {
+                    self.pull_requests.push(url.clone());
+                }
+            }
             RunFact::ContextV1 { task } => self.task = Some(task.clone()),
             RunFact::OutputV1 { seal } => {
                 if !seal.complete {
@@ -324,6 +341,7 @@ impl RunFacts {
                 status,
                 failure,
             } => {
+                self.ended_ms = status.is_terminal().then_some(at.unix_ms);
                 self.failure.clone_from(failure);
                 for record in self.tries.iter_mut().filter(|t| t.outcome.is_none()) {
                     match status {
@@ -349,4 +367,38 @@ impl RunFacts {
             }
         }
     }
+}
+/// Result links must be identified by the workflow or publication adapter.
+/// A chat message, arbitrary command output or redacted URL isn't a result.
+pub fn pull_request(url: &str) -> Option<u64> {
+    let mut parts = url.strip_prefix("https://")?.split('/');
+    let host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    let slug = |s: &str| {
+        !s.is_empty()
+            && !matches!(s, "." | "..")
+            && s.len() <= 255
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if host.len() > 253
+        || !host.split('.').all(|s| {
+            !s.is_empty()
+                && s.len() <= 63
+                && !s.starts_with('-')
+                && !s.ends_with('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || !slug(owner)
+        || !slug(repo)
+        || parts.next()? != "pull"
+    {
+        return None;
+    }
+    let number = parts.next()?;
+    if parts.next().is_some() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok().filter(|n| *n > 0)
 }

@@ -2695,6 +2695,9 @@ fn question_round_card(title: &str, round: &QuestionRound) -> impl IntoElement {
         card = card.child(
             entry.child(
                 input(format!("Answer to {}", item.question))
+                    .element_ref(&crate::run_page::focus(
+                        format!("question-{}-{index}", round.id).as_str(),
+                    ))
                     .test_id(&format!("wf-run-answer-{index}"))
                     .readonly(sending)
                     .placeholder("Type your answer…")

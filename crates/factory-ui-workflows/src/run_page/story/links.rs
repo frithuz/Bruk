@@ -125,6 +125,19 @@ fn selection(page: Page, key: &Target) -> nav::Selection {
     }
 }
 
+fn question(page: Page, target: &Target) -> Option<String> {
+    let Target::Try(id) = target else { return None };
+    page.description.with(|d| {
+        page.run.with(|r| {
+            let step = r.steps.get(d.visit(id)?.row)?;
+            if step.status != factory_workflows::RunStepStatus::WaitingForAnswers {
+                return None;
+            }
+            Some(step.question_round.as_ref()?.id.clone())
+        })
+    })
+}
+
 fn matches(page: Page, key: &Target) -> bool {
     page.selection.with(|selected| match (selected, key) {
         (Some(nav::Selection::Visit(id)), Target::Try(visit)) => id == visit,
@@ -235,8 +248,14 @@ pub(super) fn paragraph(
                         entry.with(|part| {
                             part.link.as_ref().map(|link| {
                                 SharedString::from(format!(
-                                    "{}, {}, opens details",
-                                    link.title, link.status
+                                    "{}, {}, {}",
+                                    link.title,
+                                    link.status,
+                                    if question(page, &link.target).is_some() {
+                                        "go to questions"
+                                    } else {
+                                        "opens details"
+                                    }
                                 ))
                             })
                         })
@@ -244,7 +263,12 @@ pub(super) fn paragraph(
                     .max_w(relative(1.))
                     .min_w(px(0.))
                     .rounded(px(4.))
-                    .on_press(move || nav::inspect(selection(page, &target)))
+                    .on_press(move || {
+                        nav::inspect(selection(page, &target));
+                        if let Some(id) = question(page, &target) {
+                            nav::focus_answer(&id)
+                        }
+                    })
                     .style_when(
                         move || selected.get(),
                         |s| s.bg(palette::card_selected_bg()),

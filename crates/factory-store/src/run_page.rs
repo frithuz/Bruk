@@ -293,6 +293,21 @@ pub fn revision() -> u64 {
 pub fn arrival() -> (u64, bool, Option<Focus>) {
     nav().with_untracked(|n| (n.revision, n.returning, n.restore.clone()))
 }
+pub fn focus_answer(round: &str) {
+    nav().update(|n| n.restore = Some(Focus::Named(format!("question-{round}-0"))));
+}
+pub fn open_pull_request(url: &str) {
+    use crate::state::{PathLookup, core};
+    if factory_workflows::run_facts::pull_request(url).is_none() {
+        return;
+    }
+    if core().with_untracked(|s| !s.demo_mode && matches!(s.path_lookup, PathLookup::SystemPath)) {
+        #[cfg(target_os = "macos")]
+        crate::shell::open_external_url(url.to_owned(), "run_result");
+    } else {
+        crate::set_status_message(format!("Pull request · {url}"));
+    }
+}
 pub fn restore() -> Option<Focus> {
     nav().with(|n| n.restore.clone())
 }

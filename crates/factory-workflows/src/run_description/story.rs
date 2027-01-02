@@ -1,6 +1,9 @@
 //! Plain language over recorded visits and the saved configuration.
 //! Build text and addresses together. A renderer need never locate an
 //! occurrence by matching its title or a phrase in a paragraph.
+#[cfg(test)]
+mod state_tests;
+mod states;
 mod summary;
 
 use super::{Description, Status, StepKey, View, Visit, VisitId, upcoming::Next};
@@ -50,7 +53,7 @@ impl Paragraph {
         if self
             .words
             .last()
-            .is_some_and(|w| !w.text.trim_end().ends_with(['.', '!', '?']))
+            .is_some_and(|w| !w.text.trim_end().ends_with(['.', '!', '?', '…']))
         {
             self.say(".");
         }
@@ -88,6 +91,8 @@ pub struct Story {
     pub expandable: bool,
     pub now: Paragraph,
     pub next: Paragraph,
+    pub ended: bool,
+    pub ended_ms: Option<i64>,
     pub past_range: Option<(i64, i64)>,
     pub since: Option<i64>,
     pub waits_for: Option<String>,
@@ -337,29 +342,46 @@ impl Description {
         story.stop();
         story
     }
-    fn now(&self, r: &View, visits: &[&Visit], now_ms: i64) -> Paragraph {
+    fn now(
+        &self,
+        r: &View,
+        visits: &[&Visit],
+        now_ms: i64,
+        note: impl Fn(&str) -> String,
+    ) -> Paragraph {
         let mut p = Paragraph::default();
+        if r.execution_state.is_terminal() {
+            return states::ended(self, r);
+        }
         let headline = self.headline(r);
-        if r.execution_state.is_terminal()
-            || r.execution_state.is_held()
-            || r.execution_state == State::Interrupted
-            || r.facts.storage.is_some()
-        {
-            p.say(headline.text);
-            p.stop();
-            return p;
+        let idle = r.execution_state.is_held() || r.execution_state == State::Interrupted;
+        if idle || r.facts.storage.is_some() {
+            states::hold(r, &mut p);
+            if r.execution_state == State::Interrupted {
+                return p;
+            }
         }
         let mut linked = std::collections::HashSet::new();
-        for req in headline.requests {
-            p.sentence();
-            p.say(req.text);
-            if let Some(v) = req.row.and_then(|i| self.at_row(i))
-                && linked.insert(&v.id)
-            {
-                p.say(" for ");
-                p.step(v, quoted(&title(v)));
+        for req in &headline.requests {
+            let draft = req.id.as_deref().map(&note).unwrap_or_default();
+            states::request(&mut p, self, r, req, &draft);
+            if let Some(v) = req.row.and_then(|i| self.at_row(i)) {
+                linked.insert(&v.id);
             }
-            p.stop();
+        }
+        if idle {
+            for step in &r.steps {
+                if step
+                    .gate_id
+                    .as_ref()
+                    .is_some_and(|id| r.facts.queued_reviews.contains_key(id))
+                    && step.status == Status::NeedsApproval
+                {
+                    p.sentence();
+                    p.say(format!("{} — saved for resume.", quoted(&step.title)));
+                }
+            }
+            return p;
         }
         let mut previous = None;
         for &v in visits {
@@ -518,6 +540,16 @@ impl Description {
     }
 
     pub fn story_with_history(&self, view: &View, now_ms: i64, expanded: bool) -> Story {
+        self.story_with_notes(view, now_ms, expanded, |_| String::new())
+    }
+
+    pub fn story_with_notes(
+        &self,
+        view: &View,
+        now_ms: i64,
+        expanded: bool,
+        note: impl Fn(&str) -> String,
+    ) -> Story {
         let past = self
             .visits
             .iter()
@@ -534,16 +566,24 @@ impl Description {
             .iter()
             .filter_map(|v| v.record(view)?.intervals.last().map(|i| i.start.unix_ms))
             .min();
+        let idle = view.execution_state.is_held() || view.execution_state == State::Interrupted;
+        let ended = view.execution_state.is_terminal();
         let summary = self.summarize_history(view, &past);
         Story {
             expandable: summary.is_some(),
             past: summary
                 .filter(|_| !expanded)
                 .unwrap_or_else(|| self.past(view, &past)),
-            now: self.now(view, &current, now_ms),
-            next: self.future(view),
+            ended,
+            ended_ms: view.facts.ended_ms.filter(|_| ended),
+            now: self.now(view, &current, now_ms, note),
+            next: if idle || ended {
+                Paragraph::default()
+            } else {
+                self.future(view)
+            },
             past_range: start.zip(end).filter(|(start, end)| start <= end),
-            since,
+            since: since.filter(|_| !idle && !ended),
             waits_for: match current.as_slice() {
                 [v] => Some(format!("After {}", quoted(&title(v)))),
                 _ => None,

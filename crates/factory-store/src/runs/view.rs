@@ -374,8 +374,13 @@ pub fn open_workflow_run_by_id(run_id: &str) {
                                 workflow_name,
                                 work_key,
                                 mut view,
+                                finished_at,
                                 ..
                             } = *saved;
+                            if view.execution_state.is_terminal() && view.facts.ended_ms.is_none() {
+                                view.facts.ended_ms =
+                                    finished_at.and_then(|at| at.checked_mul(1000));
+                            }
                             view.work_key = work_key;
                             let key = (project_name, workflow_name);
                             views.show_run(&key, run_id, view);

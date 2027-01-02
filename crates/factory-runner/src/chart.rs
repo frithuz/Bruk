@@ -1091,3 +1091,17 @@ impl<'a> Driver<'a> {
         self.apply(event)
     }
 }
+
+pub(crate) fn published(env: &StepEnv<'_>, url: &str) {
+    use factory_workflows::run_facts::{self, RunFact};
+    let url = env.redactor.redact(url.trim());
+    let url = match &env.request.secret_resolver {
+        Some(resolver) => resolver.handled_secrets().redact(&url),
+        None => url,
+    };
+    if run_facts::pull_request(&url).is_some() {
+        let _ = env.tx.send(RunnerEvent::Recorded {
+            fact: Box::new(RunFact::PullRequestV1 { url }),
+        });
+    }
+}

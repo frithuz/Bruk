@@ -579,6 +579,9 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             retried,
             ..
         } => {
+            view.facts.queued_reviews.clear();
+            view.facts.run_error = None;
+            view.facts.ended_ms = None;
             let (event, went_on) = if *retried {
                 (RunStatusEvent::Retried, "Retrying a step")
             } else {
@@ -667,6 +670,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                     view.active_step_index = *index;
                 } else {
                     view.restore_legacy_step_failure();
+                    view.facts.run_error = error.clone();
                 }
             }
         }

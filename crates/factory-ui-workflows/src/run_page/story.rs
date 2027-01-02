@@ -3,7 +3,10 @@
 use super::*;
 use chrono::{DateTime, Local};
 use factory_types::current_unix_millis;
-use factory_workflows::run_description::story::{Paragraph, Story};
+use factory_workflows::run_description::{
+    headline::RunLabel,
+    story::{Paragraph, Story},
+};
 
 mod links;
 
@@ -55,6 +58,12 @@ impl Band {
                 );
                 Some(if a == b { a } else { format!("{a} to {b}") })
             }
+            Self::Current if s.ended => Some(
+                s.ended_ms
+                    .and_then(stamp)
+                    .map(|at| at.format("%b %-d, %Y at %H:%M").to_string())
+                    .unwrap_or_else(|| "End time not recorded".into()),
+            ),
             Self::Current => Some(format!("Since {}", stamp(s.since?)?.format("%H:%M"))),
             Self::Next => s.waits_for.clone(),
         }
@@ -73,7 +82,7 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
     let story = computed(move || {
         page.description.with(|d| {
             page.run
-                .with(|r| d.story_with_history(r, now.get(), expanded.get()))
+                .with(|r| d.story_with_notes(r, now.get(), expanded.get(), store::review::draft))
         })
     });
     let reading = links::Reading::track(page, story);
@@ -128,8 +137,38 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
                 .child(section(page, story, Band::Past, reading.clone()))
                 .child(section(page, story, Band::Current, reading.clone()))
                 .child(failures(page))
+                .child(results(page))
                 .child(section(page, story, Band::Next, reading.clone())),
         )
+}
+
+fn results(page: Page) -> impl IntoElement {
+    let results = computed(move || {
+        page.run.with(|r| {
+            if r.execution_state == RunExecutionState::Succeeded {
+                r.facts.pull_requests.clone()
+            } else {
+                vec![]
+            }
+        })
+    });
+    each(
+        move || results.get(),
+        |url: &String| url.clone(),
+        move |url, _| {
+            let url = url.get_untracked();
+            factory_workflows::run_facts::pull_request(&url).map(|n| {
+                let anchor = focus(format!("pull-request-{url}").as_str());
+                inspector::link(format!("Open pull request #{n} · {url}"), move || {
+                    nav::open_pull_request(&url)
+                })
+                .test_id("rp-pull-request")
+                .element_ref(&anchor)
+                .ml(px(12.))
+                .role(AccessibilityRole::Link)
+            })
+        },
+    )
 }
 
 fn failures(page: Page) -> impl IntoElement {
@@ -137,6 +176,7 @@ fn failures(page: Page) -> impl IntoElement {
         page.description
             .with(|d| page.run.with(|r| d.failure_evidence(r)))
     });
+    let message = computed(move || page.run.with(|r| r.run_diagnostic().map(String::from)));
     dynamic(move || {
         let source = evidence.get();
         let mut row = view()
@@ -146,6 +186,27 @@ fn failures(page: Page) -> impl IntoElement {
             .flex_row()
             .flex_wrap();
         let mut links = false;
+        if source.diagnostic.is_none()
+            && let Some(error) = message.get()
+        {
+            let open = signal(false);
+            links = true;
+            row = row
+                .child(
+                    inspector::link("Read full diagnostic", move || open.update(|v| *v = !*v))
+                        .test_id("rp-diagnostic")
+                        .expanded(move || Some(open.get()))
+                        .element_ref(&focus("rp-diagnostic")),
+                )
+                .child(when(
+                    move || open.get(),
+                    move || {
+                        inspector::body(error.clone())
+                            .test_id("rp-run-error")
+                            .w_full()
+                    },
+                ));
+        }
         for (target, title, id) in [
             (source.call, "Open failed call", "rp-failed-call"),
             (source.diagnostic, "Read full diagnostic", "rp-diagnostic"),
@@ -174,11 +235,9 @@ fn section(
     let paragraph = computed(move || story.with(|s| band.paragraph(s).clone()));
     let note = computed(move || story.with(|s| band.note(s)));
     let current = band == Band::Current;
-    let waiting = computed(move || {
-        page.run.with(|r| {
-            r.execution_state.is_held()
-                || !page.description.with(|d| d.headline(r).requests.is_empty())
-        })
+    let label = computed(move || {
+        page.run
+            .with(|r| page.description.with(|d| d.headline(r).label))
     });
     when(
         move || paragraph.with(|p| !p.words.is_empty()),
@@ -194,12 +253,12 @@ fn section(
                 .py(px(16.))
                 .rounded(px(12.));
             if current {
-                row = row.bg(move || {
-                    if waiting.get() {
-                        palette::status_warning_bg()
-                    } else {
-                        palette::status_running_bg()
-                    }
+                row = row.bg(move || match label.get() {
+                    RunLabel::NeedsYou | RunLabel::OnHold => palette::status_warning_bg(),
+                    RunLabel::Done => palette::status_success_bg(),
+                    RunLabel::Unfinished => palette::status_error_bg(),
+                    RunLabel::Stopped => palette::subtle_surface_bg(),
+                    RunLabel::Working => palette::status_running_bg(),
                 });
             }
             row.child(
@@ -213,11 +272,17 @@ fn section(
                     .gap(px(4.))
                     .pt(px(4.))
                     .child(
-                        text(band.name())
-                            .role(AccessibilityRole::Header)
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette::text_primary()),
+                        text(move || {
+                            if current && story.with(|s| s.ended) {
+                                "How it ended"
+                            } else {
+                                band.name()
+                            }
+                        })
+                        .role(AccessibilityRole::Header)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette::text_primary()),
                     )
                     .child(when(
                         move || note.with(Option::is_some),

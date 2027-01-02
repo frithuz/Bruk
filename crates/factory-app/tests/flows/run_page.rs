@@ -969,3 +969,54 @@ fn long_story_expands_at_the_same_position_and_stays_open_on_return() {
     app.press(toggle).unwrap();
     assert_eq!(app.screen().count(links).unwrap(), 4);
 }
+
+#[test]
+fn story_question_link_focuses_the_matching_answer() {
+    let mut run = in_progress();
+    run.steps[0].status = RunStepStatus::WaitingForAnswers;
+    run.steps[0].question_round = Some(factory_workflows::QuestionRound {
+        id: "round-two".into(),
+        questions: vec![factory_types::AgentQuestion {
+            question: "Ship which?".into(),
+            options: vec![],
+        }],
+    });
+    let dir = setup(run);
+    let mut app = start(&dir);
+    app.tab_to("id:rp-right-now-step");
+    app.press_key("space").unwrap();
+    assert!(app.has_focus_ring("id:wf-run-answer-0"));
+}
+
+#[test]
+fn ended_stories_show_a_time_and_valid_results_or_the_complete_failure() {
+    let mut run = fixture(1);
+    run.facts.pull_requests = vec![
+        "https://example.org/team/repo/pull/13".into(),
+        "file:///private".into(),
+    ];
+    let dir = setup(run.clone());
+    let mut app = start(&dir);
+    app.wait_for("id:rp-right-now >> text:How it ended")
+        .unwrap();
+    app.wait_for("id:rp-right-now-heading >> text:/2025/")
+        .unwrap();
+    app.wait_for("id:rp-pull-request >> text:/Open pull request #13/")
+        .unwrap();
+    assert!(!app.screen().matches("text:/file:/").unwrap());
+    assert!(!app.screen().matches("id:rp-next").unwrap());
+    run.execution_state = RunExecutionState::Failed;
+    run.steps.clear();
+    run.facts.run_error = Some("First line\nSecond line\nThird line\nLast detail".into());
+    refresh(&mut app, &dir, run.clone());
+    app.wait_for("id:rp-right-now >> text:Third").unwrap();
+    assert!(!app.screen().matches("id:rp-pull-request").unwrap());
+    assert!(!app.screen().matches("id:rp-run-error").unwrap());
+    app.press("id:rp-diagnostic").unwrap();
+    app.wait_for("text:/Last detail/").unwrap();
+    run.execution_state = RunExecutionState::Stopped;
+    refresh(&mut app, &dir, run);
+    app.wait_for("id:rp-right-now >> text:stopped.").unwrap();
+    assert!(!app.screen().matches("id:rp-diagnostic").unwrap());
+    assert!(!app.screen().matches("id:rp-next").unwrap());
+}

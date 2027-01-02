@@ -594,6 +594,16 @@ impl Driver<'_> {
             *msg = self.env.redactor.redact(msg);
             failed(msg)
         };
+        if phase == Phase::Completed
+            && let Some(url) = self
+                .session
+                .execution
+                .output()
+                .and_then(|value| value.get("pr_url"))
+                .and_then(Value::as_str)
+        {
+            super::published(&self.env, url);
+        }
         if started {
             crate::changes::observe(&self.env, crate::changes::Point::Terminal);
         }

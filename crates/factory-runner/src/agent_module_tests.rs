@@ -6076,7 +6076,7 @@ fn exercise_builtin_pr(builtin: &str, isolated: bool) {
     use crate::tests::{git_ok, login_shell_path_with, repo_with_origin, write_fake_cli};
 
     const TITLE: &str = "Fix 'status' $(echo unexpected)";
-    const URL: &str = "https://example.test/repo/pull/9";
+    const URL: &str = "https://example.test/owner/repo/pull/9";
     let temp = tempfile::tempdir().unwrap();
     let (origin, repo) = repo_with_origin(temp.path());
     let base = git_ok(&repo, &["rev-parse", "HEAD"]);
@@ -6101,7 +6101,7 @@ fn exercise_builtin_pr(builtin: &str, isolated: bool) {
 set -eu
 echo "diagnostic from gh" >&2
 case "$1/$2" in
-  repo/view) echo '{"id":"R_ship","url":"https://example.test/repo"}'; exit ;;
+  repo/view) echo '{"id":"R_ship","url":"https://example.test/owner/repo"}'; exit ;;
   api/--hostname) [ "$3" = example.test ] && echo 937; exit ;;
   pr/view)
     printf '{"url":"%s","headRefOid":"%s","headRepository":{"id":"R_ship"}}\n' "$EXPECTED_URL" "$(git rev-parse HEAD)"
@@ -6264,6 +6264,12 @@ esac
             "{error:?} {events:#?}"
         );
         assert_eq!(gates, if builtin == "fix-issue" { 3 } else { 2 });
+        let mut history = factory_workflows::WorkflowRunViewData::default();
+        for event in &events {
+            apply_runner_event_to_view_data(&mut history, event);
+        }
+        assert_eq!(history.facts.pull_requests, [URL]);
+        assert!(history.facts.ended_ms.is_some());
         let by_action = |name| {
             facts
                 .iter()

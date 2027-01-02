@@ -43,7 +43,7 @@ impl Page {
     }
 }
 
-fn focus(key: impl Into<nav::Focus>) -> ElementRef {
+pub(super) fn focus(key: impl Into<nav::Focus>) -> ElementRef {
     let key = key.into();
     let anchor = element_ref();
     let at = key.clone();
@@ -58,6 +58,11 @@ fn focus(key: impl Into<nav::Focus>) -> ElementRef {
             after_answer(move || {
                 if anchor.node().is_some() && nav::arrival().2.as_ref() == Some(&to) {
                     anchor.focus();
+                    anchor.reveal(
+                        RevealOptions::default()
+                            .vertical(ScrollAlignment::Nearest)
+                            .animated(false),
+                    );
                     anchor.set_accessibility_focus();
                     nav::arrived(&to);
                 }

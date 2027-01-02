@@ -433,6 +433,12 @@ pub(super) fn publish(
         observed = observed.field("publisher_host", host);
     }
     audit.record(observed.actor(publisher))?;
+    if let Ok(out) = &output
+        && out.success()
+        && !out.output_incomplete
+    {
+        crate::chart::published(env, &out.stdout_text());
+    }
     Ok(output)
 }
 

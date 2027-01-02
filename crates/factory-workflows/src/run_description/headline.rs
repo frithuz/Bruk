@@ -95,6 +95,13 @@ impl Description {
                 ),
                 _ => continue,
             };
+            if kind == RequestKind::Review
+                && id
+                    .as_ref()
+                    .is_some_and(|id| view.facts.queued_reviews.contains_key(id))
+            {
+                continue;
+            }
             if let Some(id) = &id {
                 recorded.insert(id.clone());
             }
@@ -107,7 +114,10 @@ impl Description {
             });
         }
         for (id, path) in &view.facts.route.requests {
-            if recorded.contains(id) || result.iter().any(|r| r.id.is_none() && r.path == *path) {
+            if view.facts.queued_reviews.contains_key(id)
+                || recorded.contains(id)
+                || result.iter().any(|r| r.id.is_none() && r.path == *path)
+            {
                 continue;
             }
             let row = view.steps.iter().rposition(|s| s.node_path == *path);
@@ -166,7 +176,7 @@ impl Description {
                 "Bruk paused because it couldn’t save tool output".into(),
             ),
             State::Paused => (L::OnHold, "This run is paused".into()),
-            State::Interrupted => (L::OnHold, "Bruk closed while this was running".into()),
+            State::Interrupted => (L::OnHold, "This run was interrupted".into()),
             State::Frozen => (L::OnHold, "This run is on hold".into()),
             State::NeedsSignIn => (
                 L::NeedsYou,
