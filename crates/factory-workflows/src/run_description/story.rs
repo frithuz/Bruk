@@ -356,6 +356,7 @@ impl Description {
         r: &View,
         visits: &[&Visit],
         now_ms: i64,
+        live_hold: Option<&str>,
         note: impl Fn(&str) -> String,
     ) -> Paragraph {
         let mut p = Paragraph::default();
@@ -365,7 +366,7 @@ impl Description {
         let headline = self.headline(r);
         let idle = r.execution_state.is_held() || r.execution_state == State::Interrupted;
         if idle || r.facts.storage.is_some() {
-            states::hold(r, &mut p);
+            states::hold(r, &mut p, live_hold);
             if r.execution_state == State::Interrupted {
                 return p;
             }
@@ -569,6 +570,19 @@ impl Description {
         expanded: bool,
         note: impl Fn(&str) -> String,
     ) -> Story {
+        self.story_with_context(view, now_ms, expanded, None, note)
+    }
+
+    /// The live banner knows which action is available after an account
+    /// change. A saved run without that context keeps its recorded reason.
+    pub fn story_with_context(
+        &self,
+        view: &View,
+        now_ms: i64,
+        expanded: bool,
+        live_hold: Option<&str>,
+        note: impl Fn(&str) -> String,
+    ) -> Story {
         let past = self
             .visits
             .iter()
@@ -595,7 +609,7 @@ impl Description {
                 .unwrap_or_else(|| self.past(view, &past)),
             ended,
             ended_ms: view.facts.ended_ms.filter(|_| ended),
-            now: self.now(view, &current, now_ms, note),
+            now: self.now(view, &current, now_ms, live_hold, note),
             next: if idle || ended {
                 Paragraph::default()
             } else {

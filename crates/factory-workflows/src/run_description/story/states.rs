@@ -135,7 +135,7 @@ pub(super) fn ended(d: &Description, r: &View) -> Paragraph {
     p
 }
 
-pub(super) fn hold(r: &View, p: &mut Paragraph) {
+pub(super) fn hold(r: &View, p: &mut Paragraph, live_hold: Option<&str>) {
     let state = r.execution_state;
     if let Some(pause) = r.facts.storage
         && state != State::Interrupted
@@ -150,6 +150,13 @@ pub(super) fn hold(r: &View, p: &mut Paragraph) {
     }
     if state == State::Paused {
         p.say("This run is paused. Choose Resume to continue.");
+        return;
+    }
+    if state.is_held()
+        && let Some(message) = live_hold
+    {
+        p.say(shorten(message));
+        p.stop();
         return;
     }
     let reason = r.subtitle.trim();

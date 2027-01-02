@@ -27,6 +27,10 @@ impl RunDetailsShown {
                 | RunExecutionState::WaitingForSetup
         ) {
             run.footer_summary()
+        } else if run.execution_state.is_held()
+            && let Some(why) = store::run_page::Active.held_summary()
+        {
+            why
         } else {
             run.subtitle.clone()
         };

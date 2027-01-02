@@ -85,6 +85,32 @@ fn banner_message(app: &App) -> String {
     messages[0].clone()
 }
 
+/// Read the paragraph as one sentence, including words that wrap in the window.
+fn right_now(app: &App) -> String {
+    app.screen()
+        .accessibility(Some("id:rp-right-now-paragraph"))
+        .unwrap()
+        .unwrap()
+        .name
+}
+
+fn check_inbox_after_access_returns(app: &mut App, action: &str) {
+    app.press("id:sidebar-inbox-btn").unwrap();
+    press_for(app, "label:/^Select Run #1 /", "id:inbox-held-open-run");
+    let texts = app.screen().texts().join(" ");
+    assert!(texts.contains(action), "{texts}");
+    for old in [
+        "no longer offers",
+        "isn't signed in",
+        "Needs sign-in",
+        "Restart Fresh",
+    ] {
+        assert!(!texts.contains(old), "{texts}");
+    }
+    app.press("id:inbox-held-open-run").unwrap();
+    app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
+}
+
 /// Neither a button nor the message of the held run's banner has people start the run again.
 #[track_caller]
 fn assert_banner_never_restarts(app: &App) {
@@ -215,6 +241,32 @@ states:
         }
         app.wait_until_idle().unwrap();
         assert_reviews(&app, DOCS_SETTINGS);
+        let now = right_now(&app);
+        assert!(
+            now.contains("Edit") && now.contains("Keep") && now.contains("Undo"),
+            "{now}"
+        );
+        assert!(
+            !now.contains("no longer offers") && !now.contains("isn't signed in"),
+            "{now}"
+        );
+        check_inbox_after_access_returns(&mut app, "Keep");
+        if !signs_out {
+            // Losing access again must withdraw the decision without
+            // consuming it, even while the run remains on screen.
+            offer_model(&mut app, &fake, false);
+            app.wait_until_idle().unwrap();
+            assert_waits_for_its_agent(&app, "Frozen");
+            let now = right_now(&app);
+            assert!(
+                now.contains("no longer offers") && !now.contains("Keep"),
+                "{now}"
+            );
+            offer_model(&mut app, &fake, true);
+            app.wait_until_idle().unwrap();
+            assert_reviews(&app, DOCS_SETTINGS);
+        }
+        assert_eq!(saved_run(&db_path, 1).status, status);
         assert_eq!(fake.prompt_texts(), ["Edit"]);
 
         app.press(if undo {
@@ -246,6 +298,10 @@ struct HeldLanes {
 
 impl HeldLanes {
     fn start(docs_changes: bool) -> Self {
+        Self::held_for_agent(docs_changes, false)
+    }
+
+    fn held_for_agent(docs_changes: bool, signed_out: bool) -> Self {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("factory.db");
         let repo = temp.path().join("checkout");
@@ -329,9 +385,15 @@ states:
             &["Edit backend"]
         };
         assert_eq!(codex.prompt_texts(), edits);
-        offer_model(&mut app, &claude, false);
+        let state = if signed_out {
+            sign_claude_out(&mut app, &db_path);
+            State::NeedsSignIn
+        } else {
+            offer_model(&mut app, &claude, false);
+            State::Frozen
+        };
         fs::write(goes, "").unwrap();
-        wait_for_run_saved(&mut app, 1, State::Frozen);
+        wait_for_run_saved(&mut app, 1, state);
         assert_eq!(held_before(&db_path), "CheckDocs");
         assert!(claude.prompt_texts().is_empty());
         assert!(!repo.join(DOCS_SETTINGS).exists());
@@ -385,6 +447,9 @@ fn another_lanes_settings_change_leaves_resume_and_is_reviewed_in_its_own_lane()
     assert_waits_for_its_agent(&lanes.app, "Frozen");
 
     lanes.offer_model_again();
+    let now = right_now(&lanes.app);
+    assert!(now.contains("Resume") && now.contains("backend"), "{now}");
+    assert!(!now.contains("no longer offers"), "{now}");
     assert_banner_never_restarts(&lanes.app);
     assert!(shows(&lanes.app, "id:wf-held-resume"));
     assert!(!shows(&lanes.app, "id:wf-held-keep-settings"));
@@ -395,6 +460,44 @@ fn another_lanes_settings_change_leaves_resume_and_is_reviewed_in_its_own_lane()
         "the banner mentions the change waiting in lane 'backend': {message}"
     );
 
+    lanes.app.press("id:wf-held-resume").unwrap();
+    lanes.keep_backends_change_and_finish();
+}
+
+#[test]
+fn signing_back_in_updates_the_story_when_only_the_other_lane_needs_review() {
+    let mut lanes = HeldLanes::held_for_agent(false, true);
+    assert_waits_for_its_agent(&lanes.app, "Needs sign-in");
+    assert!(right_now(&lanes.app).contains("signed in"));
+    lanes.app.press_now("id:wf-held-open-agent").unwrap();
+    sign_in_with_key(&mut lanes.app, &lanes.claude);
+    lanes.app.press_window_close("preferences").unwrap();
+    lanes.app.wait_until_idle().unwrap();
+    assert_banner_never_restarts(&lanes.app);
+    assert!(shows(&lanes.app, "id:wf-held-resume"));
+    for (key, panel) in [
+        ("mod+2", "id:rp-route-scroll"),
+        ("mod+3", "id:rp-timeline-scroll"),
+        ("mod+4", "id:rp-log"),
+        ("mod+1", "id:rp-story-scroll"),
+    ] {
+        lanes.app.press_key(key).unwrap();
+        lanes.app.wait_for(panel).unwrap();
+        let text = lanes.app.screen().texts().join(" ").to_lowercase();
+        for old in [
+            "needs sign-in",
+            "sign in",
+            "isn't signed in",
+            "restart fresh",
+        ] {
+            assert!(!text.contains(old), "stale action in {panel}: {text}");
+        }
+        assert!(shows(&lanes.app, "id:wf-held-resume"));
+    }
+    let now = right_now(&lanes.app);
+    assert!(now.contains("Resume") && now.contains("backend"), "{now}");
+    check_inbox_after_access_returns(&mut lanes.app, "Resume");
+    assert_eq!(saved_run(&lanes.db_path, 1).status, State::NeedsSignIn);
     lanes.app.press("id:wf-held-resume").unwrap();
     lanes.keep_backends_change_and_finish();
 }

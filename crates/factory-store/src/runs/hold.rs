@@ -181,8 +181,82 @@ impl HeldRun {
         match self.locked_step(core) {
             Some((_, lock)) => lock_state(&lock),
             None if self.needs_settings_review() => RunExecutionState::SettingsChanged,
-            None => self.saved.status,
+            None => self.access_restored_state(),
         }
+    }
+
+    // A saved sign-in hold remains frozen until Resume or Retry Step. Once
+    // access returns, the old label would ask for another sign-in.
+    fn access_restored_state(&self) -> RunExecutionState {
+        match self.saved.status {
+            RunExecutionState::NeedsSignIn => RunExecutionState::Frozen,
+            state => state,
+        }
+    }
+
+    fn resume_message(&self, offer_restart: bool) -> String {
+        let before = &self.record.before_step.title;
+        let started = self.record.resume.is_some();
+        let or_restart = |restart| if offer_restart { restart } else { "" };
+        let resumes = if AgentHold::is_session_model(&self.saved.summary) {
+            // The account's models don't show what the session found (BRUK-909).
+            format!(
+                "{}. Resume tries step '{before}' again{}.",
+                self.saved.summary,
+                or_restart(", or restart it fresh with a model its agent offers")
+            )
+        } else if AgentHold::is_session_not_reopened(&self.saved.summary) {
+            format!(
+                "{}. Resume tries again and keeps the step's session{}.",
+                self.saved.summary,
+                or_restart(", or restart the run fresh")
+            )
+        } else if started {
+            format!(
+                "Everything this run needs is reachable again. Resume to go on from step '{before}'{}.",
+                or_restart(", or restart it fresh")
+            )
+        } else {
+            format!(
+                "Everything this run needs is reachable again. Resume to start it{}.",
+                or_restart(", or restart it fresh")
+            )
+        };
+        self.with_waiting_settings(resumes)
+    }
+
+    /// The action available now can differ from the one recorded at the
+    /// hold. Read it without building a diff or changing the saved history.
+    pub(crate) fn live_summary(&self, core: &Core) -> Option<String> {
+        let at = self.held_at();
+        if !matches!(
+            at,
+            HeldAt::Before | HeldAt::SettingsChanged | HeldAt::SignedOut
+        ) || self.saved.status == RunExecutionState::Paused
+        {
+            return None;
+        }
+        if let Some((step, lock)) = self.locked_step(core) {
+            return Some(self.locked_message(&step.title, &lock));
+        }
+        if at == HeldAt::SignedOut {
+            return Some(self.retry_message());
+        }
+        if let Some(change) = self.reviewed_settings() {
+            return Some(format!(
+                "{}. Choose Keep or Undo before step '{}'.",
+                change.cause(),
+                self.record.before_step.title
+            ));
+        }
+        Some(self.resume_message(false))
+    }
+
+    fn retry_message(&self) -> String {
+        let before = &self.record.before_step.title;
+        format!(
+            "Everything this run needs is reachable again. Retry Step runs step '{before}' again, and the steps before it keep their work."
+        )
     }
 
     /// Whether it timed out at its step, rather than stopping before it (BRUK-116).
@@ -230,7 +304,6 @@ impl HeldRun {
     /// What the run view says of it and offers.
     pub(crate) fn banner(&self, core: &Core) -> HeldRunBanner {
         let before = &self.record.before_step.title;
-        let started = self.record.resume.is_some();
         let held_at = self.held_at();
         let retries_step = held_at.retries_step();
         let settings_wait = self.settings_wait();
@@ -335,10 +408,8 @@ impl HeldRun {
             },
             None if held_at == HeldAt::SignedOut => HeldRunBanner {
                 run_id: self.saved.id.clone(),
-                state: self.saved.status,
-                message: format!(
-                    "Everything this run needs is reachable again. Retry Step runs step '{before}' again, and the steps before it keep their work."
-                ),
+                state: self.access_restored_state(),
+                message: self.retry_message(),
                 action: None,
                 can_resume: true,
                 offers_restart_fresh: false,
@@ -364,35 +435,8 @@ impl HeldRun {
             },
             None => HeldRunBanner {
                 run_id: self.saved.id.clone(),
-                state: self.saved.status,
-                message: {
-                    let or_restart = |restart| if settings_wait { "" } else { restart };
-                    let resumes = if AgentHold::is_session_model(&self.saved.summary) {
-                        // The account's models don't show what the session found (BRUK-909).
-                        format!(
-                            "{}. Resume tries step '{before}' again{}.",
-                            self.saved.summary,
-                            or_restart(", or restart it fresh with a model its agent offers")
-                        )
-                    } else if AgentHold::is_session_not_reopened(&self.saved.summary) {
-                        format!(
-                            "{}. Resume tries again and keeps the step's session{}.",
-                            self.saved.summary,
-                            or_restart(", or restart the run fresh")
-                        )
-                    } else if started {
-                        format!(
-                            "Everything this run needs is reachable again. Resume to go on from step '{before}'{}.",
-                            or_restart(", or restart it fresh")
-                        )
-                    } else {
-                        format!(
-                            "Everything this run needs is reachable again. Resume to start it{}.",
-                            or_restart(", or restart it fresh")
-                        )
-                    };
-                    self.with_waiting_settings(resumes)
-                },
+                state: self.access_restored_state(),
+                message: self.resume_message(!settings_wait),
                 action: None,
                 can_resume: true,
                 offers_restart_fresh: !settings_wait,
@@ -908,6 +952,40 @@ impl Core {
             })
             .collect()
     }
+}
+
+/// Update the displayed copy only. Preserve the request identity, age,
+/// selection and notification history across changes in agent access.
+pub(crate) fn show_current_hold(item: &mut AttentionRequest) {
+    let AttentionRequestBody::RunHeld(detail) = &mut item.body else {
+        return;
+    };
+    held_runs().with(|held| {
+        let Some(run) = held.runs.get(&detail.run_id) else {
+            return;
+        };
+        core().with(|core| {
+            let Some(summary) = run.live_summary(core) else {
+                return;
+            };
+            let state = run.live_state(core);
+            let number = run.saved.run_number;
+            let label = state.label();
+            item.inbox_title = match state {
+                RunExecutionState::SettingsChanged => {
+                    format!("Run #{number} changed the agents' settings")
+                }
+                RunExecutionState::NeedsSignIn => format!("Run #{number} needs sign-in"),
+                _ => format!("Run #{number} is {}", label.to_lowercase()),
+            };
+            item.menubar_title = format!("{} · {}", item.project_name, item.inbox_title);
+            item.status_pill = label.to_owned();
+            detail.state_label = label.to_owned();
+            item.inbox_subtitle.clone_from(&summary);
+            item.why_text.clone_from(&summary);
+            detail.message = summary;
+        });
+    });
 }
 
 /// The id of run `run_id`'s Inbox item while it is held.

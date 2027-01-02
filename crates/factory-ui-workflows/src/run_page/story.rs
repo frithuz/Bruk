@@ -80,8 +80,20 @@ pub(super) fn view_for_run(page: Page) -> impl IntoElement {
     let expanded = signal(nav::recall(&id, |m| m.folds.contains("story")));
     let story = computed(move || {
         page.description.with(|d| {
-            page.run
-                .with(|r| d.story_with_notes(r, now.get(), expanded.get(), store::review::draft))
+            page.run.with(|r| {
+                let hold = r
+                    .execution_state
+                    .is_held()
+                    .then(|| page.run.held_summary())
+                    .flatten();
+                d.story_with_context(
+                    r,
+                    now.get(),
+                    expanded.get(),
+                    hold.as_deref(),
+                    store::review::draft,
+                )
+            })
         })
     });
     let reading = links::Reading::track(page, story);

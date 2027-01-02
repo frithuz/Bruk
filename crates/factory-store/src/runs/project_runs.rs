@@ -298,6 +298,9 @@ pub(crate) fn try_live_and_held_runs(
         if listed.insert(run.saved.id.clone()) {
             runs.push(ProjectRun {
                 state: run.live_state(core),
+                summary: run
+                    .live_summary(core)
+                    .unwrap_or_else(|| run.saved.summary.clone()),
                 ..ProjectRun::saved(&run.saved.to_summary(), ProjectRunKind::Held)
             });
         }

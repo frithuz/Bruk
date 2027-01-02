@@ -117,6 +117,9 @@ pub(crate) fn draft_defaults_for_selection(
 
 pub fn inbox_state() -> InboxState {
     let mut state = inbox().with(|s| s.inbox.clone());
+    for item in &mut state.pending {
+        crate::runs::hold::show_current_hold(item);
+    }
     state.all_agents_paused = core().with(|c| c.pause.confirmed());
     state
 }
@@ -142,12 +145,14 @@ pub fn inbox_selected_id() -> Option<String> {
 }
 
 pub fn inbox_selected_pending() -> Option<AttentionRequest> {
-    inbox().with(|s| {
+    let mut item = inbox().with(|s| {
         s.inbox_selected_id
             .as_deref()
             .and_then(|id| s.inbox.pending_by_id(id))
             .cloned()
-    })
+    })?;
+    crate::runs::hold::show_current_hold(&mut item);
+    Some(item)
 }
 
 pub fn inbox_selected_answered() -> Option<AnsweredInboxItem> {

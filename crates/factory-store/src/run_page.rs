@@ -29,6 +29,17 @@ pub fn set_clock(millis: Option<i64>) {
 #[derive(Clone, Copy)]
 pub struct Active;
 impl Active {
+    /// The original subtitle describes the hold when it happened.
+    /// Agent access can change while the run is still open.
+    pub fn held_summary(self) -> Option<String> {
+        crate::state::core().with(|core| {
+            run_views().with(|views| {
+                crate::runs::hold::held_runs()
+                    .with(|held| views.shown_held_run(held)?.live_summary(core))
+            })
+        })
+    }
+
     pub fn with<R>(self, f: impl FnOnce(&factory_workflows::WorkflowRunViewData) -> R) -> R {
         crate::state::core().with(|core| {
             run_views().with(|views| {

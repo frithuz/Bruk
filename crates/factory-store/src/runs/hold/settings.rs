@@ -20,7 +20,7 @@ impl HeldRun {
 
     /// Whether any change to the agents' settings waits for Keep or Undo, whatever holds the run:
     /// a fresh run isn't offered then, as one in the same checkout could load it (BRUK-924).
-    pub(super) fn settings_wait(&self) -> bool {
+    pub(in crate::runs) fn settings_wait(&self) -> bool {
         self.record.settings_changed
             || self.checkpoint_waits
             || self.waiting_settings().next().is_some()

@@ -1885,15 +1885,21 @@ fn start_machine(
                                 s.queues.persist_work_queue_by_name(s.core, &proj_name);
                             }
                         }
-                        // The open run already shows its state in the footer. A
-                        // background failure needs only a short notification.
-                        s.shell.status_message = if status == RunExecutionState::Failed {
-                            let shown = s.shell.active_view == ActiveView::WorkflowRun
-                                && s.run_views.active_workflow_run_key == run_key
-                                && s.run_views.workflow_run_slots.get(&run_key) == Some(&run_id);
-                            (!shown).then(|| format!("Run #{run_number} ({wf_name}) failed"))
-                        } else {
-                            Some(summary.clone())
+                        // The open run already shows its state. A fixed copy of an
+                        // access error would outlive the switch to settings review.
+                        let shown = s.shell.active_view == ActiveView::WorkflowRun
+                            && s.run_views.active_workflow_run_key == run_key
+                            && s.run_views.workflow_run_slots.get(&run_key) == Some(&run_id);
+                        s.shell.status_message = match status {
+                            RunExecutionState::Failed => {
+                                (!shown).then(|| format!("Run #{run_number} ({wf_name}) failed"))
+                            }
+                            RunExecutionState::Frozen | RunExecutionState::NeedsSignIn
+                                if held.as_ref().is_some_and(HeldRun::settings_wait) =>
+                            {
+                                (!shown).then(|| format!("Run #{run_number} ({wf_name}) is on hold"))
+                            }
+                            _ => Some(summary.clone()),
                         };
                         s.run_views.background_run_views.remove(&run_id);
                         // A run Bruk stopped as it quits or resets leaves its worktree: the state
